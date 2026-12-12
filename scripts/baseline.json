@@ -1,0 +1,75 @@
+{
+  "$schema": "zlstack-nightly-baseline-v1",
+  "description": "ZLStack nightly soak regression baseline — extracted from dual-host-benchmark.md §19 (2026-09-30, 4-App, ReleaseFast, dual generators → SUT:8080)",
+  "source": "docs/dual-host-benchmark.md §19",
+  "created_at": "2026-10-06T00:00:00Z",
+  "backend": "af_xdp",
+  "build_mode": "ReleaseFast",
+  "app_count": 4,
+  "generator_count": 2,
+  "thresholds": {
+    "qps_regression_pct": 5.0,
+    "p99_regression_pct": 20.0,
+    "max_error_rate_pct": 1.0,
+    "min_qps_absolute": 100
+  },
+  "levels": {
+    "5000": {
+      "concurrency": 5000,
+      "qps": 39411.08,
+      "p50_ms": 15.65,
+      "p99_ms": 344.20,
+      "error_count": 0,
+      "error_rate_pct": 0.0,
+      "note": "1-App baseline; 4-App expected higher"
+    },
+    "10000": {
+      "concurrency": 10000,
+      "qps": 41529.70,
+      "p50_ms": 25.10,
+      "p99_ms": 520.10,
+      "error_count": 0,
+      "error_rate_pct": 0.0,
+      "note": "1-App baseline"
+    },
+    "20000": {
+      "concurrency": 20000,
+      "qps": 72794.64,
+      "p50_ms": 10.51,
+      "p99_ms": 1150.0,
+      "error_count": 0,
+      "error_rate_pct": 0.0,
+      "note": "4-App, +72.1% vs 1-App"
+    },
+    "30000": {
+      "concurrency": 30000,
+      "qps": 63455.44,
+      "p50_ms": 21.20,
+      "p99_ms": 1880.0,
+      "error_count": 0,
+      "error_rate_pct": 0.0,
+      "note": "4-App, +50.0% vs 1-App"
+    },
+    "50000": {
+      "concurrency": 50000,
+      "qps": 19540.68,
+      "p50_ms": 1100.0,
+      "p99_ms": 3100.0,
+      "error_count": 92,
+      "error_rate_pct": 0.47,
+      "note": "4-App, 0 leak"
+    }
+  },
+  "lifecycle_invariants": {
+    "live_must_be_zero": true,
+    "close_pending_gc_must_be_zero": true,
+    "alloc_must_equal_destroy": true,
+    "backend_fallback_must_be_false": true,
+    "backend_degraded_must_be_false": true
+  },
+  "resource_drift_limits": {
+    "rss_max_growth_pct": 40,
+    "fd_max_drift": 200,
+    "thread_max_drift": 8
+  }
+}

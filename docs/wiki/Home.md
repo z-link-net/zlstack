@@ -38,7 +38,7 @@
 | AF_XDP 失败原因落盘 | `[global].af_xdp_fail_reason_path`，默认 `/tmp/af_xdp_fail_reason.txt`；配置值（TOML 或 `ZLSTACK_AF_XDP_FAIL_REASON_PATH`）> `ZLSTACK_XDP_FAIL_REASON_FILE` > 默认 | [05 AF_XDP](05-backend-af-xdp.md) §9、[10 配置](10-configuration.md) |
 | SHM 单轮转发预算 | 环境变量 `ZLSTACK_SHM_FWD_BUDGET`，默认 512；进程内首次读取后原子缓存 | [09 IPC 与 SHM](09-ipc-uds-shm.md)、[21 参数详解](21-config-parameters-guide.md) §13 |
 | DPDK 批量回收 | `rte_pktmbuf_free_bulk` + `packet_free_hook`，按 `free_cb` 分组批量释放；`ZLSTACK_DISABLE_BULK_FREE=1` 回退逐包回收 | [06 TAP 与 DPDK](06-backend-tap-dpdk.md) §2.5 |
-| DPDK 启动参数覆盖 | `scripts/start_dpdk.sh` 支持 `DPDK_QUEUES` 与 `APP_WORKERS` 覆盖 | [06 TAP 与 DPDK](06-backend-tap-dpdk.md) §2.6 |
+| DPDK 启动参数覆盖 | `scripts/ops/start_dpdk.sh` 支持 `DPDK_QUEUES` 与 `APP_WORKERS` 覆盖 | [06 TAP 与 DPDK](06-backend-tap-dpdk.md) §2.6 |
 | 默认配置常量集中 | 默认配置常量集中定义，减少硬编码漂移 | [10 配置体系](10-configuration.md)、[20 开发指南](20-development-guide.md) |
 
 ## 我该读哪一页？
@@ -115,7 +115,7 @@ App A / App B / ... App N          （zlwebserver、自定义应用，经 zlstac
 
 - **事实优先**：页面中的文件数、行数、枚举值、默认值均以当期源码为准，发现冲突先改文档。
 - **状态标记**：页面内容与代码同步时标注 `CURRENT`；结构或口径变化时同步更新本页导航与 [Home](Home.md)。
-- **提交前校验**：`python3 scripts/check_doc_links.py` 必须通过（校验全部相对 Markdown 链接）。
+- **提交前校验**：`python3 scripts/gate/check_doc_links.py` 必须通过（校验全部相对 Markdown 链接）。
 - **变更留痕**：修正历史文档偏差时，在 [14 测试体系与已知限制](14-testing-and-limitations.md) §6 记录日期与结论。
 
 ## 编写依据

@@ -1,0 +1,18 @@
+# zlstack-cli 解析键的「非管理面数据源」登记表
+#
+# 用途：scripts/gate/check_cli_daemon_key_contract.py 会把 CLI 读取的每个键拿去和
+# daemon 管理面字面量键集做差集。差集里的键必须在下面登记出处，否则门禁失败。
+#
+# 为什么需要登记表：CLI 的数据源不止 `show *` 文本，还有三类天然不在管理面里：
+#   shm      —— stats.bin 共享内存（字段名来自 zlstack-abi 的 C 结构体）
+#   latency  —— /tmp/zlstack_latency.json（app 侧落盘，非 daemon 管理面）
+#   procfs   —— /proc/net/* 与 /sys/class/net/*（内核计数，daemon 不打印）
+#   cli      —— CLI 自己生成的 JSON（例如 workers / io-plane 视图的键名）
+#
+# 格式：每行 `<键名> <来源标签> # 说明`；`#` 开头与空行忽略。
+# 登记表里的键若 CLI 不再使用，门禁会打 [warn] 提示条目失效，请随手删除。
+#
+# 当前为空：CLI 解析的管理面键已全部能在 daemon 字面量中找到出处
+#（conn-stats 的 conn_alloc_fail / accept_claim / dispatch_* / rx_batch_*
+#  等 11 个幽灵键已于 R3 清理，改指 accept_publish / accept_consume /
+#  shm_push_* / completion_push_* / delivery_batch_* 等真实键）。

@@ -1,0 +1,261 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": "-- Grafana --",
+        "enable": true,
+        "hide": true,
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": true,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "概览与核心性能 (Overview & Throughput)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2, "showPoints": "none" },
+          "unit": "pps"
+        }
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 1 },
+      "id": 1,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "rate(zlstack_flow_ingress_packets[1m])", "legendFormat": "RX (Ingress PPS)" },
+        { "expr": "rate(zlstack_flow_egress_packets[1m])", "legendFormat": "TX (Egress PPS)" },
+        { "expr": "rate(zlstack_flow_processing_packets[1m])", "legendFormat": "App Processing PPS" }
+      ],
+      "title": "数据面数据包吞吐率 (Packets / Second)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2 },
+          "unit": "reqps"
+        }
+      },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 1 },
+      "id": 2,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_system_capacity_rps", "legendFormat": "估算系统容量 (System Capacity RPS)" },
+        { "expr": "rate(zlstack_pipeline_conn_established[1m])", "legendFormat": "新建连速率 (CPS)" }
+      ],
+      "title": "协议栈容量与并发建连速率 (System Capacity & CPS)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 8 },
+      "id": 101,
+      "title": "连接数、时延与排队 (Connections, Latency & Queue Delay)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 30000 },
+              { "color": "red", "value": 50000 }
+            ]
+          },
+          "unit": "none"
+        }
+      },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 9 },
+      "id": 3,
+      "options": {
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showThresholdLabels": false,
+        "showThresholdMarkers": true
+      },
+      "targets": [
+        { "expr": "zlstack_active_connections", "legendFormat": "活跃连接数 (Conns)" },
+        { "expr": "zlstack_active_listeners", "legendFormat": "活跃监听端口 (Listeners)" }
+      ],
+      "title": "当前在线连接与监听状态",
+      "type": "gauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2 },
+          "unit": "µs"
+        }
+      },
+      "gridPos": { "h": 6, "w": 18, "x": 6, "y": 9 },
+      "id": 4,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_stage_queue_wait_us{stage=\"af_xdp_rx\"}", "legendFormat": "AF_XDP RX 阶段排队时延" },
+        { "expr": "zlstack_stage_queue_wait_us{stage=\"shm_fwd\"}", "legendFormat": "SHM 转发阶段排队时延" },
+        { "expr": "zlstack_stage_queue_wait_us{stage=\"protocol_engine\"}", "legendFormat": "协议引擎状态机排队时延" },
+        { "expr": "zlstack_stage_queue_wait_us{stage=\"app_http\"}", "legendFormat": "业务应用解析排队时延" },
+        { "expr": "zlstack_stage_queue_wait_us{stage=\"nic_tx_completion\"}", "legendFormat": "网卡 DMA 发送完成排队时延" }
+      ],
+      "title": "流水线阶段排队时延画像 (Little's Law Latency Breakdown)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 },
+      "id": 102,
+      "title": "内存零拷贝与借出水位 (Zero-Copy SHM Lend Pool Watermark)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "max": 100,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 75 },
+              { "color": "red", "value": 90 }
+            ]
+          },
+          "unit": "percent"
+        }
+      },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 16 },
+      "id": 5,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "targets": [
+        { "expr": "zlstack_shm_lend_watermark_ratio", "legendFormat": "借出水位使用率" }
+      ],
+      "title": "SHM UMEM 零拷贝借出水位比例",
+      "type": "gauge"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 2 },
+          "unit": "short"
+        }
+      },
+      "gridPos": { "h": 6, "w": 9, "x": 6, "y": 16 },
+      "id": 6,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_shm_lend_chunks_total", "legendFormat": "借出池总块数 (Total Chunks)" },
+        { "expr": "zlstack_shm_lend_chunks_free", "legendFormat": "空闲可用块数 (Free Chunks)" },
+        { "expr": "zlstack_shm_lend_chunks_used", "legendFormat": "已被借出块数 (Used Chunks)" }
+      ],
+      "title": "SHM 零拷贝槽位容量与借还波动",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 1.5 },
+          "unit": "short"
+        }
+      },
+      "gridPos": { "h": 6, "w": 9, "x": 15, "y": 16 },
+      "id": 7,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_queue_rx_ring_occupancy", "legendFormat": "RX Ring 深度" },
+        { "expr": "zlstack_queue_tx_ring_occupancy", "legendFormat": "TX Ring 深度" },
+        { "expr": "zlstack_queue_fill_ring_occupancy", "legendFormat": "Fill Ring 深度" },
+        { "expr": "zlstack_queue_completion_ring_occupancy", "legendFormat": "Completion Ring 深度" }
+      ],
+      "title": "AF_XDP 物理硬件描述符环水位 (Hardware Rings)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "id": 103,
+      "title": "丢包诊断与虚拟 TAP 抓包 (Drops, Diagnostics & TAP Mirror)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "smooth", "lineWidth": 2 },
+          "unit": "short"
+        }
+      },
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 23 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_drop_total", "legendFormat": "总丢包累计 (Drop Total)" },
+        { "expr": "zlstack_drop_rx_drop", "legendFormat": "RX 入向丢包 (Ring Full/OOB)" },
+        { "expr": "zlstack_drop_tx_drop", "legendFormat": "TX 出向丢包 (TX Invalid)" },
+        { "expr": "zlstack_drop_event_queue_drop", "legendFormat": "协议事件队列丢弃" }
+      ],
+      "title": "全链路异常与丢包定位 (Drop Breakdown)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 2 },
+          "unit": "short"
+        }
+      },
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 23 },
+      "id": 9,
+      "options": { "legend": { "displayMode": "table", "placement": "bottom" } },
+      "targets": [
+        { "expr": "zlstack_mirror_enabled", "legendFormat": "镜像开关 (1=开启, 0=关闭)" },
+        { "expr": "zlstack_mirror_packets_total", "legendFormat": "镜像投递至 zl0 报文总数" },
+        { "expr": "zlstack_mirror_dropped_total", "legendFormat": "镜像通道溢出丢弃数" },
+        { "expr": "zlstack_mirror_queue_occupancy", "legendFormat": "镜像环缓冲区当前占用" }
+      ],
+      "title": "虚拟 TAP 报文镜像状态 (tcpdump -i zl0 Channel)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": ["zlstack", "af_xdp", "dpdk", "kernel-bypass", "network"],
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": { "refresh_intervals": ["1s", "5s", "10s", "30s", "1m"] },
+  "timezone": "browser",
+  "title": "ZLStack 高性能用户态网络栈生产监控",
+  "version": 1
+}

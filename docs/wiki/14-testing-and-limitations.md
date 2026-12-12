@@ -31,15 +31,15 @@
 zig build test                      # 全量（test_gate_runner 判据）
 zig build test --test-filter=<name> # 过滤单用例
 zig build test-abi-exports          # C ABI 符号提供者
-./scripts/ci_gate.sh [--all]        # 本地 fail-closed 门禁
-./scripts/validate_ci_test_summary.py  # 校验测试汇总（防假绿）
+./scripts/gate/ci_gate.sh [--all]        # 本地 fail-closed 门禁
+./scripts/gate/validate_ci_test_summary.py  # 校验测试汇总（防假绿）
 ```
 
 > Zig 0.16 的 `zig build test` 可能打印 `failed command` 但用例实际通过，需以 test_gate_runner 汇总/`--test-filter` 复核判定，勿仅凭关键字。
 
 ## 4. 双后端验证约定
 
-改动数据面/ABI 后应分别验证 `-Dbackend=af_xdp` 与 `-Dbackend=tap`（离线 CI 覆盖），DPDK 用 `-Dbackend=dpdk` + `scripts/check_dpdk_compile.sh`。
+改动数据面/ABI 后应分别验证 `-Dbackend=af_xdp` 与 `-Dbackend=tap`（离线 CI 覆盖），DPDK 用 `-Dbackend=dpdk` + `scripts/gate/check_dpdk_compile.sh`。
 
 ## 5. 已知限制与边界（如实标注）
 
