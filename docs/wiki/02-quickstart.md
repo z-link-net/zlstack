@@ -50,14 +50,14 @@ zig build test-abi-exports
 
 ```bash
 # 编译验证 + fail-closed 静态检查（离线默认，可选开关访问 SUT）
-./scripts/ci_gate.sh
+./scripts/gate/ci_gate.sh
 
 # 叠加子门禁
-./scripts/ci_gate.sh --regression     # 回归
-./scripts/ci_gate.sh --conn-cap       # 连接容量
-./scripts/ci_gate.sh --multi-app      # 多 App 隔离
-./scripts/ci_gate.sh --rate-1000      # 1000 rps 稳态
-./scripts/ci_gate.sh --all            # 全部
+./scripts/gate/ci_gate.sh --regression     # 回归
+./scripts/gate/ci_gate.sh --conn-cap       # 连接容量
+./scripts/gate/ci_gate.sh --multi-app      # 多 App 隔离
+./scripts/gate/ci_gate.sh --rate-1000      # 1000 rps 稳态
+./scripts/gate/ci_gate.sh --all            # 全部
 ```
 
 ## 5. 起服务
@@ -72,12 +72,12 @@ ZLSTACK_BACKEND=tap ZLSTACK_ENABLE_AF_XDP=0 ./zig-out/bin/zlstackd
 
 ```bash
 # 启停主入口：build / start [app_count] / stop / restart [app_count] / status / bench
-./scripts/start_af_xdp.sh restart 1     # 1 个 App 监听（默认 :8080）
-./scripts/start_af_xdp.sh status
-./scripts/start_af_xdp.sh stop
+./scripts/ops/start_af_xdp.sh restart 1     # 1 个 App 监听（默认 :8080）
+./scripts/ops/start_af_xdp.sh status
+./scripts/ops/start_af_xdp.sh stop
 ```
 
-多 App 用 `./scripts/start_af_xdp_multi.sh`。
+多 App 用 `./scripts/ops/start_af_xdp_multi.sh`。
 
 ### 5.3 驱动能力自检（fail-closed）
 
@@ -112,7 +112,7 @@ pub fn main() !void {
 ## 编写依据
 
 - 构建/测试命令对照 [build.zig](../../build.zig) 各 step 与 [README.md](../../README.md) §快速开始
-- 门禁与启停脚本对照 [scripts/ci_gate.sh](../../scripts/ci_gate.sh)、[scripts/start_af_xdp.sh](../../scripts/start_af_xdp.sh)、[scripts/regression_test.sh](../../scripts/regression_test.sh)
+- 门禁与启停脚本对照 [scripts/gate/ci_gate.sh](../../scripts/gate/ci_gate.sh)、[scripts/ops/start_af_xdp.sh](../../scripts/ops/start_af_xdp.sh)、[scripts/gate/regression_test.sh](../../scripts/gate/regression_test.sh)
 - Zig API 示例对照 [08 abi app integration](08-abi-app-integration.md) §5、[src/abi/zig_api.zig](../../src/abi/zig_api.zig)
 
 ---

@@ -24,16 +24,16 @@
 zig build test
 
 # 本地 fail-closed 门禁
-./scripts/ci_gate.sh
+./scripts/gate/ci_gate.sh
 
 # 双机连通性回归
-./scripts/regression_test.sh
+./scripts/gate/regression_test.sh
 
 # 模块边界静态审计
-./scripts/audit_app_ipc_deps.sh
+./scripts/gate/audit_app_ipc_deps.sh
 
 # DPDK 后端编译门禁
-./scripts/check_dpdk_compile.sh
+./scripts/gate/check_dpdk_compile.sh
 
 # C ABI 符号导出验证
 zig build test-abi-exports
@@ -106,10 +106,10 @@ zig build test-abi-exports
 
 - [ ] `zig build test` 通过（0 fail / 0 leak / 0 `log.err`）
 - [ ] `zig build -Doptimize=ReleaseFast` 通过
-- [ ] `./scripts/ci_gate.sh` 通过
-- [ ] `./scripts/audit_app_ipc_deps.sh` 通过（无越界 import）
+- [ ] `./scripts/gate/ci_gate.sh` 通过
+- [ ] `./scripts/gate/audit_app_ipc_deps.sh` 通过（无越界 import）
 - [ ] 双后端验证：`-Dbackend=tap`（离线 CI）+ `-Dbackend=af_xdp`（生产路径）
-- [ ] DPDK 涉及时：`./scripts/check_dpdk_compile.sh` 通过
+- [ ] DPDK 涉及时：`./scripts/gate/check_dpdk_compile.sh` 通过
 - [ ] 新增文档顶部标注状态（`CURRENT / TARGET / RUNBOOK / HISTORICAL`）
 - [ ] 性能数据引用 `docs/dual-host-benchmark.md` 口径
 - [ ] 新增 `pub var` 前确认是否可放入 `Config` / `RuntimeContext`
@@ -123,7 +123,7 @@ zig build test-abi-exports
 | 架构冲突 | 先核对当前源码、测试和 [架构文档](04-architecture.md)，再同步更新导航 |
 | 性能数据 | 只引用 `dual-host-benchmark.md` 的口径，避免散落多处冲突数字 |
 | 语言约定 | 中文为权威版本；英文为参考译文，可能滞后 |
-| 链接校验 | `python3 scripts/check_doc_links.py` 必须通过 |
+| 链接校验 | `python3 scripts/gate/check_doc_links.py` 必须通过 |
 
 ## 7. AF_XDP 联调边界
 

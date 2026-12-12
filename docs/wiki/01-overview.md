@@ -23,7 +23,7 @@
 | TCP | 已实现 | BBR / NewReno 拥塞控制经 [src/runtime/core/protocol_engine_factory.zig](../../src/runtime/core/protocol_engine_factory.zig) 配置到 zlink 引擎 |
 | UDP | 已支持 | `zig_api_udp.zig`、`udp_integration_only.zig` 门禁 |
 | QUIC / HTTP3 | 非本仓能力 | 引擎在 zlquic 项目，由 zlcore 侧承接；zlstack 提供 UDP/事件面 |
-| IPv6 双栈 | 有测试入口 | `src/tests/ipv6_dualstack_test.zig`、`scripts/verify_ipv6_dualstack.sh` |
+| IPv6 双栈 | 有测试入口 | `src/tests/ipv6_dualstack_test.zig`、`scripts/diag/verify_ipv6_dualstack.sh` |
 | 网卡硬件 Inline TLS 卸载 | 契约已定义 | `IpcMsgType.set_tls_crypto`（15 号消息）与 [zlstack-abi tls_offload.zig](../../../zlstack-abi/src/tls_offload.zig)；zlstack 侧为阶段三规划 |
 | 平台 | 仅 Linux | 直接使用 `std.os.linux`、AF_XDP/XSK、BPF pin、mmap/大页，无跨平台移植层 |
 

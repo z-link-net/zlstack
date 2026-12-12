@@ -9,7 +9,7 @@
 const std = @import("std");
 const toml = @import("toml");
 
-/// 供部署脚本（`scripts/start_af_xdp.sh` 用 awk 直读）消费、daemon 不认识的键。
+/// 供部署脚本（`scripts/ops/start_af_xdp.sh` 用 awk 直读）消费、daemon 不认识的键。
 /// 它们出现在仓库自带 `zlstack.toml` 中，不应被报为拼写错误。
 fn isScriptOwnedTomlKey(path: []const u8, key: []const u8) bool {
     if (path.len == 0 and std.mem.eql(u8, key, "topology")) return true;

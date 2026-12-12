@@ -5,8 +5,8 @@
 ## 1. 权威口径
 
 - **SUT**（被测机）= zlstack + 应用（如 zlwebserver）；**GEN**（压测机）= `wrk2`/`h2load`/`zlbench`
-- 阶梯主入口：`scripts/run_stepped_bench.sh`（5k~50k 自动扫描 + 报表）
-- 多流：`scripts/run_6ip_multi_bench.sh`（6 IP × 4 端口）、`scripts/run_6ip_multi_9600.sh`（9600 并发，固定 IP-to-port 消除 Toeplitz 偏斜）
+- 阶梯主入口：`scripts/bench/http/run_stepped_bench.sh`（5k~50k 自动扫描 + 报表）
+- 多流：`scripts/bench/http/run_6ip_multi_bench.sh`（6 IP × 4 端口）、`scripts/bench/http/run_6ip_multi_9600.sh`（9600 并发，固定 IP-to-port 消除 Toeplitz 偏斜）
 - **错误主导区间**：`timeout`/`connect errors` 占比 >5% 的档位不作为性能结论
 
 ## 2. 关键结论（4-App 横向扩展，2026-09-30 实测）
@@ -42,25 +42,23 @@
 
 ## 5. 连接容量与吞吐解耦
 
-`scripts/benchmark_conn_capacity.sh` 在 10k/20k/50k/75k/100k/131k 梯度验证三类场景（长连接容量、请求吞吐、饱和全流量）。场景 C 门禁 QPS ≥8000、错误率 ≤1%、P99 ≤3000ms（面向优化后构建）。
+`scripts/bench/http/benchmark_conn_capacity.sh` 在 10k/20k/50k/75k/100k/131k 梯度验证三类场景（长连接容量、请求吞吐、饱和全流量）。场景 C 门禁 QPS ≥8000、错误率 ≤1%、P99 ≤3000ms（面向优化后构建）。
 
 ## 6. 压测脚本地图
 
 | 脚本 | 用途 |
 |------|------|
-| `scripts/run_stepped_bench.sh` | 阶梯压测主入口 |
-| `scripts/run_all_benchmarks.sh` | 全量压测编排 |
-| `scripts/benchmark_baseline.sh` | 固定档位基线采集 |
-| `scripts/benchmark_conn_capacity.sh` | 连接容量梯度 |
-| `scripts/benchmark_long_stable.sh` / `scripts/nightly_soak.sh` / `scripts/soak_48h_runner.sh` | 长稳/soak |
-| `scripts/benchmark_random_soak.sh` | 随机 soak |
-| `scripts/benchmark_ciphers.sh` | 密码套件压测 |
-| `scripts/benchmark_multi_app.sh` | 多 App 压测 |
-| `scripts/benchmark_20k_50k_gate.sh` | 20k/50k 门禁 |
-| `scripts/run_6ip_*.sh` / `scripts/run_h2_ladder.sh` / `scripts/run_6ip_h3_*.sh` | 6-IP / h2 / h3 矩阵 |
-| `scripts/test_benchmark_gate.sh` | 压测门禁自测 |
+| `scripts/bench/http/run_stepped_bench.sh` | 阶梯压测主入口 |
+| `scripts/bench/http/benchmark_baseline.sh` | 固定档位基线采集 |
+| `scripts/bench/http/benchmark_conn_capacity.sh` | 连接容量梯度 |
+| `scripts/soak/benchmark_long_stable.sh` / `scripts/soak/nightly_soak.sh` / `scripts/soak/soak_48h_runner.sh` | 长稳/soak |
+| `scripts/soak/benchmark_random_soak.sh` | 随机 soak |
+| `scripts/bench/http/benchmark_ciphers.sh` | 密码套件压测 |
+| `scripts/bench/http/benchmark_multi_app.sh` | 多 App 压测 |
+| `scripts/run_6ip_*.sh` / `scripts/run_6ip_h3_*.sh` | 6-IP / h3 矩阵 |
+| `scripts/gate/test_benchmark_gate.sh` | 压测门禁自测 |
 | `scripts/zlbench.toml` | 对接 zlbench 的配置 |
-| `scripts/collect_soak_metrics.sh` / `scripts/collect_tx_bottleneck.sh` | 指标采集 |
+| `scripts/soak/collect_soak_metrics.sh` / `scripts/diag/collect_tx_bottleneck.sh` | 指标采集 |
 
 ## 7. 调优入口
 

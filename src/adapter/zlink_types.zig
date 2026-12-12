@@ -4,7 +4,7 @@
 //! 应用层 / 控制面 / ABI 层访问 zlink 类型时必须经由本模块，不得直接
 //! @import("zlink")。目的：
 //! 1. 将 zlink 依赖面收敛为单一枚举点，使边界依赖可见、可审计、可替换；
-//! 2. 配合 scripts/audit_app_ipc_deps.sh 的收敛路径：本文件位于
+//! 2. 配合 scripts/gate/audit_app_ipc_deps.sh 的收敛路径：本文件位于
 //! src/adapter（ALLOWED_ZLINK_DIRS 内），不属边界违反；下游文件移除
 //! 直接 @import("zlink") 后，由 ratchet 机制强制将其移出
 //! KNOWN_BOUNDARY_VIOLATIONS 白名单，防止回退。

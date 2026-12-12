@@ -104,21 +104,21 @@ zig build && zig build test
 zig build test --test-filter=<name>
 
 # 门禁
-./scripts/ci_gate.sh --all
-./scripts/regression_test.sh
+./scripts/gate/ci_gate.sh --all
+./scripts/gate/regression_test.sh
 
 # 启停（AF_XDP）
-./scripts/start_af_xdp.sh restart 1
-./scripts/start_af_xdp.sh status
+./scripts/ops/start_af_xdp.sh restart 1
+./scripts/ops/start_af_xdp.sh status
 
 # 诊断
 ./zig-out/bin/zlstackd --validate-driver-mode
-./scripts/zlstack_doctor.sh
+./scripts/diag/zlstack_doctor.sh
 ./zig-out/bin/zlstat-bin
 
 # 文档校验
-python3 scripts/check_doc_links.py
-python3 scripts/gen_config_reference.py --check
+python3 scripts/gate/check_doc_links.py
+python3 scripts/lib/gen_config_reference.py --check
 ```
 
 ## 编写依据

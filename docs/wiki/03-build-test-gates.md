@@ -63,13 +63,13 @@
 
 | 脚本 | 作用 |
 |------|------|
-| [scripts/ci_gate.sh](../../scripts/ci_gate.sh) | 本地 fail-closed 总门禁；`--regression/--conn-cap/--rate-1000/--multi-app/--all`；`ZLSTACK_REQUIRE_DPDK=1` 时无 libdpdk 即失败 |
-| [scripts/regression_test.sh](../../scripts/regression_test.sh) | 构建→重启→远程连通性验证全流程；支持 `--stress`（extreme/insane 级）、`--qps-regression`（严格 10k+ QPS）；退出码 0~5 分级 |
-| [scripts/regression_gate.sh](../../scripts/regression_gate.sh) | 回归门禁封装 |
-| [scripts/regression_test_dpdk.sh](../../scripts/regression_test_dpdk.sh) | DPDK 专项回归 |
-| [scripts/check_doc_links.py](../../scripts/check_doc_links.py) | 校验全站相对 Markdown 链接可解析（`--status` 附带缺状态标记清单） |
-| [scripts/gen_config_reference.py](../../scripts/gen_config_reference.py) | 从 `Config` 结构体生成 `docs/CONFIG_REFERENCE.md`；`--check` 过期即失败（CI 用） |
-| [scripts/validate_ci_test_summary.py](../../scripts/validate_ci_test_summary.py) | 校验测试汇总，防假绿 |
+| [scripts/gate/ci_gate.sh](../../scripts/gate/ci_gate.sh) | 本地 fail-closed 总门禁；`--regression/--conn-cap/--rate-1000/--multi-app/--all`；`ZLSTACK_REQUIRE_DPDK=1` 时无 libdpdk 即失败 |
+| [scripts/gate/regression_test.sh](../../scripts/gate/regression_test.sh) | 构建→重启→远程连通性验证全流程；支持 `--stress`（extreme/insane 级）、`--qps-regression`（严格 10k+ QPS）；退出码 0~5 分级 |
+| [scripts/gate/regression_gate.sh](../../scripts/gate/regression_gate.sh) | 回归门禁封装 |
+| [scripts/gate/regression_test_dpdk.sh](../../scripts/gate/regression_test_dpdk.sh) | DPDK 专项回归 |
+| [scripts/gate/check_doc_links.py](../../scripts/gate/check_doc_links.py) | 校验全站相对 Markdown 链接可解析（`--status` 附带缺状态标记清单） |
+| [scripts/lib/gen_config_reference.py](../../scripts/lib/gen_config_reference.py) | 从 `Config` 结构体生成 `docs/CONFIG_REFERENCE.md`；`--check` 过期即失败（CI 用） |
+| [scripts/gate/validate_ci_test_summary.py](../../scripts/gate/validate_ci_test_summary.py) | 校验测试汇总，防假绿 |
 
 GitHub Actions 工作流见 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)。
 

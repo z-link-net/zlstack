@@ -756,7 +756,7 @@ pub fn init() !void {
 
     // P2 阶段 A：offload_rx_gro 为真时 RX buffer 会标记 OL_RX_GRO（大段单段交付）。
     // 网卡 RSC/GRO 硬件能力须事先经 `ethtool -K <iface> rx-gro-hw on rx-checksum on` 开启，
-    // 能力探测/兼容性诊断并入 scripts/zlstack_doctor.sh；此处仅记录运行期提示，非致命。
+    // 能力探测/兼容性诊断并入 scripts/diag/zlstack_doctor.sh；此处仅记录运行期提示，非致命。
     // 若驱动不支持硬件 RSC/GRO，回退阶段 B（zlink ingestBatch 栈内软聚合，同经 rx_gro 门控）。
     if (config_mod.global.offload_rx_gro) {
         std.log.info("af_xdp.init: offload_rx_gro=on, RX bufs tagged OL_RX_GRO; ensure NIC rx-gro-hw via 'ethtool -K <iface> rx-gro-hw on rx-checksum on' (see zlstack_doctor.sh)", .{});

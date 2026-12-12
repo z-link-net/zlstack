@@ -42,7 +42,7 @@
 - `[global].af_xdp_fail_reason_path`：AF_XDP 启动失败原因落盘（默认 `/tmp/af_xdp_fail_reason.txt`；配置值（TOML 或 `ZLSTACK_AF_XDP_FAIL_REASON_PATH`）> `ZLSTACK_XDP_FAIL_REASON_FILE` > 默认）
 - `ZLSTACK_SHM_FWD_BUDGET`：SHM 单轮转发预算，默认 512，进程内首次读取后原子缓存
 - DPDK 批量回收：`rte_pktmbuf_free_bulk` + `packet_free_hook`，按 `free_cb` 分组批量释放；`ZLSTACK_DISABLE_BULK_FREE=1` 回退逐包回收
-- `scripts/start_dpdk.sh` 支持 `DPDK_QUEUES` / `APP_WORKERS` 覆盖
+- `scripts/ops/start_dpdk.sh` 支持 `DPDK_QUEUES` / `APP_WORKERS` 覆盖
 - 默认配置常量集中定义，减少硬编码漂移
 
 ## 架构
@@ -104,15 +104,15 @@ zig build -Dbackend=dpdk
 zig build test
 
 # 门禁（编译验证 + 双机连通性）
-./scripts/regression_test.sh          # 不带参数即含编译验证
-./scripts/ci_gate.sh                  # 本地 fail-closed 门禁
+./scripts/gate/regression_test.sh          # 不带参数即含编译验证
+./scripts/gate/ci_gate.sh                  # 本地 fail-closed 门禁
 ```
 
 ### 运行
 
 ```bash
 # AF_XDP 后端（已验证）
-./scripts/start_af_xdp.sh restart 1   # 1 个 App 监听 :8080
+./scripts/ops/start_af_xdp.sh restart 1   # 1 个 App 监听 :8080
 
 # TAP 后端（开发，零配置）
 ZLSTACK_BACKEND=tap ./zlstackd
@@ -166,7 +166,7 @@ src/
 
 ## 贡献
 
-请先阅读 [开发指南](docs/wiki/20-development-guide.md)。代码修改后必须通过全量单元测试 `zig build test` 与本地 Fail-Closed 门禁 `./scripts/ci_gate.sh`。涉及双机物理网络时，通过 `./scripts/regression_test.sh` 验证连通性。
+请先阅读 [开发指南](docs/wiki/20-development-guide.md)。代码修改后必须通过全量单元测试 `zig build test` 与本地 Fail-Closed 门禁 `./scripts/gate/ci_gate.sh`。涉及双机物理网络时，通过 `./scripts/gate/regression_test.sh` 验证连通性。
 
 ## 许可证
 

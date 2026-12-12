@@ -288,7 +288,7 @@ app_id = "web"       # 必需，字符串
 mempool_quota = 33554432  # 可选，该 App 的 SHM mempool 配额（字节）
 ```
 
-- `[topology]` 节（`daemon_cpus` / `app_cpus` / `numa_node`）**不参与运行时配置**：仅供 `scripts/start_af_xdp.sh` awk 读取做绑核与 NUMA 布局。
+- `[topology]` 节（`daemon_cpus` / `app_cpus` / `numa_node`）**不参与运行时配置**：仅供 `scripts/ops/start_af_xdp.sh` awk 读取做绑核与 NUMA 布局。
 - `[global].optimize` 同理是部署脚本专用键（构建模式解析，白名单不告警），zlstackd 运行时不读。
 
 ## 12. 内部专用字段（不可写 TOML，环境变量可调）

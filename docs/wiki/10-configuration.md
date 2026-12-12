@@ -29,7 +29,7 @@
 | `[debug]` | `TomlConfig.Debug` | debug/pcap/prometheus_* |
 | `[network]` `[mem]` `[af_xdp]` `[dpdk]` `[zlink]` `[ipc]` | 同名结构体 | 分领域配置 |
 | `[queues]` `[apps]` | `QueueConfig` / `AppConfig` 数组 | 表数组 |
-| `[topology]` | 无（脚本消费） | 仅供 `scripts/start_af_xdp.sh` awk 读取 |
+| `[topology]` | 无（脚本消费） | 仅供 `scripts/ops/start_af_xdp.sh` awk 读取 |
 
 **未知键校验**：默认对未知键打印 `config: unknown TOML key '<section>.<key>' has no effect` 告警；`ZLSTACK_CONFIG_STRICT=1` 时任一未知键返回 `error.UnknownConfigKey`，配合 `ZLSTACK_FAIL_FAST=true` 即 fail-closed。校验委托 [src/config/toml_validate.zig](../../src/config/toml_validate.zig)。
 
@@ -120,7 +120,7 @@
 
 - **逐参数详解**：[21 配置参数逐项详解](21-config-parameters-guide.md)（按 TOML 节组织：默认值、合法取值、覆盖关系、校验箝位、调优建议）
 - 参数说明：[配置参数指南](21-config-parameters-guide.md)
-- 全量字段：[docs/CONFIG_REFERENCE.md](../CONFIG_REFERENCE.md)，由 [scripts/gen_config_reference.py](../../scripts/gen_config_reference.py) 从 `Config` 自动生成；`--check` 校验过期（CI 用）
+- 全量字段：[docs/CONFIG_REFERENCE.md](../CONFIG_REFERENCE.md)，由 [scripts/lib/gen_config_reference.py](../../scripts/lib/gen_config_reference.py) 从 `Config` 自动生成；`--check` 校验过期（CI 用）
 - `[global].optimize` 由 `scripts/lib/build_common.sh` 按 env > TOML > ReleaseFast 解析（部署脚本专用键，白名单不告警）
 
 ## 编写依据

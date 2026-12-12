@@ -14,7 +14,7 @@ diag_path = "/tmp/zlstack.diag"
 # AF_XDP 启动失败原因落盘路径（默认 /tmp/af_xdp_fail_reason.txt，可配置覆盖）
 af_xdp_fail_reason_path = "/tmp/af_xdp_fail_reason.txt"
 # 编译优化模式: "Debug", "ReleaseFast", "ReleaseSafe"
-# 注意：该键仅由 scripts/start_af_xdp.sh 的构建流程读取；
+# 注意：该键仅由 scripts/ops/start_af_xdp.sh 的构建流程读取；
 # zlstackd 运行时配置（src/config.zig）不包含此字段。
 optimize = "ReleaseFast"
 # 调试日志
@@ -45,7 +45,7 @@ quic_dcid_len = 8
 #     只看 learn_miss_handshake 会把“学习根本没跑”读成全绿（20261107 真机踩过）。
 #   • 实测：round_robin 把新连接落片拉平（reg_by_shard 1.00 vs flow_hash 1.73–2.11），但包量仍不均
 #     （hits_by_shard 1.25–2.22×）且 QPS 无可测差异 ⇒ 默认保持 flow_hash，切换前先跑
-#     scripts/ab_quic_placement.sh 3 20 10 20 4 配对验收。非法值回落 flow_hash。
+#     scripts/bench/http/bench_ab.sh 配对验收（原 ab_quic_placement.sh 未入库）。非法值回落 flow_hash。
 quic_new_conn_placement = "flow_hash"
 # 每个队列的 RxWorker 数量。必须 > 0 才能从 AF_XDP RX ring 收包。
 rx_workers_per_queue = 1
@@ -256,7 +256,7 @@ offload_tx_udp_checksum = false
 offload_tx_tso = true
 # 是否开启 RX 聚合卸载 (默认 false，经 A/B 达标后开启) — P2 阶段 A/B 统一开关
 # 阶段 A：网卡硬件 RSC/GRO（须事先 ethtool -K <iface> rx-gro-hw on rx-checksum on，
-#          能力探测见 scripts/zlstack_doctor.sh）；开启后 af_xdp RX buffer 标记 OL_RX_GRO。
+#          能力探测见 scripts/diag/zlstack_doctor.sh）；开启后 af_xdp RX buffer 标记 OL_RX_GRO。
 # 阶段 B：回退 zlink 栈内软聚合（ingestBatch 同流连续有序段合并，摊薄 ACK/CC 簿记）。
 # 二者均经此开关映射到 zlink offload.rx_gro；不支持硬件聚合的网卡自动走阶段 B。
 offload_rx_gro = false

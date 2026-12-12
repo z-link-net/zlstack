@@ -1,0 +1,100 @@
+# zlstackd systemd 服务文件示例
+#
+# 安装:
+#   sudo install -m 0644 zlstack.service.example /etc/systemd/system/zlstack.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zlstack.service
+#
+# 模式切换：只改配置文件 /etc/zlstack/zlstack.toml，本 unit 不设置 ZLSTACK_BACKEND。
+#   [network]
+#   backend = "af_xdp"   # 默认；本示例的 ExecStartPre 按 AF_XDP 准备
+#   backend = "dpdk"     # 需 -Dbackend=dpdk 构建，并自行完成 vfio-pci 绑定/大页准备
+#   backend = "tap"      # 可注释掉 ethtool/bpffs/build_bpf 相关 ExecStartPre
+# backend 变更后必须 systemctl restart；zlstackd 不处理 SIGHUP，reload 不会重建后端。
+#
+# 注意：/etc/zlstack/zlstack.env 只放网卡与队列参数，不要放 ZLSTACK_BACKEND。
+
+[Unit]
+Description=ZLStack Userspace Protocol Stack Daemon
+Documentation=file:///usr/local/share/doc/zlstack/CONFIG_REFERENCE.md
+Wants=network-online.target
+After=network-online.target
+# 启动风暴保护：backend/配置错误时 zlstackd 会 fail-closed exit(1)，避免无限重启。
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# 非 root 运行：网卡/XDP/BPF 所需能力通过 ambient capabilities 授予。
+User=zlstack
+Group=zlstack
+EnvironmentFile=-/etc/zlstack/zlstack.env
+Environment=ZLSTACK_CONFIG_FILE=/etc/zlstack/zlstack.toml
+Environment=ZLSTACK_DAEMON=1
+Environment=MALLOC_ARENA_MAX=4
+Environment=LD_LIBRARY_PATH=/usr/local/lib/zlstack
+# 非 root 无法在 /var/run 根目录创建 socket，统一落到 RuntimeDirectory 下。
+Environment=ZLSTACK_IPC_PATH=/run/zlstack/zlstack.sock
+Environment=ZLSTACK_MGMT_PATH=/run/zlstack/zlstack-mgmt.sock
+
+RuntimeDirectory=zlstack
+RuntimeDirectoryMode=0750
+StateDirectory=zlstack
+StateDirectoryMode=0750
+LogsDirectory=zlstack
+LogsDirectoryMode=0750
+
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+
+# CAP_SYS_ADMIN 仅用于 bpffs mount/pin（ExecStartPre 以 root 执行），
+# 运行期仍需 CAP_NET_ADMIN/CAP_BPF/CAP_PERFMON 操作 XDP/XSK。
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_IPC_LOCK CAP_SYS_RESOURCE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_IPC_LOCK CAP_SYS_RESOURCE
+SecureBits=keep-caps
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zlstackd
+
+# 配置存在性检查（以服务用户身份执行）：缺失时 fail-closed，避免 daemon 用默认值静默启动。
+ExecStartPre=/bin/sh -c 'test -r /etc/zlstack/zlstack.toml || { echo "missing /etc/zlstack/zlstack.toml" >&2; exit 1; }'
+
+# ---- AF_XDP 模式的启动前准备（backend = "af_xdp"）----
+# 「+」前缀：这些准备步骤以 root 执行，主进程仍以 zlstack 用户运行。
+# ZLSTACK_IFACE / ZLSTACK_QUEUES / ZLSTACK_RING_ENTRIES 来自 /etc/zlstack/zlstack.env；
+# ZLSTACK_QUEUES 必须与 zlstack.toml 的 [af_xdp] queue_count 保持一致。
+ExecStartPre=+/bin/sh -c 'test -n "${ZLSTACK_IFACE:-}" || { echo "ZLSTACK_IFACE is not set in /etc/zlstack/zlstack.env" >&2; exit 1; }'
+ExecStartPre=+/usr/sbin/ethtool -L $ZLSTACK_IFACE combined $ZLSTACK_QUEUES
+ExecStartPre=+/usr/sbin/ethtool -G $ZLSTACK_IFACE rx $ZLSTACK_RING_ENTRIES tx $ZLSTACK_RING_ENTRIES
+ExecStartPre=+/usr/bin/install -d -o zlstack -g zlstack -m 0750 /sys/fs/bpf/zlstack
+ExecStartPre=+/usr/local/lib/zlstack/build_bpf.sh mount $ZLSTACK_IFACE plugin
+
+ExecStart=/usr/local/bin/zlstackd
+ExecStopPost=+/usr/local/lib/zlstack/build_bpf.sh unmount $ZLSTACK_IFACE
+
+Restart=always
+RestartSec=5
+# 优雅退出：留足时间释放 XSK/UMEM、IO owner 与 worker 线程。
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# ---- 安全加固 ----
+NoNewPrivileges=true
+# /usr /boot /etc 只读；/sys 保持可写（ethtool/XDP）。
+ProtectSystem=full
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
+# 明确不启用：ProtectKernelTunables（XDP/ethtool 需写 /sys）、
+# PrivateDevices（网卡设备/大页）、PrivateTmp（/tmp/zlstack.diag 需外部可见）。
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+# zlstack-crontab -- nightly soak CI cron template
+# Install: crontab /opt/zlstack/scripts/zlstack-crontab
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+# Nightly soak CI: build test -> 4h stepped soak -> regression gate
+# Artifacts: /tmp/zlstack-gates/nightly-YYYYMMDD/
+0 2 * * * /opt/zlstack/scripts/nightly_cron.sh >> /var/log/zlstack-nightly-cron.log 2>&1

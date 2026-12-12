@@ -51,7 +51,7 @@ fn log(
 }
 
 /// 结构化门禁记录是由
-/// scripts/validate_ci_test_summary.py 消费的契约。它们不得与测试
+/// scripts/gate/validate_ci_test_summary.py 消费的契约。它们不得与测试
 /// 日志共用 stderr：在 `> log 2>&1` 下两个流指向同一文件描述，
 /// 并发的 `std.log` 刷新可能给记录加前缀（观察到
 /// `tx_frames=TEST_GATE_RUN 409/666 ...`，runs=665 而 executed=666）。每条记录

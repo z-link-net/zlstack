@@ -127,7 +127,7 @@ const dpdk_default_rss_key = [40]u8{
 };
 
 /// AF_XDP ethtool 配置的 RSS Toeplitz 密钥（40 字节）
-/// 来源：zlstack/scripts/start_af_xdp.sh → RSS_KEY
+/// 来源：zlstack/scripts/ops/start_af_xdp.sh → RSS_KEY
 const af_xdp_ethtool_rss_key = [40]u8{
     0x55, 0x50, 0x00, 0xae, 0x96, 0x78, 0xe5, 0x57,
     0xf6, 0x49, 0x98, 0x98, 0xdd, 0xf4, 0x85, 0xec,

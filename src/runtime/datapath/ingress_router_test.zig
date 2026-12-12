@@ -428,7 +428,7 @@ test "QuicSrcLadder: 判据链逐环计数与守恒口径" {
     for (ladder) |v| try testing.expectEqual(@as(u64, 0), v);
     try testing.expect(router.quicSrcLadderSelfCheck());
 
-    // 枚举下标与 scripts/run_6ip_h3_bench.sh 的 LADDER_NAMES 逐项对应，改动必须同步
+    // 枚举下标与 scripts/bench/h2h3/run_6ip_h3_bench.sh 的 LADDER_NAMES 逐项对应，改动必须同步
     try testing.expectEqual(@as(usize, 8), QuicSrcLadder.count);
     try testing.expectEqual(@as(u8, 3), @intFromEnum(QuicSrcLadder.initial_scid_empty));
     try testing.expectEqual(@as(u8, 4), @intFromEnum(QuicSrcLadder.initial_scid_nonempty));
