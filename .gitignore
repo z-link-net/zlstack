@@ -12,8 +12,6 @@ zldoc
 zlstack-cli
 zlbench
 
-vendor
-
 zig-*
 .zig-*
 

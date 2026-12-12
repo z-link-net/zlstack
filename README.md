@@ -1,8 +1,5 @@
 # zlstack - 用户态网络栈
 
-[![Zig](https://img.shields.io/badge/Zig-0.16.0--dev-orange)](https://ziglang.org/)
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-
 > 文档导航：[**Wiki 首页**](docs/wiki/Home.md)
 
 **zlstack** 是一个用 Zig 编写的用户态网络栈，基于 `zlink` 协议引擎构建。它**像内核协议栈一样作为用户态常驻服务运行**，多个用户态应用通过 UDS 控制面自动注册并共享同一数据面，经 ABI 契约与 SHM 数据面交互，支持三种后端（TAP、AF_XDP、DPDK）。
@@ -21,15 +18,15 @@
 
 当前状态：AF_XDP 数据面有真实双机基准记录；TAP 是开发/联调主路径；DPDK 仍为实验性（af_packet vdev 已跑通，`rte_eth` 硬件路径待验证）。
 
-| 能力 | 状态 |
-|------|------|
-| TAP 后端 | 可用（开发/联调主路径） |
-| AF_XDP 后端 | 已验证（real mode + zero-copy，双机基准记录） |
-| DPDK 后端 | 实验性（af_packet vdev，rte_eth 硬件路径待验证） |
-| 多 App 隔离 | 已验证（App restart 不连坐其它 App） |
-| TCP / UDP | TCP 已实现（BBR/NewReno）；UDP 已支持 |
-| 代码规模 | `src/` 358 个 `.zig` 文件、101,343 行；顶层 899 个测试声明（894 命名 + 5 匿名） |
-| 文档规模 | `docs/wiki/` 22 页（01-21 + Home） |
+| 能力        | 状态                                                                            |
+| ----------- | ------------------------------------------------------------------------------- |
+| TAP 后端    | 可用（开发/联调主路径）                                                         |
+| AF_XDP 后端 | 已验证（real mode + zero-copy，双机基准记录）                                   |
+| DPDK 后端   | 实验性（af_packet vdev，rte_eth 硬件路径待验证）                                |
+| 多 App 隔离 | 已验证（App restart 不连坐其它 App）                                            |
+| TCP / UDP   | TCP 已实现（BBR/NewReno）；UDP 已支持                                           |
+| 代码规模    | `src/` 358 个 `.zig` 文件、101,343 行；顶层 899 个测试声明（894 命名 + 5 匿名） |
+| 文档规模    | `docs/wiki/` 22 页（01-21 + Home）                                              |
 
 双机基准记录（真实 AF_XDP，详见 [docs/dual-host-benchmark.md](docs/dual-host-benchmark.md)；数值随机器与负载变化）：
 
@@ -129,13 +126,13 @@ const listener_id = try zlstack.abi.zig_api.listen(8080);
 
 配置通过 `zlstack.toml`（默认）或 `ZLSTACK_` 前缀环境变量提供。核心项：
 
-| 配置 | 说明 | 默认 |
-|------|------|------|
-| `network.backend` | 后端（`tap` / `af_xdp` / `dpdk`） | `af_xdp` |
-| `af_xdp.queue_count` | 物理队列数 | `1` |
-| `global.workers` / `processing_workers` | 处理线程拓扑 | `1` / `0`（0 表示按 App 自动推导） |
-| `mem.zero_copy` | XDP_ZEROCOPY 开关 | `true` |
-| `af_xdp.software_rss` | 软件 RSS（对称流哈希） | `true` |
+| 配置                                    | 说明                              | 默认                               |
+| --------------------------------------- | --------------------------------- | ---------------------------------- |
+| `network.backend`                       | 后端（`tap` / `af_xdp` / `dpdk`） | `af_xdp`                           |
+| `af_xdp.queue_count`                    | 物理队列数                        | `1`                                |
+| `global.workers` / `processing_workers` | 处理线程拓扑                      | `1` / `0`（0 表示按 App 自动推导） |
+| `mem.zero_copy`                         | XDP_ZEROCOPY 开关                 | `true`                             |
+| `af_xdp.software_rss`                   | 软件 RSS（对称流哈希）            | `true`                             |
 
 > 表中默认值取自 `src/config_types.zig` 的 `Config` 结构体（`src/config.zig` 仅 re-export 并保留解析逻辑）；构建期 `-Dbackend` 默认 `tap`，与运行时后端默认 `af_xdp` 是两件事。
 

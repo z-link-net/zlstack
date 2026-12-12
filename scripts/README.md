@@ -224,7 +224,7 @@
 
 ## 十一、压机侧辅助工具与长连接 (Loadgen Tools)
 
-> 目录说明：工具位于 [`../tools/bench/`](../tools/bench/)，不属于 `scripts/` 分类目录。
+> 目录说明：工具位于 [`../tools/bench/`](../tools/bench/)，构建与用法见 [tools/bench/README.md](../tools/bench/README.md)。
 
 位于 `tools/bench/` 目录：
 
@@ -235,7 +235,6 @@
 | `run_multi_ip_holder.sh` | 协同 2 台发压机、6 个源 IP 冲刺超高并发长连接（C10k~C100k+） |
 | `remote_wrk.sh` | SSH 远程标准 wrk 压测包装器（支持并发与持续时间参数） |
 | `remote_wrk2.sh` | SSH 远程 wrk2 速率受限压测包装器（支持 `--rate` 参数） |
-| `run_rate_sweep.sh` | 固定速率梯度扫描器 |
 | `perf_collect.sh` | 抓取 SUT 进程 CPU 热点（`perf record`）与生成火焰图 |
 | `libbind.c` | 发压端 LD_PRELOAD 库，拦截 `connect` 并绑定源 IP，同时启用 `IP_BIND_ADDRESS_NO_PORT` |
 
