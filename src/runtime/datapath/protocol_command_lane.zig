@@ -1,0 +1,297 @@
+//! AppProtocolRuntime 命令通道管理（protocol_command_lane）。
+//!
+//! 负责跨线程向 AppProtocolRuntime 提交同步/异步协议命令（send, send_batch, recv, close, accept）：
+//! - Command 入队、Futex 同步等待、状态门控
+//! - Worker 端批量消费与协议分发 (drainProtocolCommands)
+//! - 唤醒节流与批处理聚合
+
+const std = @import("std");
+const zlink = @import("zlink");
+const completion = @import("../../core/completion.zig");
+const app_protocol_runtime = @import("../app/app_protocol_runtime.zig");
+const AppProtocolRuntime = app_protocol_runtime.AppProtocolRuntime;
+const ProtocolCommand = app_protocol_runtime.ProtocolCommand;
+const ProtocolCommandWakeFn = app_protocol_runtime.ProtocolCommandWakeFn;
+
+pub fn enqueueProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolCommand) !void {
+    _ = self.command_lane.admissions.fetchAdd(1, .seq_cst);
+    defer _ = self.command_lane.admissions.fetchSub(1, .seq_cst);
+    if (self.command_lane.state.load(.seq_cst) != .enabled) {
+        _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
+        return error.RuntimeNotReady;
+    }
+    if (!self.command_lane.queue.push(command)) {
+        _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
+        return error.WouldBlock;
+    }
+    _ = self.command_lane.enqueued.fetchAdd(1, .monotonic);
+    // P0-PERF: MpscQueue 天然支持多生产者并发 push 与单消费者 popBatch。
+    // 消除全局 lockCommandGate 粗粒度自旋锁，彻底消除高并发下的锁竞争与 cacheline 颠簸。
+    const wake_edge = self.command_lane.wake_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
+    if (wake_edge) {
+        if (self.command_lane.wake_fn) |wake_fn| {
+            if (self.command_lane.wake_user_data) |user_data| wake_fn(user_data);
+        }
+    }
+}
+
+pub fn waitProtocolCommand(_: *AppProtocolRuntime, command: *ProtocolCommand) !void {
+    var spins: usize = 0;
+    while (!command.done.load(.acquire)) : (spins += 1) {
+        if (spins < 2048) {
+            std.atomic.spinLoopHint();
+        } else {
+            command.waiter_sleeping.store(true, .seq_cst);
+            if (command.done.load(.seq_cst)) {
+                command.waiter_sleeping.store(false, .monotonic);
+                break;
+            }
+            const observed = command.done_seq.load(.acquire);
+            var timeout = std.os.linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+            _ = std.os.linux.futex(
+                @ptrCast(&command.done_seq),
+                .{ .cmd = .WAIT, .private = true },
+                observed,
+                .{ .timeout = &timeout },
+                null,
+                0,
+            );
+            command.waiter_sleeping.store(false, .monotonic);
+        }
+    }
+    if (command.result_error) |err| return err;
+}
+
+pub fn submitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolCommand) !void {
+    try enqueueProtocolCommand(self, command);
+    try waitProtocolCommand(self, command);
+}
+
+pub fn completeProtocolCommand(command: *ProtocolCommand) void {
+    // 等待者拥有命令存储，一旦 done 可见即可销毁它。
+    // 在发布该最终标志前完成所有 futex 访问。
+    // done 之前的唤醒可能导致一次额外定时等待（至多 100 us）。
+    command.done_seq.store(1, .seq_cst);
+    if (command.waiter_sleeping.load(.seq_cst)) {
+        _ = std.os.linux.futex(
+            @ptrCast(&command.done_seq),
+            .{ .cmd = .WAKE, .private = true },
+            std.math.maxInt(u32),
+            .{ .val2 = 0 },
+            null,
+            0,
+        );
+    }
+    command.done.store(true, .seq_cst);
+}
+
+pub fn enableProtocolCommandLane(self: *AppProtocolRuntime) void {
+    self.lockCommandGate();
+    defer self.unlockCommandGate();
+    self.command_lane.wake_pending.store(false, .release);
+    self.command_lane.state.store(.enabled, .seq_cst);
+}
+
+pub fn setProtocolCommandWakeFn(
+    self: *AppProtocolRuntime,
+    wake_fn: ?ProtocolCommandWakeFn,
+    user_data: ?*anyopaque,
+) void {
+    self.lockCommandGate();
+    self.command_lane.wake_user_data = user_data;
+    self.command_lane.wake_fn = wake_fn;
+    self.unlockCommandGate();
+}
+
+pub fn disableProtocolCommandLane(self: *AppProtocolRuntime) void {
+    self.lockCommandGate();
+    self.command_lane.state.store(.draining, .seq_cst);
+    while (self.command_lane.admissions.load(.seq_cst) != 0) {
+        std.atomic.spinLoopHint();
+    }
+    self.rejectPendingProtocolCommands();
+    self.command_lane.wake_pending.store(false, .release);
+    while (self.command_lane.inflight.load(.acquire) != 0) {
+        std.atomic.spinLoopHint();
+    }
+    self.command_lane.state.store(.disabled, .seq_cst);
+    self.unlockCommandGate();
+}
+
+pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
+    if (budget == 0) return 0;
+    if (self.command_lane.queue.len() == 0) return 0;
+    // 归因入口标注（立项 20261106 特性二）：命令通道批量执行归 control 角色，
+    // 在本入口标注一次即覆盖本作用域内全部嵌套取锁点（含尾部 notifyPendingCompletions）。
+    const prev_caller = app_protocol_runtime.enterLockCaller(.control);
+    defer app_protocol_runtime.exitLockCaller(prev_caller);
+    var command_items: [app_protocol_runtime.PROTOCOL_COMMAND_BATCH_CAPACITY]?*ProtocolCommand = undefined;
+    const count = blk: {
+        _ = self.command_lane.admissions.fetchAdd(1, .seq_cst);
+        defer _ = self.command_lane.admissions.fetchSub(1, .seq_cst);
+        if (self.command_lane.state.load(.seq_cst) != .enabled) return 0;
+        const popped = self.command_lane.queue.popBatch(command_items[0..@min(command_items.len, budget, app_protocol_runtime.PROTOCOL_COMMAND_LOCK_SLICE)]);
+        var inflight: usize = 0;
+        for (command_items[0..popped]) |maybe_command| {
+            if (maybe_command != null) inflight += 1;
+        }
+        if (inflight != 0) _ = self.command_lane.inflight.fetchAdd(inflight, .acq_rel);
+        break :blk popped;
+    };
+    if (count == 0) {
+        self.finishProtocolCommandWake();
+        return 0;
+    }
+    defer self.finishProtocolCommandWake();
+
+    const owner_id = self.context.enterConfiguredExecution() catch |err| {
+        for (command_items[0..count]) |maybe_command| {
+            if (maybe_command) |command| {
+                command.result_error = err;
+                _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
+                completeProtocolCommand(command);
+                _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
+            }
+        }
+        return count;
+    };
+    defer self.context.leaveExecution(owner_id) catch |leave_err| {
+        std.log.err("AppProtocolRuntime command execution owner release failed app={} shard={} owner={} err={}", .{ self.app.slot, self.shard_index, owner_id, leave_err });
+    };
+    // 本批命令目标为同一 AppShard Engine。为整个有界批次
+    // 复用一次协议锁获取；每条命令
+    // 仍按 FIFO 顺序在其生产者观察到 done 前完成。
+    self.lockProtocol();
+    var notify_completions = false;
+    for (command_items[0..count]) |maybe_command| {
+        const command = maybe_command orelse continue;
+        switch (command.kind) {
+            .send => {
+                const result = self.sendLocked(command.handle, command.data);
+                if (result) |bytes| {
+                    command.result_bytes = bytes;
+                } else |err| {
+                    command.result_error = err;
+                }
+            },
+            .send_lent => {
+                if (command.app) |app| {
+                    const result = self.sendLentLocked(app, command.handle, command.chunk_idx, command.generation, command.data);
+                    if (result) |res| {
+                        command.result_bytes = res.bytes;
+                        command.transferred_ownership = res.transferred_ownership;
+                    } else |err| {
+                        command.result_error = err;
+                    }
+                } else {
+                    command.result_error = error.BadFd;
+                }
+            },
+            .send_batch => {
+                _ = self.command_lane.send_batch_commands.fetchAdd(1, .monotonic);
+                _ = self.command_lane.send_batch_items.fetchAdd(command.batch.len, .monotonic);
+                for (command.batch) |*item| {
+                    const result = self.sendLocked(item.handle, item.data);
+                    if (result) |bytes| {
+                        item.result_bytes = bytes;
+                        item.result_done = true;
+                        if (bytes < item.data.len) break;
+                    } else |err| {
+                        item.result_error = err;
+                        item.result_done = true;
+                        if (err == error.WouldBlock or err == error.NoMem) break;
+                    }
+                }
+            },
+            .send_lent_batch => {
+                _ = self.command_lane.send_batch_commands.fetchAdd(1, .monotonic);
+                _ = self.command_lane.send_batch_items.fetchAdd(command.lent_batch.len, .monotonic);
+                if (command.app) |app| {
+                    for (command.lent_batch) |*item| {
+                        const result = self.sendLentLocked(app, item.handle, item.chunk_idx, item.generation, item.data);
+                        if (result) |res| {
+                            item.result_bytes = res.bytes;
+                            item.transferred_ownership = res.transferred_ownership;
+                            item.result_done = true;
+                            if (res.bytes < item.data.len) break;
+                        } else |err| {
+                            item.result_error = err;
+                            item.result_done = true;
+                            if (err == error.WouldBlock or err == error.NoMem) break;
+                        }
+                    }
+                } else {
+                    for (command.lent_batch) |*item| {
+                        item.result_error = error.BadFd;
+                        item.result_done = true;
+                    }
+                }
+            },
+            .recv => {
+                const result = self.recvCopyLocked(command.handle, command.output);
+                if (result) |bytes| {
+                    command.result_bytes = bytes;
+                } else |err| {
+                    command.result_error = err;
+                }
+            },
+            .close => self.closeLocked(command.handle) catch |err| {
+                command.result_error = err;
+            },
+            .accept => {
+                notify_completions = true;
+                command.result_handle = self.acceptLocked(command.handle) catch |err| blk: {
+                    command.result_error = err;
+                    break :blk 0;
+                };
+            },
+        }
+        _ = self.command_lane.executed.fetchAdd(1, .monotonic);
+        completeProtocolCommand(command);
+        _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
+    }
+    self.unlockProtocol();
+    if (notify_completions) self.notifyPendingCompletions();
+    return count;
+}
+
+pub fn finishProtocolCommandWake(self: *AppProtocolRuntime) void {
+    if (self.command_lane.queue.len() == 0)
+        self.command_lane.wake_pending.store(false, .release);
+}
+
+pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {
+    while (true) {
+        var command_items: [64]?*ProtocolCommand = undefined;
+        const count = self.command_lane.queue.popBatch(&command_items);
+        if (count == 0) break;
+        for (command_items[0..count]) |maybe_command| {
+            const command = maybe_command orelse continue;
+            command.result_error = error.RuntimeNotReady;
+            _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
+            completeProtocolCommand(command);
+        }
+    }
+}
+
+pub fn notifyPendingCompletions(self: *AppProtocolRuntime) void {
+    var batch: [16]completion.Completion = undefined;
+    self.lockProtocol();
+    var count: usize = 0;
+    if (self.completion_fn != null) {
+        while (count < batch.len) : (count += 1) {
+            batch[count] = self.pollCompletion() orelse break;
+        }
+    }
+    self.unlockProtocol();
+    self.notifyCompletions(batch[0..count]);
+}
+
+pub fn lockCommandGate(self: *AppProtocolRuntime) void {
+    while (self.command_lane.gate.cmpxchgWeak(false, true, .acquire, .monotonic) != null)
+        std.atomic.spinLoopHint();
+}
+
+pub fn unlockCommandGate(self: *AppProtocolRuntime) void {
+    self.command_lane.gate.store(false, .release);
+}

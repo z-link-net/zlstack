@@ -1,0 +1,362 @@
+
+
+[topology]
+# 数据面 Daemon 绑定的物理 CPU 集合（NUMA Node 0，避开 CPU 0 系统核）
+daemon_cpus = "1-7"
+# Web 应用层绑定的物理 CPU 集合（NUMA Node 1，专属独立核）
+app_cpus = "8-15"
+# 物理网卡所属主 NUMA 节点
+numa_node = 0
+
+[global]
+# 诊断输出文件路径（默认 /tmp/zlstack.diag，可用配置覆盖）
+diag_path = "/tmp/zlstack.diag"
+# AF_XDP 启动失败原因落盘路径（默认 /tmp/af_xdp_fail_reason.txt，可配置覆盖）
+af_xdp_fail_reason_path = "/tmp/af_xdp_fail_reason.txt"
+# 编译优化模式: "Debug", "ReleaseFast", "ReleaseSafe"
+# 注意：该键仅由 scripts/start_af_xdp.sh 的构建流程读取；
+# zlstackd 运行时配置（src/config.zig）不包含此字段。
+optimize = "ReleaseFast"
+# 调试日志
+debug = false
+# 处理线程数量。在 many_to_many 模式下必须 > rx_count = queue_count * rx_workers_per_queue，
+# 否则 processing_workers=0 导致 zlwebserver 启动时 BadFd 崩溃。
+# 4 队列 × 4 processing workers；App 协议分片数由 app_shard_count 决定（匹配 App worker 数）
+workers = 8
+# 为 App Runtime 预留的非 IO worker shard 数（1..=16）。
+# effective_workers = max(workers, queue_count) + max_apps；每多一个 shard
+# 都会初始化独立的 RuntimeContext，无多 App 需求时保持默认 4。
+# max_apps = 4
+processing_workers = 4
+# 每个 App 的协议分片数。必须与 App worker 数一致（本 bench 为 2），不要盲目匹配 queue_count：
+# 4 shards + 2 App workers 会让 4 个协议分片争抢 2 个 App worker，h1/h2 吞吐减半、p99 翻倍。
+app_shard_count = 2
+# QUIC 1-RTT 短头包的 DCID 定长（CID 路由表的键长）。短头不带长度字段，
+# 必须与 App 侧 SCID 生成长度严格一致（zlquic native = 8）。
+# 配 0 = 关闭 CID 路由表，纯走五元组路由。观测面：CID_ROUTE 行。
+quic_dcid_len = 8
+# 特性一（20261106 W1）：QUIC Initial 长头新连接 placement 策略。flow_hash=关闭态(默认), round_robin, least_loaded。
+# 20261107 修正・复核（真机已验证，见设计稿 §8）：
+#   • 旧实现只在「Initial 且 SCID 长度为 0」时选片，而本仓库客户端的 Initial 100% 带非空 SCID
+#     （QUIC_SRC ladder：initial_scid_empty=0 / nonempty=614），使非 flow_hash 两档曾是静默 no-op。
+#   • 现在 Initial 表 miss 即选片，并把客户端 SCID 一并登记到同一分片（Cs→X）；出向学习才能反查成功。
+#   • 验收四个计数（CID_ROUTE 行）：placement=[直方图] 非零、learn_tx_hdr>0、
+#     learn_egress ≥ placement 合计（真机每连接出 3 个长头⇒≈3×）、learn_miss_handshake≈0。
+#     只看 learn_miss_handshake 会把“学习根本没跑”读成全绿（20261107 真机踩过）。
+#   • 实测：round_robin 把新连接落片拉平（reg_by_shard 1.00 vs flow_hash 1.73–2.11），但包量仍不均
+#     （hits_by_shard 1.25–2.22×）且 QPS 无可测差异 ⇒ 默认保持 flow_hash，切换前先跑
+#     scripts/ab_quic_placement.sh 3 20 10 20 4 配对验收。非法值回落 flow_hash。
+quic_new_conn_placement = "flow_hash"
+# 每个队列的 RxWorker 数量。必须 > 0 才能从 AF_XDP RX ring 收包。
+rx_workers_per_queue = 1
+# Completion poll interval: 积极回收已完成描述符
+completion_poll_interval = 1
+# TX flush poll interval: 提升 4 倍刷新频率消除排队延迟
+tx_flush_poll_interval = 2
+# 批处理深度。注意：修改此值需重新编译以对齐 zlink 内部数组。
+batch_size = 1024
+# TX 描述符单轮派发预算（默认 256，高吞吐扩至 1024）
+tx_submit_budget = 1024
+# CPU 亲和性模式: "none", "flow_hash", "core_local"
+affinity = "core_local"
+# 管理面 UDS Socket 路径
+mgmt_path = "/var/run/zlstack-mgmt.sock"
+# 队列与工作者线程映射模式: "one_to_one", "many_to_many", "adaptive"
+worker_mode = "many_to_many"
+# 新架构: AppShard 拥有协议处理权，QueueOwner 仅做物理 IO（P5 门禁）
+app_shard_protocol_owner = true
+# 新架构: 使用 Typed TX Descriptor 替代 AppTxCopy（P7 门禁）
+typed_tx_descriptor = true
+# SPSC 队列容量（针对 30k~100k 高并发突发防溢出，优化为 16384，省下 768MB 内存并保持充裕突发缓冲）
+rx_spsc_capacity = 16384
+# Ingress 回退描述符扫描缓冲区容量（对齐科学默认值 8192，节省 ~14MB）
+rx_ingress_deferred_capacity = 8192
+# 阶段回退/溢出队列容量（优化为 16384，节省 ~500MB 内存）
+deferred_backlog_capacity = 16384
+# IngressRouter 流表总容量（32 个分片均分；65536 满足 48k~50k 峰值并发且保持 ~75% 装载率，节省约 16.5MB 内存）
+flow_table_capacity = 65536
+# App-to-QueueOwner TX 描述符投递队列深度（2048 足够瞬发缓冲，节省约 12MB/queue）
+app_tx_mailbox_capacity = 2048
+# UMEM 借出 TX 投递队列深度（16384 满足大并发突发投递，节省约 1.5MB/app）
+lent_tx_mailbox_capacity = 16384
+# IngressRouter 监听器哈希表容量（开放寻址，1024 槽位满足 >500 监听器，节省 ~17.5MB 内存）
+listener_table_capacity = 1024
+# 自适应动态批处理算法 (EWMA Adaptive Batching)
+adaptive_batching = true
+adaptive_min_budget = 64
+adaptive_max_budget = 2048
+adaptive_ewma_alpha = 0.2
+
+# ============================================================================
+# 空闲自适应休眠与功耗配置 (Worker Idle Sleep Tuning)
+# ============================================================================
+# 进入休眠前的自旋空转轮数 (0=无工作立即休眠, 16~32=平滑防抖自旋, >1000=偏向忙轮询)
+worker_idle_spin_count = 128
+# 一级空闲 (短间隙/轻突发) 微休眠时长 (微秒, 默认 100µs, 0=纯忙轮询)
+worker_idle_sleep_min_us = 100
+# 二级空闲 (请求稀疏) 中度休眠时长 (微秒, 默认 1000µs 即 1ms)
+worker_idle_sleep_med_us = 1000
+# 三级空闲 (完全无流量) 深度休眠时长 (毫秒, 默认 10ms, 彻底降低空闲 CPU 与功耗)
+worker_idle_sleep_max_ms = 10
+# IO Worker 空闲阻塞检测阈值 (微秒, 默认 1000µs, 0=纯忙轮询)
+io_idle_block_us = 1000
+
+[ipc]
+# 跨进程 UDS 与应用层流水线阶段队列深度（16384 精准覆盖 50k 峰值，大幅降低常驻内存）
+max_tcp_conn = 16384
+max_pending_accepts = 16384
+max_pending_tx = 16384
+max_events = 16384
+deferred_backlog_capacity = 16384
+
+
+[network]
+# 运行后端: "dpdk", "af_xdp", "tap"
+backend = "af_xdp"
+# 绑定的物理网卡接口名（如未指定其他网络属性，将自动识别物理网卡的 MAC、IP、掩码、MTU 与网关）
+interface = "ens16f1"
+# 接口掩码：注释时按网卡自动探测；显式设置则强制使用
+# netmask = "255.255.255.0"
+# 虚拟 IP 地址 - 未指定时自动识别
+ip = "192.168.2.148"
+mac = "6c:92:bf:27:e6:82"
+gateway = "192.168.2.21"
+# IPv6 本地地址 - 设置后引擎启用 IPv6 双栈（TCP/UDP/ICMPv6）
+# BPF XDP 程序已支持 IPv6 (0x86DD) 重定向 + 软件 RSS 哈希分发
+# zlink 引擎已实现 listen6/openUdp6/IPv6 TX/ICMPv6 NDP 全路径
+# 取消注释并设置地址即可启用 IPv6 双栈监听
+# ipv6 = "fd00::1"
+# 最大传输单元 MTU (默认 1500)
+# mtu = 1500
+
+[dpdk]
+port = "net_af_packet0"
+interface = "ens16f1"
+queue_count = 4
+mempool_size = 65536
+use_hugepages = true
+auto_detect = true
+use_vdev = true
+vdev_type = "af_packet"
+
+
+# 可选 DNS 上游（用户态 DNS 客户端仍在开发中；不读取 resolv.conf）。
+# 仅支持 IPv4 地址，禁止 127.0.0.0/8，最多两个上游。
+# [dns]
+# servers = ["192.0.2.53:53"] # 示例地址，需替换为实际可达的服务器
+# timeout_ms = 1000            # 单次等待：100..5000 毫秒
+# attempts = 2                 # 每个上游的尝试次数：1..3
+[mem]
+# Typed AF_XDP RX adoption uses the authenticated physical-RX sidecar directly
+# in the App Engine; TAP/legacy packets still fall back to the clone path.
+# Strict TX/CQ and lifecycle gates remain required for this mode.
+typed_rx_zero_copy = true
+# 是否开启硬件零拷贝（根因叙事见 docs/CONFIG_ROOT_CAUSE.md §1，2026-09-07
+# 复启评估通过：copy 基线过 L4 + accounting 守恒）
+zero_copy = true
+# 每个队列分配 of UMEM 内存大小 (MB)
+# 科学缩容: 256MB UMEM = 65,536 chunks (4096B/chunk)，num_chunks / 4 = 16,384
+# 完美对齐 lend_chunks = 16384，省下 3GB 物理内存，同时完整承载 50k 高并发
+umem_size_mb = 256
+# 数据包前置预留空间 (bytes) - 必须匹配内核 XDP HR (256)
+packet_headroom = 256
+
+[af_xdp]
+# 4 物理队列配置
+queue_count = 4
+# 环形缓冲区条目数 (必须是 2 的幂) - 设为 8192 以匹配 ens16f0 的硬件限制
+rx_entries = 8192
+# TX ring 与网卡硬件环 8192 匹配
+tx_entries = 8192
+# fill_entries 优化为 16384，确保 50k 并发突发时 Fill Ring 仍有充分余量
+fill_entries = 16384
+# Completion ring 优化为 16384，避免 completion backlog
+comp_entries = 16384
+# 借出池 chunk 数量设为 16384 (64MB)，满足 50,000+ 并发零拷贝突发
+lend_chunks = 16384
+umem_headroom = 256
+# 是否强制使用大页内存
+hugepages = true
+# 禁用软件校验和计算以提升 PPS
+disable_checksum = true
+# XDP socket bind flags: 0 = Default (Try XDP_ZEROCOPY, fallback to XDP_COPY)
+#                        2 = XDP_COPY (Force copy mode, 2-3x performance loss)
+#                        4 = XDP_ZEROCOPY (Force zero-copy mode, hardware DMA)
+# 根因/选型叙事见 docs/CONFIG_ROOT_CAUSE.md §5。
+bind_flags = 4
+# 启用软件 RSS：基于对称流哈希（大小序归一化 4 元组）均匀分发到多队列
+# P0-FIX 2026-08-26 根因叙事见 docs/CONFIG_ROOT_CAUSE.md §3
+# （硬件 RSS 的 ctx->rx_queue_index 与 XSK 绑定索引不一致致冻结）。
+# P0-Task2 2026-09-08: 对称流哈希已实现（bpf flow_hash），daemon 侧
+# 已修复多队列 XSK 绑定缺陷（ifindex 广播 + 逐队列健康检查 + 严格就绪屏障），
+# 8 队列下开启软件 RSS 实现多核线性扩容。
+software_rss = false
+# need_wakeup 模式控制内核 NAPI 的唤醒机制。
+# 完整根因叙事见 docs/CONFIG_ROOT_CAUSE.md §2。
+# 当前选择 busy-poll（use_need_wakeup=false）：低延迟、TX 稳定；
+# need_wakeup=true 已验证有 NAPI 唤醒时序问题（fill ring 满时 stall）。
+use_need_wakeup = false
+# TX kick 批量阈值：累积 N 个 TX 描述符后再触发 poll+sendto 唤醒（默认 32）
+# 减少 need_wakeup 模式下的系统调用次数，提升小包发送性能
+# TX kick 批量阈值（黄金值 16，自适应机制兼顾小包即时与大并发系统调用聚合）
+tx_kick_threshold = 16
+# 空闲时的休眠间隔 (微秒)：10 = 无包时短暂让出 CPU，彻底消除无谓忙轮询
+wakeup_us = 10
+# XSKMAP 固定路径 (必须与外部 XDP 程序加载器一致)
+xskmap_pin = "/sys/fs/bpf/zlstack/xsks_map"
+# XDP_PORTSMAP 固定路径 (必须与外部 XDP 程序加载器一致)
+portsmap_pin = "/sys/fs/bpf/zlstack/xdp_ports"
+# XDP 加载模式: "plugin" (挂载在已有的 XDP 插槽/插件形式), "standalone" (一步到位独立转发形式)
+# 修复：禁用 XDP redirect 模式，直接使用 AF_XDP 接收数据包，避免 XDP 程序与 AF_XDP socket 冲突
+mode = "plugin"
+
+
+[zlink]
+# 每分片支持的最大 TCP 连接数（4 分片 × 16384 = 单实例 65536 连接，完美覆盖 50k 压测并节省 4GB 内存）
+max_tcp_conn = 16384
+# 最大等待连接队列
+max_pending_accepts = 16384
+# 每分片支持的最大 UDP 会话数
+max_udp_sessions = 4096
+# 每分片支持的最大监听器数量（默认 2048）
+max_listeners = 4096
+# 定时器容量（单分片 16384，4 分片合计 65536）
+timer_capacity = 16384
+# 最大事件队列长度（必须是 2 的幂）
+max_events = 16384
+# 最大挂起发送项数量（必须是 2 的幂）
+max_pending_tx = 16384
+# 乱序包处理模式: "list", "fast_slots", "bitmap_segmented"
+ooo_mode = "bitmap_segmented"
+# 每连接最大接收缓冲帧数 (控制物理 ConnRxQueue 项数，设为 1024 防止高并发 UDP/QUIC 单监听句柄突发丢包)
+max_rx_frames_per_conn = 1024
+# 连接默认 RX 环容量 (设为 1024 与 max_rx_frames_per_conn 对齐)
+default_ring_capacity = 1024
+# TCP 接收窗口上限字节数 (默认 1048576 = 1MB，与物理队列容量解耦，按队列占用率动态缩放)
+tcp_max_rx_window_bytes = 1048576
+batch_size = 1024
+# Worker 每轮循环最大处理预算
+worker_budget = 32768
+
+# --- 卸载配置 (Checksum Offloading) ---
+# 是否开启接收校验和检查卸载 (默认 true)
+# 必须为 true：配合 disable_checksum=true 使用，引擎看到 OL_RX_CSUM_OK 标志时跳过校验和验证
+# 为 false 时引擎无条件验证校验和，导致正常包被误判为 checksum_fail 丢弃
+offload_rx_checksum = true
+# 是否开启发送 IP 校验和计算卸载 (默认 true)
+offload_tx_ip_checksum = false
+# 是否开启发送 TCP 校验和计算卸载 (默认 true)
+offload_tx_tcp_checksum = false
+# 是否开启发送 UDP 校验和计算卸载 (默认 true)
+offload_tx_udp_checksum = false
+# 是否开启发送 TSO 卸载 (默认 false)
+# 用户态 TSO（软件 GSO 分段）。AF_XDP xdp_desc 无 gso_size/TSO 元数据通道
+# （ixgbe 无 XDP TX TSO），无法直通硬件；此开关启用 zlink 引擎侧 MSS 分段，
+# 使单次大逻辑发送（> MSS）批量生成 N 个 TCP 帧，破除 1500B inline cap。
+offload_tx_tso = true
+# 是否开启 RX 聚合卸载 (默认 false，经 A/B 达标后开启) — P2 阶段 A/B 统一开关
+# 阶段 A：网卡硬件 RSC/GRO（须事先 ethtool -K <iface> rx-gro-hw on rx-checksum on，
+#          能力探测见 scripts/zlstack_doctor.sh）；开启后 af_xdp RX buffer 标记 OL_RX_GRO。
+# 阶段 B：回退 zlink 栈内软聚合（ingestBatch 同流连续有序段合并，摊薄 ACK/CC 簿记）。
+# 二者均经此开关映射到 zlink offload.rx_gro；不支持硬件聚合的网卡自动走阶段 B。
+offload_rx_gro = false
+
+# --- 定时器配置 (Timers) ---
+# TCP 最大段生存时间 MSL (ms)，TIME_WAIT = 2MSL (高并发压测设置为 100ms，快速释放连接槽位)
+tcp_msl_ms = 100
+# 是否开启 TIME_WAIT 端口快速复用 (默认 true)
+tcp_tw_reuse = true
+# TCP 初始超时时间 (ms) (数据中心设为 50ms 消除建连排队 P99 抖动)
+tcp_init_rto_ms = 50
+# ARP 缓存过期时间 (ms) (默认 60000)
+# arp_cache_timeout_ms = 60000
+# NDP 缓存过期时间 (ms) (默认 60000)
+# ndp_cache_timeout_ms = 60000
+# TCP 持续探测定时器间隔 (ms) (默认 1000)
+# tcp_persist_interval_ms = 1000
+
+# --- TCP 协议配置 (TCP Options) ---
+# 拥塞控制算法 (tcp_congestion_control):
+#   - "bbr"     : BBRv1 (默认推荐，基于 BtlBw/MinRTT 瓶颈模型与微秒级 Pacing，消灭缓冲区排队与微突发)
+#   - "bbr2"    : BBRv2 (进阶多信号拥塞控制，融合 RTT/丢包率/ECN 显式拥塞反馈，大幅改善多流与 Reno/CUBIC 共存公平性)
+#   - "cubic"   : CUBIC (RFC 8312 经典三次曲线增长，长肥管道高带宽时效好，与 Linux/标准网络栈最友好互通)
+#   - "newreno" : NewReno (RFC 5681/6582 传统加性增乘性减 AIMD 与 RFC 6937 PRR 比例速率缩减)
+#   - "noop"    : 无拥塞控制 (固定 64KB 窗口无 Pacer 节流，仅限受控数据中心同机房极限低延迟压测)
+tcp_congestion_control = "cubic"
+# 初始拥塞窗口大小 (MSS倍数) (默认 10)
+# tcp_init_cwnd_segments = 10
+# 接收窗口缩放因子 Window Scaling (默认 7)
+# tcp_rcv_wscale = 7
+# 是否开启 SACK 支持 (默认 true，强化跨机房弱网环境下精确重传)
+tcp_enable_sack = true
+# 是否开启 Nagle 算法 (默认 false，禁用等价于 TCP_NODELAY)
+# tcp_enable_nagle = false
+# 是否开启 TCP 延迟/聚合 ACK (设为 true 开启自适应延迟与响应捎带 ACK，消除 50% 纯 ACK 报文)
+tcp_enable_delayed_ack = false
+# TCP 最大重传次数 (提升至 8 次，给予极端并发高排队充分重传容限)
+tcp_max_retrans = 8
+# TCP 控制报文默认窗口大小 (默认 65535)
+# tcp_default_ctrl_window = 65535
+# 是否启用接收 Fast Path (默认 true)
+# tcp_rx_fastpath_enabled = true
+# 发送内联载荷上限字节数 (默认 1500)
+# tcp_tx_inline_payload_cap = 1500
+# ICMPv4 Echo 回复限速采样窗口帧数 (默认 1024)
+# tcp_icmp_rate_window_frames = 1024
+# ICMPv4 Echo 回复预算帧数 (默认 512)
+# tcp_icmp_rate_budget_frames = 512
+# 是否在单线程模式下运行引擎 (默认 true，移除 SpscRing 中的原子操作以获得更高单线程性能)
+# single_threaded = true
+
+# --- 流控配置 (Flow Control) ---
+# Ring 水位采样间隔（毫秒），0 表示禁用全局流控 (默认 10)
+# flow_ctrl_sample_interval_ms = 10
+# 是否启用全局 Ring 水位感知流控 (默认 true)
+# flow_ctrl_enabled = true
+
+# --- 内存管理配置 (Memory Config) ---
+# Slab 内存池中 2048 字节数据包缓冲区数量（科学配置：AF_XDP 零拷贝走 UMEM，Slab 作为 per-engine 兜底缓冲，8192 × 4 shards = 32768/app，全量 20 engines 节省 3.2GB 内存）
+pool_size_2048 = 8192
+# Slab 内存池中 512 字节小包缓冲区数量
+pool_size_512 = 4096
+# Slab 内存池中 256 字节控制报文缓冲区数量
+pool_size_256 = 4096
+# 包头预留空间 (默认 128)
+# packet_headroom = 128
+
+# --- 缓存与分片限制 (L2/L3 Limits & Reassembly) ---
+# ARP 缓存条目上限 (默认 1024)
+# max_arp_entries = 1024
+# NDP (IPv6) 邻居缓存条目上限 (默认 1024)
+# max_ndp_entries = 1024
+# IPv4 分片最大重组并发数 (默认 1024)
+# ipv4_reassembly_max = 1024
+# IPv4 分片重组超时时间 (ms) (默认 30000 即 30秒)
+# ipv4_reassembly_timeout_ms = 30000
+# IPv6 分片最大重组并发数 (默认 1024)
+# ipv6_reassembly_max = 1024
+# IPv6 分片重组超时时间 (ms) (默认 30000 即 30秒)
+# ipv6_reassembly_timeout_ms = 30000
+
+# --- SYN Cookie 防御配置 (TCP SYN Cookie) ---
+# SYN Cookie 时间槽大小 (秒) (默认 64)
+# tcp_syn_cookie_slot_sec = 64
+# 可接受的 SYN Cookie 时间槽历史深度 (默认 2)
+# --- 用户态 SO_REUSEPORT (多实例单端口共享与四元组哈希分流) ---
+so_reuseport = false
+
+[debug]
+# 本节由 TomlConfig.Debug 承接（历史上曾被静默丢弃）。
+# 与 [global] 同名字段并存时，以 [global] 为准。
+# 关闭高频追踪与诊断日志（避免 CPU 被日志格式化抢占）
+debug = false
+# 开启 PCAP 报文捕获 (性能开销极大)
+pcap = false
+
+# --- 可观测性与监控导出器 (Observability & Metrics) ---
+# 是否开启原生 Prometheus HTTP /metrics 导出器 (默认 true)
+prometheus_enabled = true
+# 监听地址：默认仅回环；需要对外的 Prometheus 抓取时再显式改为 "0.0.0.0"
+prometheus_bind = "127.0.0.1"
+# Prometheus 监控端口 (默认 9100，直接对接 Grafana/Prometheus Server)
+prometheus_port = 9100

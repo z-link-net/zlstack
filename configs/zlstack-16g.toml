@@ -1,0 +1,131 @@
+# ZLStack 预设配置：16 GB+ 内存环境（生产高并发与极限吞吐）
+# 适用目标：50,000 ~ 100,000+ 并发（4 队列 / 4 分片，总连接容量 65,536）
+# 预估数据面基础内存：UMEM 1024MB (256MB×4) + 每连接 RX 环 1024 帧 + 充裕 Slab 池
+
+[topology]
+daemon_cpus = "1-7"
+app_cpus = "8-15"
+numa_node = 0
+
+[global]
+# 诊断输出文件路径（默认 /tmp/zlstack.diag，可用配置覆盖）
+diag_path = "/tmp/zlstack.diag"
+# AF_XDP 启动失败原因落盘路径（默认 /tmp/af_xdp_fail_reason.txt，可配置覆盖）
+af_xdp_fail_reason_path = "/tmp/af_xdp_fail_reason.txt"
+optimize = "ReleaseFast"
+debug = false
+workers = 8
+processing_workers = 4
+app_shard_count = 4
+quic_dcid_len = 8
+quic_new_conn_placement = "flow_hash"
+rx_workers_per_queue = 1
+completion_poll_interval = 1
+tx_flush_poll_interval = 2
+batch_size = 1024
+tx_submit_budget = 1024
+affinity = "core_local"
+mgmt_path = "/var/run/zlstack-mgmt.sock"
+worker_mode = "many_to_many"
+app_shard_protocol_owner = true
+typed_tx_descriptor = true
+
+rx_spsc_capacity = 16384
+rx_ingress_deferred_capacity = 8192
+deferred_backlog_capacity = 16384
+flow_table_capacity = 65536
+app_tx_mailbox_capacity = 2048
+lent_tx_mailbox_capacity = 16384
+listener_table_capacity = 1024
+
+adaptive_batching = true
+adaptive_min_budget = 64
+adaptive_max_budget = 2048
+adaptive_ewma_alpha = 0.2
+
+worker_idle_spin_count = 128
+worker_idle_sleep_min_us = 100
+worker_idle_sleep_med_us = 1000
+worker_idle_sleep_max_ms = 10
+io_idle_block_us = 1000
+
+[ipc]
+max_tcp_conn = 16384
+max_pending_accepts = 16384
+max_pending_tx = 16384
+max_events = 16384
+deferred_backlog_capacity = 16384
+
+[network]
+backend = "af_xdp"
+interface = "eth0"
+# 接口掩码：注释时按网卡自动探测；显式设置则强制使用
+# netmask = "255.255.255.0"
+
+[mem]
+typed_rx_zero_copy = true
+zero_copy = true
+# 4 队列 × 256MB = 1024MB UMEM（65,536 chunks/队列）
+umem_size_mb = 256
+packet_headroom = 256
+
+[af_xdp]
+queue_count = 4
+rx_entries = 8192
+tx_entries = 8192
+fill_entries = 16384
+comp_entries = 16384
+lend_chunks = 16384
+umem_headroom = 256
+hugepages = true
+disable_checksum = true
+bind_flags = 4
+software_rss = false
+use_need_wakeup = false
+tx_kick_threshold = 16
+wakeup_us = 10
+xskmap_pin = "/sys/fs/bpf/zlstack/xsks_map"
+portsmap_pin = "/sys/fs/bpf/zlstack/xdp_ports"
+mode = "plugin"
+
+[zlink]
+max_tcp_conn = 16384
+max_pending_accepts = 16384
+max_udp_sessions = 4096
+max_listeners = 4096
+timer_capacity = 16384
+max_events = 16384
+max_pending_tx = 16384
+ooo_mode = "bitmap_segmented"
+max_rx_frames_per_conn = 1024
+default_ring_capacity = 1024
+tcp_max_rx_window_bytes = 1048576
+batch_size = 1024
+worker_budget = 32768
+
+offload_rx_checksum = true
+offload_tx_ip_checksum = false
+offload_tx_tcp_checksum = false
+offload_tx_udp_checksum = false
+offload_tx_tso = true
+offload_rx_gro = false
+
+tcp_msl_ms = 100
+tcp_tw_reuse = true
+tcp_init_rto_ms = 50
+tcp_congestion_control = "cubic"
+tcp_enable_sack = true
+tcp_enable_delayed_ack = true
+tcp_max_retrans = 8
+
+pool_size_2048 = 8192
+pool_size_512 = 4096
+pool_size_256 = 4096
+so_reuseport = false
+
+[debug]
+debug = false
+pcap = false
+prometheus_enabled = true
+prometheus_bind = "127.0.0.1"
+prometheus_port = 9100

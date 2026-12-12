@@ -1,0 +1,26 @@
+.{
+    .name = .zlstack,
+    .version = "0.1.0",
+    .fingerprint = 0x2dc8134d8523ad99,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .zlink = .{
+            .path = "../zlink",
+        },
+
+        .zlstack_abi = .{
+            .path = "../zlstack-abi",
+        },
+
+        .toml = .{
+            .path = "vendor/toml",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "plans",
+        "vendor",
+    },
+}

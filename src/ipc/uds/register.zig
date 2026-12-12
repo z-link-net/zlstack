@@ -1,0 +1,529 @@
+//! UDS App 注册：创建 App 运行时、UMEM 借出区与发布注册表。
+const std = @import("std");
+const os_paths = @import("../../common/os_paths.zig");
+const zabi = @import("zlstack_abi");
+const shm_pool = zabi.shm_pool;
+const state = @import("state.zig");
+const app_registry = @import("app_registry.zig");
+const io = @import("io.zig");
+const App = @import("app.zig").App;
+const util = @import("util.zig");
+const cleanup = @import("cleanup.zig");
+
+fn negotiateControlRing(req: zabi.ipc.RegisterAppReq) struct { cap: u32, ver: u32, caps: u64 } {
+    var cap: u32 = zabi.shm_control.AppControlShm.RING_CAPACITY;
+    var ver: u32 = zabi.shm_control.SHM_ABI_VERSION_1;
+    var caps: u64 = 0;
+
+    if (req.requested_abi_version >= zabi.shm_control.SHM_ABI_VERSION_2) {
+        ver = zabi.shm_control.SHM_ABI_VERSION_2;
+        if (req.min_ring_capacity > 0) {
+            var c: u32 = 32768;
+            while (c < req.min_ring_capacity and c < 131072) {
+                c *= 2;
+            }
+            cap = c;
+            if (c > 32768) {
+                caps |= zabi.shm_control.SHM_CAP_DYNAMIC_RING;
+            }
+        }
+    }
+    return .{ .cap = cap, .ver = ver, .caps = caps };
+}
+
+/// App 发布所有权标记（由 registerAppTransaction 抽取）；errdefer 据此回滚。
+const Publication = struct {
+    global: bool = false,
+    drain: bool = false,
+    fd: bool = false,
+};
+
+/// 从 global_apps 摘除 app（由 registerAppTransaction 抽取的三处重复循环）；假定持有 global_apps_lock。
+fn removeAppFromGlobalLocked(app: *App) void {
+    for (app_registry.global_apps.items, 0..) |published, index| {
+        if (published == app) {
+            _ = app_registry.global_apps.swapRemove(index);
+            break;
+        }
+    }
+}
+
+/// 每次注册都有自己不可预测的名称，即使 daemon
+/// 实例或后续重启复用同一 app id。
+fn newPoolSuffix(app_id: u32, buf: []u8) ![]const u8 {
+    var nonce: [16]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < nonce.len) {
+        const rc = std.os.linux.getrandom(nonce[offset..].ptr, nonce.len - offset, 1);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) return error.RandomUnavailable;
+                offset += rc;
+            },
+            .INTR => continue,
+            else => return error.RandomUnavailable,
+        }
+    }
+    const first = std.mem.readInt(u64, nonce[0..8], .little);
+    const second = std.mem.readInt(u64, nonce[8..16], .little);
+    return std.fmt.bufPrint(buf, "zlstack_shm_pool_{d}_{x:0>16}{x:0>16}", .{ app_id, first, second });
+}
+
+/// 创建独占 app pool；hugetlbfs 不可用时回退到 tmpfs。
+fn openAppShmPool(app_id: u32, control_capacity: u32, control_version: u32) !shm_pool.ShmPool {
+    var suffix_buf: [80]u8 = undefined;
+    const suffix = try newPoolSuffix(app_id, &suffix_buf);
+    var path_buf: [128]u8 = undefined;
+    var path = try std.fmt.bufPrint(&path_buf, os_paths.dev_hugepages_fmt, .{suffix});
+    return shm_pool.ShmPool.createExclusiveWithControlCapacity(path, 65536, 2048, 65536, control_capacity, control_version) catch |err| blk: {
+        if (err == error.AlreadyExists) return err;
+        std.log.warn("Hugetlbfs mount not accessible: {any}. Falling back to /dev/shm.", .{err});
+        path = try std.fmt.bufPrint(&path_buf, os_paths.dev_shm_fmt, .{suffix});
+        break :blk try shm_pool.ShmPool.createExclusiveWithControlCapacity(path, 65536, 2048, 65536, control_capacity, control_version);
+    };
+}
+
+/// 注册先于后端初始化。保持借出 pool 禁用，
+/// 直到后端的实际每 App 几何已发布。
+fn configureAppLendRing(pool: *shm_pool.ShmPool) void {
+    pool.header.lend_chunk_base = 0;
+    pool.header.lend_chunk_count = 0;
+    pool.header.lend_queue_count = 0;
+    pool.header.umem_chunk_size = 0;
+    pool.header.umem_size = 0;
+    pool.lendInitStack();
+}
+
+/// 由 registerAppTransaction 抽取：锁下按 global_apps → drain → worker fd 索引发布，
+/// 中途失败完整回滚部分发布后再返回（锁的获取/释放对称）。
+fn publishApp(app: *App, fd: i32, publication: *Publication) !void {
+    app_registry.global_apps_lock.lock();
+    if (util.findAppByFd(fd) != null) {
+        app_registry.global_apps_lock.unlock();
+        return error.FdAlreadyRegistered;
+    }
+    app_registry.global_apps.append(std.heap.c_allocator, app) catch |err| {
+        app_registry.global_apps_lock.unlock();
+        return err;
+    };
+    publication.global = true;
+    state.addDrainApp(app) catch |err| {
+        removeAppFromGlobalLocked(app);
+        publication.global = false;
+        app_registry.global_apps_lock.unlock();
+        return err;
+    };
+    publication.drain = true;
+    state.addAppToWorker(fd, app) catch |err| {
+        state.removeDrainApp(app);
+        removeAppFromGlobalLocked(app);
+        publication.global = false;
+        app_registry.global_apps_lock.unlock();
+        return err;
+    };
+    app_registry.global_apps_lock.unlock();
+    publication.fd = true;
+}
+
+fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !*App {
+    app_registry.global_apps_lock.lock();
+    if (util.findAppByFd(fd) != null) {
+        app_registry.global_apps_lock.unlock();
+        return error.FdAlreadyRegistered;
+    }
+
+    var app_id_opt = state.allocateAppId();
+    if (app_id_opt == null) {
+        app_registry.global_apps_lock.unlock();
+        const cleanup_mod = @import("cleanup.zig");
+        if (cleanup_mod.quarantined_apps.tryReclaimQuiescentApps() > 0) {
+            app_registry.global_apps_lock.lock();
+            app_id_opt = state.allocateAppId();
+        } else {
+            return error.MaxAppsExceeded;
+        }
+    }
+    const app_id = app_id_opt orelse {
+        app_registry.global_apps_lock.unlock();
+        return error.MaxAppsExceeded;
+    };
+    app_registry.global_apps_lock.unlock();
+
+    errdefer {
+        app_registry.global_apps_lock.lock();
+        state.releaseAppId(app_id);
+        app_registry.global_apps_lock.unlock();
+    }
+
+    // 在发布 App 前构建所有私有资源。pool 与
+    // 交付队列仅在完全初始化后才转移给 App 所有权，
+    // 因此每次发布前失败都可回收。
+    // App shard 投影必须以非 App worker shard 数为基数，并落在预留区间
+    // [base, base + max_apps)；drain shard 仍按物理队列数计算。
+    const cfg_global = @import("../../config.zig").global;
+    const io_worker_count: usize = @intCast(cfg_global.effectiveQueueCount());
+    const app_shard_base: usize = cfg_global.ioWorkerShardCount();
+    const max_apps: u32 = @max(@as(u32, cfg_global.max_apps), 1);
+    const drain_shard = App.computeDrainShard(app_id, io_worker_count);
+    const negotiated = negotiateControlRing(req);
+    var pool = try openAppShmPool(app_id, negotiated.cap, negotiated.ver);
+    var pool_in_app = false;
+    errdefer if (!pool_in_app) {
+        pool.unlink();
+        pool.close();
+    };
+
+    // 配置 Direct UMEM Chunk Lending 借出区（几何发布与空闲栈预填充，见 configureAppLendRing）。
+    configureAppLendRing(&pool);
+
+    var delivery_queue = try @import("../../runtime/core/mpsc_queue.zig").MpscQueue(@import("app.zig").DeliveryItem).init(
+        std.heap.c_allocator,
+        @import("app.zig").DELIVERY_QUEUE_CAPACITY,
+    );
+    var delivery_queue_in_app = false;
+    errdefer if (!delivery_queue_in_app) delivery_queue.deinit(std.heap.c_allocator);
+
+    // 单个 UDS worker 必须拥有 AppRuntime completion、data、delivery、
+    // 与 socket 路径。注册命令已运行在拥有该 App socket 的
+    // worker 上；从 app_id 推导交付所有权会让
+    // 另一个 worker 与重试工作并发排空相同队列。
+    const uds_worker_id = worker_id;
+    const app_shard_id = @as(u16, @intCast(app_shard_base + (app_id - 1) % max_apps));
+    const client_worker_id = worker_id;
+    const app = try std.heap.c_allocator.create(App);
+    var app_initialized = false;
+    var publication: Publication = .{};
+    errdefer {
+        // 在拆除 runtime 前反向撤销发布。查找
+        // 绝不能观察到 context 已在销毁的 App。
+        if (publication.fd) state.removeAppFromWorker(fd);
+        if (publication.global) {
+            app_registry.global_apps_lock.lock();
+            if (publication.drain) state.removeDrainApp(app);
+            removeAppFromGlobalLocked(app);
+            app_registry.global_apps_lock.unlock();
+        }
+        if (app_initialized) {
+            app.deinit();
+            std.heap.c_allocator.destroy(app);
+        } else {
+            std.heap.c_allocator.destroy(app);
+        }
+    }
+
+    const app_rx_efd = try util.createEventFd();
+    errdefer _ = std.os.linux.close(app_rx_efd);
+    const app_tx_efd = try util.createEventFd();
+    errdefer _ = std.os.linux.close(app_tx_efd);
+
+    const client_pidfd = util.pidfdOpen(req.pid) orelse -1;
+    errdefer if (client_pidfd >= 0) {
+        _ = std.os.linux.close(client_pidfd);
+    };
+    const client_starttime = util.getProcessStartTime(req.pid);
+
+    app.* = .{
+        .app_id = app_id,
+        .app_shard_id = app_shard_id,
+        .uds_worker_id = uds_worker_id,
+        .client_worker_id = client_worker_id,
+        .drain_shard = drain_shard,
+        .pid = req.pid,
+        .peer_pid = util.peerPid(fd),
+        .pidfd = client_pidfd,
+        .starttime = client_starttime,
+        .socket_fd = fd,
+        .rx_efd = app_rx_efd,
+        .tx_efd = app_tx_efd,
+        .has_shm_pool = true,
+        .shm_pool = pool,
+        .conns = std.ArrayList(u64).empty,
+        .runtime_conn_rx_eventfds = std.AutoHashMap(u64, i32).init(std.heap.c_allocator),
+        .runtime_conn_tx_eventfds = std.AutoHashMap(u64, i32).init(std.heap.c_allocator),
+        .write_mutex = .{},
+        .listeners = std.AutoHashMap(u64, App.ListenerNotifyState).init(std.heap.c_allocator),
+        .delivery_queue = delivery_queue,
+    };
+    app.udp_ownership_mapping = zabi.udp_ownership.Mapping.create(pool.header.buffer_count) catch |err| blk: {
+        std.log.warn("app_id={} Mapping.create failed: {any}", .{ app.app_id, err });
+        break :blk null;
+    };
+    app_initialized = true;
+    pool_in_app = true;
+    delivery_queue_in_app = true;
+
+    // runtime 创建是注册的一部分，但不启动 IoPlane。
+    // manager 拥有完整的 slot+generation 预留，工厂
+    // 执行 Engine/RuntimeContext/SessionTable/worker 构造。
+    const app_manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
+    const app_handle = try app_manager.allocateRuntimeHandle(@intCast(@import("../../config.zig").global.effectiveQueueCount()));
+    const context = try app_manager.createAppContextWithHandle(app_id, app_handle);
+    app.app_runtime_handle = app_handle;
+    app.app_context = context;
+    context.setApp(@ptrCast(app));
+    context.setWakeFn(util.signalAppRuntimeWork, @ptrCast(app));
+    // daemon 侧 App-session 清扫复用该 App 拥有的
+    // 每 App conn 注册。UDS 层在 App worker 回收
+    // 已关闭 conn 槽时释放 eventfd 和 conn 条目。
+    context.stack_runtime.setReclaimConnCallback(@import("server.zig").reclaimAppRuntimeConn, @ptrCast(app));
+
+    // 仅在每个 App 拥有的资源和 runtime 查找都就绪后发布。
+    // 发布列表与 worker 本地 fd 索引构成一个查找
+    // 边界。两个辅助函数都记录 global_apps_lock 由
+    // 调用方持有；在所有私有资源构造留在锁外时，
+    // 保持最后这段短小代码原子。
+    try publishApp(app, fd, &publication);
+    return app;
+}
+
+pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !void {
+    const app = registerAppTransaction(worker_id, fd, req) catch |err| {
+        std.log.err("registerAppTransaction failed: {any}", .{err});
+        var resp = zabi.ipc.RegisterAppResp{
+            .status = @intFromEnum(zabi.Error.fromZigError(err)),
+            .hugepage_path = std.mem.zeroes([128]u8),
+            .pool_size = 0,
+            .rx_ring_offset = 0,
+            .tx_ring_offset = 0,
+        };
+        return io.writeIpcResponseToAppOrFd(null, fd, .register_app, @ptrCast(&resp), @sizeOf(zabi.ipc.RegisterAppResp));
+    };
+
+    const ctrl = app.shm_pool.control_shm;
+    const ctrl_cap = ctrl.getRingCapacity();
+    const ctrl_ver = if (ctrl.magic == zabi.shm_control.SHM_MAGIC) ctrl.abi_version else zabi.shm_control.SHM_ABI_VERSION_1;
+    const ctrl_caps = if (ctrl.magic == zabi.shm_control.SHM_MAGIC) ctrl.capabilities else 0;
+
+    var resp = zabi.ipc.RegisterAppResp{
+        .status = @intFromEnum(zabi.Error.SUCCESS),
+        .hugepage_path = std.mem.zeroes([128]u8),
+        .pool_size = app.shm_pool.header.pool_size,
+        .rx_ring_offset = @intFromPtr(app.shm_pool.rx_ring.ptr) - @intFromPtr(app.shm_pool.header),
+        .tx_ring_offset = @intFromPtr(app.shm_pool.tx_ring.ptr) - @intFromPtr(app.shm_pool.header),
+        .control_shm_offset = app.shm_pool.control_shm_offset,
+        .control_shm_size = @intCast(zabi.shm_control.AppControlShm.calculateTotalSize(ctrl_cap)),
+        .negotiated_abi_version = ctrl_ver,
+        .negotiated_ring_capacity = ctrl_cap,
+        .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE | zabi.ipc.NEG_CAP_UDP_AUTO,
+    };
+    const path = app.shm_pool.hugepage_path;
+    @memcpy(resp.hugepage_path[0..path.len], path);
+    io.writeIpcResponseToAppOrFdWithFds(app, fd, .register_app, @ptrCast(&resp), @sizeOf(zabi.ipc.RegisterAppResp), &.{ app.rx_efd, app.tx_efd }) catch |err| {
+        // 响应失败意味着对端不能拥有该 App。使用正常拆除
+        // 路径移除已完全发布的事务，而不是留下
+        // 查找可见的孤儿。
+        cleanup.cleanupAppByFd(worker_id, fd);
+        return err;
+    };
+    state.markTxEpollRegistryDirty();
+    std.log.warn("App app_id={} pid={} registered, runtime_slot={} generation={} pool_size={} MB control_ring abi=v{} cap={} caps=0x{x}", .{
+        app.app_id,
+        req.pid,
+        app.app_runtime_handle.?.slot,
+        app.app_runtime_handle.?.generation,
+        app.shm_pool.header.pool_size / (1024 * 1024),
+        ctrl_ver,
+        ctrl_cap,
+        ctrl_caps,
+    });
+}
+
+pub fn handleRegisterWorker(worker_id: u16, fd: i32, req: zabi.ipc.RegisterWorkerReq) !void {
+    var resp = zabi.ipc.RegisterWorkerResp{
+        .status = 0,
+        .queue_id = 0,
+    };
+
+    const worker_config = @import("../../abi/zig_api.zig").WorkerConfig{
+        .worker_id = req.worker_id,
+        .numa_node = req.numa_node,
+        .cpu_id = req.cpu_id,
+    };
+
+    resp.queue_id = @import("../../abi/zig_api.zig").registerWorker(worker_config) catch 0;
+
+    std.log.info("IPC register_worker: worker={} numa={} cpu={} queue_id={}", .{ req.worker_id, req.numa_node, req.cpu_id, resp.queue_id });
+
+    const app_opt = state.findAppByFdOnWorker(worker_id, fd);
+    try io.writeIpcResponseToAppOrFd(app_opt, fd, .register_worker, @ptrCast(&resp), @sizeOf(zabi.ipc.RegisterWorkerResp));
+}
+
+/// 共享 UMEM 借出池 memfd 给 App。
+/// App 在数据面就绪（bind 完成）后调用，daemon 返回 queue-0 UMEM 的 memfd
+/// （SCM_RIGHTS）与大小信息。App mmap 同一 UMEM 后即可直写借出 chunk。
+/// UMEM 未就绪或借出池未启用时返回错误（App 回退拷贝路径）。
+fn validPublishedLendGeometry(app_id: u32, published_base: u64, published_count: u32, backend_base: u32, backend_count: u32, published_size: u64, backend_size: usize, chunk_size: u32) bool {
+    if (app_id == 0 or app_id > state.MAX_APPS or chunk_size == 0 or published_size == 0 or published_size != backend_size) return false;
+    const per_app = backend_count / state.MAX_APPS;
+    if (per_app == 0 or published_count != per_app) return false;
+    const expected_base = @as(u64, backend_base) + @as(u64, app_id - 1) * per_app;
+    if (published_base != expected_base) return false;
+    return (expected_base + per_app) * chunk_size <= published_size;
+}
+
+pub fn handleShareUmem(worker_id: u16, fd: i32, req: zabi.ipc.ShareUmemReq) !void {
+    const app_opt = state.retainAppByFdOnWorker(worker_id, fd);
+    defer if (app_opt) |app| app.releaseProducer();
+    const af_xdp = @import("../../backend/af_xdp/main.zig");
+    const config_mod = @import("../../config.zig");
+    const logical_queue = req.queue_id;
+
+    var resp = zabi.ipc.ShareUmemResp{
+        .status = @intFromEnum(zabi.Error.BACKEND_UNAVAILABLE),
+        .umem_size = 0,
+        .umem_chunk_size = 0,
+        .queue_id = logical_queue,
+    };
+
+    if (app_opt == null or config_mod.global.backend != .af_xdp) {
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    }
+    const header = app_opt.?.shm_pool.header;
+    if (logical_queue >= header.lend_queue_count or logical_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES)
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    const lend_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(config_mod.global.af_xdp_queue, header.lend_queue_count, logical_queue) orelse
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+
+    // 等待 queue UMEM 完成惰性分配（正常情况下 bind 已触发）。
+    if (!af_xdp.waitForQueueUmemReady(lend_queue, 5_000)) {
+        std.log.warn("share_umem: queue {} UMEM not ready for fd={}", .{ lend_queue, fd });
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    }
+    if (af_xdp.getLendChunkCount(lend_queue) == 0) {
+        std.log.warn("share_umem: queue {} lend pool disabled for fd={}", .{ lend_queue, fd });
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    }
+    const umem_fd = af_xdp.getUmemFd(lend_queue) orelse {
+        std.log.warn("share_umem: queue {} has no UMEM memfd (plain allocation)", .{lend_queue});
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    };
+    const umem_size = af_xdp.getUmemSize(lend_queue) orelse {
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    };
+
+    const app = app_opt.?;
+    const geom = &header.lend_queues[logical_queue];
+    if (!validPublishedLendGeometry(app.app_id, geom.chunk_base, geom.chunk_count, af_xdp.getLendChunkBase(lend_queue), af_xdp.getLendChunkCount(lend_queue), header.umem_size, umem_size, header.umem_chunk_size) or
+        header.umem_chunk_size != @import("../../backend/af_xdp/umem.zig").UMEM_CHUNK_SIZE)
+    {
+        std.log.warn("share_umem: unpublished or invalid lend geometry app_id={} queue={}", .{ app.app_id, lend_queue });
+        return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
+    }
+
+    resp.status = @intFromEnum(zabi.Error.SUCCESS);
+    resp.umem_size = umem_size;
+    resp.umem_chunk_size = @intCast(@import("../../backend/af_xdp/umem.zig").UMEM_CHUNK_SIZE);
+    io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp), &.{umem_fd}) catch |err| {
+        std.log.warn("share_umem: response write failed err={any}", .{err});
+    };
+}
+
+// ============================================================================
+// Task 5.1: negotiateControlRing 协商逻辑单元测试
+// ============================================================================
+
+const testing = std.testing;
+
+test "register: shared UMEM requires the actual per-App lend geometry" {
+    const size: usize = 8192 * 4096;
+    try testing.expect(validPublishedLendGeometry(1, 4096, 256, 4096, 4096, size, size, 4096));
+    try testing.expect(validPublishedLendGeometry(2, 4352, 256, 4096, 4096, size, size, 4096));
+    try testing.expect(!validPublishedLendGeometry(1, 0, 4096, 4096, 4096, 0, size, 4096));
+    try testing.expect(!validPublishedLendGeometry(2, 4096, 256, 4096, 4096, size, size, 4096));
+    try testing.expect(!validPublishedLendGeometry(1, 4096, 256, 4096, 4096, size - 1, size, 4096));
+    try testing.expect(!validPublishedLendGeometry(0, 4096, 256, 4096, 4096, size, size, 4096));
+}
+
+test "register: negotiateControlRing v1 fallback for legacy app" {
+    // 旧版 App 不请求 ABI v2 → 回退到 v1 32768
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 0,
+        .requested_abi_version = 1,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 32768), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_1, result.ver);
+    try testing.expectEqual(@as(u64, 0), result.caps);
+}
+
+test "register: negotiateControlRing v2 with zero min_capacity defaults to 32768" {
+    // v2 请求但 min_ring_capacity=0 → 保持 32768 但标记 v2
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 0,
+        .requested_abi_version = 2,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 32768), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_2, result.ver);
+    try testing.expectEqual(@as(u64, 0), result.caps);
+}
+
+test "register: negotiateControlRing v2 with 131072 requests full capacity" {
+    // Task 5.1: App 请求 131072 → 协商出 131072 + DYNAMIC_RING cap
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 131072,
+        .requested_abi_version = 2,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 131072), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_2, result.ver);
+    try testing.expectEqual(zabi.shm_control.SHM_CAP_DYNAMIC_RING, result.caps);
+}
+
+test "register: negotiateControlRing v2 with 65536 rounds up to 65536" {
+    // 请求 65536 → 协商出 65536 + DYNAMIC_RING cap
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 65536,
+        .requested_abi_version = 2,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 65536), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_2, result.ver);
+    try testing.expectEqual(zabi.shm_control.SHM_CAP_DYNAMIC_RING, result.caps);
+}
+
+test "register: negotiateControlRing v2 with 50000 rounds up to 65536" {
+    // 请求 50000（非 2 的幂）→ 向上对齐到 65536
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 50000,
+        .requested_abi_version = 2,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 65536), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_2, result.ver);
+    try testing.expectEqual(zabi.shm_control.SHM_CAP_DYNAMIC_RING, result.caps);
+}
+
+test "register: negotiateControlRing v2 with 131073 capped at 131072" {
+    // 请求超过 131072 → 封顶到 131072
+    const req = zabi.ipc.RegisterAppReq{
+        .pid = 1,
+        .worker_count = 1,
+        .min_ring_capacity = 131073,
+        .requested_abi_version = 2,
+    };
+    const result = negotiateControlRing(req);
+    try testing.expectEqual(@as(u32, 131072), result.cap);
+    try testing.expectEqual(zabi.shm_control.SHM_ABI_VERSION_2, result.ver);
+    try testing.expectEqual(zabi.shm_control.SHM_CAP_DYNAMIC_RING, result.caps);
+}
+
+test "register: pool suffix differs when app id is reused" {
+    var first_buf: [80]u8 = undefined;
+    var second_buf: [80]u8 = undefined;
+    const first = try newPoolSuffix(1, &first_buf);
+    const second = try newPoolSuffix(1, &second_buf);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expect(std.mem.startsWith(u8, first, "zlstack_shm_pool_1_"));
+    try std.testing.expect(first.len + "/dev/hugepages/".len < 128);
+}
