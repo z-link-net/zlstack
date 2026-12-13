@@ -8,7 +8,7 @@
 |------|------|------|
 | Zig | 0.16.0-dev 或更高（`minimum_zig_version = "0.16.0"`） | [build.zig.zon](../../build.zig.zon) |
 | 操作系统 | Linux（AF_XDP 需内核 5.4+）；无 macOS/Windows/BSD 移植层 | [04 architecture](04-architecture.md) §4.2 |
-| 同级依赖仓 | `../zlink`、`../zlstack-abi`（必须）；`vendor/toml`（已内置） | [build.zig.zon](../../build.zig.zon) |
+| 同级依赖仓 | `../zlink`、`../zlstack-abi`（必须）；TOML 解析器为远程 `zig-toml`（`zig-0.16` 分支 `8685923`） | [build.zig.zon](../../build.zig.zon) |
 | 大页 / CAP | AF_XDP 生产路径需 root 或 `CAP_BPF`/`CAP_NET_ADMIN`，BPF pin 于 `/sys/fs/bpf` | [13 operations runbook](13-operations-runbook.md) |
 
 依赖仓须与 `zlstack` 同级目录存在（路径依赖 `../zlink`、`../zlstack-abi`）。

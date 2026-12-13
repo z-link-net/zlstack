@@ -95,7 +95,7 @@ zlstackd 主进程（src/main.zig）
 |------|------|------|
 | `zlink` | `../zlink` | TCP/UDP 协议引擎 |
 | `zlstack_abi` | `../zlstack-abi` | IPC/SHM/错误码契约 |
-| `toml` | `vendor/toml` | 配置文件解析（本地 vendor） |
+| `toml` | `https://github.com/sam701/zig-toml`（`zig-0.16` 分支 `8685923`） | 配置文件解析（远程 tar 包锁定） |
 
 反向依赖（消费 zlstack 的项目）：zlcore（zlstack backend）、zlstack-sdk（C ABI）、zlwebserver（HTTP 应用）——均经 C ABI / abi.zig_api 交互，不导入 zlstack Zig module。zlquic **不直接消费 zlstack**；其 UDP 传输由 zlcore 通过 `TransportProvider` 注入，HTTP/3 路径经 zlcore 间接落到 zlstack 数据面。
 
