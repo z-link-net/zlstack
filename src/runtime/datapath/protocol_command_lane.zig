@@ -35,7 +35,7 @@ pub fn enqueueProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolComma
     }
 }
 
-pub fn waitProtocolCommand(_: *AppProtocolRuntime, command: *ProtocolCommand) !void {
+pub fn waitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolCommand) !void {
     var spins: usize = 0;
     while (!command.done.load(.acquire)) : (spins += 1) {
         if (spins < 2048) {
@@ -47,7 +47,7 @@ pub fn waitProtocolCommand(_: *AppProtocolRuntime, command: *ProtocolCommand) !v
                 break;
             }
             const observed = command.done_seq.load(.acquire);
-            var timeout = std.os.linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_us };
+            var timeout = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(@as(u64, self.cfg.protocol_command_wait_us) * std.time.ns_per_us) };
             _ = std.os.linux.futex(
                 @ptrCast(&command.done_seq),
                 .{ .cmd = .WAIT, .private = true },

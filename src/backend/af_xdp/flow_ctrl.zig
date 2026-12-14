@@ -3,6 +3,7 @@
 const std = @import("std");
 const af_xdp = @import("main.zig");
 const zlink = @import("zlink");
+const config_mod = @import("../../config.zig");
 
 // 反压触发累计（全局，供容量模型消费；10ms 采样路径上一次 fetchAdd）
 pub var g_throttle_samples: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
@@ -12,26 +13,29 @@ pub var g_throttle_samples: std.atomic.Value(u64) = std.atomic.Value(u64).init(0
 pub const FlowCtrlSampler = struct {
     inner: zlink.FlowCtrlState = .{},
     last_sample_ns: u64 = 0,
-    sample_interval_ns: u64 = 10_000_000,
-    rx_ring_capacity: u32 = 32768,
-    fill_ring_capacity: u32 = 65536,
-    cq_ring_capacity: u32 = 32768,
     shm_ratio: f32 = 0.0,
 
     pub fn setShmWatermarkRatio(sampler: *FlowCtrlSampler, ratio: f32) void {
         sampler.shm_ratio = ratio;
     }
 
-    // 采集环占用率样本，更新流量控制缩放因子
+    // 采集环占用率样本，更新流量控制缩放因子。
+    // 开关、采样间隔与环容量统一取自配置，避免与实际 AF_XDP 环大小脱节。
     pub fn samplerSample(sampler: *FlowCtrlSampler, queue_id: u32, now_ns: u64) void {
-        if (now_ns < sampler.last_sample_ns + sampler.sample_interval_ns) return;
+        const cfg = &config_mod.global;
+        if (!cfg.flow_ctrl_enabled) {
+            sampler.inner.global_scale = 1.0;
+            return;
+        }
+        const interval_ns = @as(u64, cfg.flow_ctrl_sample_interval_ms) * std.time.ns_per_ms;
+        if (now_ns < sampler.last_sample_ns + interval_ns) return;
         sampler.last_sample_ns = now_ns;
 
         const telemetry = af_xdp.debugQueueTelemetry(queue_id);
 
-        const rx_ratio = occRatio(telemetry.rx_ring_occupancy, sampler.rx_ring_capacity);
-        const fill_ratio = occRatio(telemetry.fill_ring_occupancy, sampler.fill_ring_capacity);
-        const cq_ratio = occRatio(telemetry.completion_ring_occupancy, sampler.cq_ring_capacity);
+        const rx_ratio = occRatio(telemetry.rx_ring_occupancy, cfg.af_xdp_rx_entries);
+        const fill_ratio = occRatio(telemetry.fill_ring_occupancy, cfg.af_xdp_fill_entries);
+        const cq_ratio = occRatio(telemetry.completion_ring_occupancy, cfg.af_xdp_comp_entries);
 
         const water_level = @max(sampler.shm_ratio, @max(rx_ratio, @max(fill_ratio, cq_ratio)));
         const scale = throttle(water_level);

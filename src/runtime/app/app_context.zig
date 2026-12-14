@@ -35,12 +35,6 @@ test "app_context: only caller-owned failed UDP slots may be recycled" {
     try std.testing.expect(!canRecycleUnpublishedUdp(true, .quarantined));
 }
 
-/// 每个 App worker 轮次的 Typed-RX 排空上限。大突发入向会在若干预算轮次内
-/// （或直到该时间预算）保持排空模式，使源 SPSC lane 不会积压到
-/// mailbox_full 丢弃并触发路由回滚；该上限仍在同一轮内为
-/// drive/events/TX 留出余额。
-const APP_RX_DRAIN_MAX_PASSES: u32 = 8;
-const APP_RX_DRAIN_TIME_BUDGET_NS: u64 = 500 * std.time.ns_per_us;
 /// App shard 维度诊断分桶数：覆盖 app_shard_count 上限（16）。
 const APP_SHARD_DIAG_BUCKETS: usize = 16;
 const UDP_PUSH_SHARD_BUCKETS = APP_SHARD_DIAG_BUCKETS;
@@ -292,41 +286,44 @@ pub const AppContext = struct {
     pub fn init(allocator: std.mem.Allocator, app_id: u32, stack: *app_runtime_mod.AppRuntime) !*AppContext {
         const self = try allocator.create(AppContext);
         errdefer allocator.destroy(self);
+        const cfg = @import("../../config.zig").global;
+        const ingress_cap = @max(@as(usize, cfg.app_ingress_queue_capacity), 1);
+        const aux_cap = @max(@as(usize, cfg.app_aux_queue_capacity), 1);
         const ingress = try allocator.create(MpscQueue(?*PacketBuf));
         errdefer allocator.destroy(ingress);
         // P0-2: 131072 → 16384。131072 项 × 8B = 每队列 1MB 过大；
         // 16384 足以吸收毫秒级突发（典型入向速率每分片 < 100k pps）。
         // 每个 AppContext 约省 960KB。
-        ingress.* = try MpscQueue(?*PacketBuf).init(allocator, 16384);
+        ingress.* = try MpscQueue(?*PacketBuf).init(allocator, ingress_cap);
         errdefer ingress.deinit(allocator);
 
         const completions = try allocator.create(MpscQueue(?completion.Completion));
         errdefer allocator.destroy(completions);
         // P0-2: 32768 → 8192。completion 事件由 UDS worker 及时消费；
         // 8192 足以支撑 5 万并发连接。
-        completions.* = try MpscQueue(?completion.Completion).init(allocator, 8192);
+        completions.* = try MpscQueue(?completion.Completion).init(allocator, aux_cap);
         errdefer completions.deinit(allocator);
 
         const accepts = try allocator.create(MpscQueue(u64));
         errdefer allocator.destroy(accepts);
         // P0-2: 32768 → 8192。accept 事件受 listen backlog 约束。
-        accepts.* = try MpscQueue(u64).init(allocator, 8192);
+        accepts.* = try MpscQueue(u64).init(allocator, aux_cap);
         errdefer accepts.deinit(allocator);
         const runtime_data = try allocator.create(MpscQueue(?RuntimeDataItem));
         errdefer allocator.destroy(runtime_data);
         // P0-2: 32768 → 8192。runtime data 项由 UDS worker 消费。
-        runtime_data.* = try MpscQueue(?RuntimeDataItem).init(allocator, 8192);
+        runtime_data.* = try MpscQueue(?RuntimeDataItem).init(allocator, aux_cap);
         errdefer runtime_data.deinit(allocator);
         const runtime_rx_events = try allocator.create(MpscQueue(?completion.Completion));
         errdefer allocator.destroy(runtime_rx_events);
         // P0-2: 32768 → 8192。每分片 RX 事件队列已有自己的
         // 16384 容量 SPSC 环；全局回退队列极少填满。
-        runtime_rx_events.* = try MpscQueue(?completion.Completion).init(allocator, 8192);
+        runtime_rx_events.* = try MpscQueue(?completion.Completion).init(allocator, aux_cap);
         errdefer runtime_rx_events.deinit(allocator);
         const runtime_release = try allocator.create(MpscQueue(?RuntimePacketLease));
         errdefer allocator.destroy(runtime_release);
         // P0-2: 32768 → 8192。包租约释放在每轮都会排空。
-        runtime_release.* = try MpscQueue(?RuntimePacketLease).init(allocator, 8192);
+        runtime_release.* = try MpscQueue(?RuntimePacketLease).init(allocator, aux_cap);
         errdefer runtime_release.deinit(allocator);
 
         const worker_threads = try allocator.alloc(std.Thread, stack.shardCount());
@@ -356,7 +353,7 @@ pub const AppContext = struct {
             errdefer allocator.free(sr_def);
             // P0-2: 16384 → 8192。每分片 RX 事件，带延迟溢出积压。
             sr.* = .{
-                .queue = try MpscQueue(?completion.Completion).init(allocator, 8192),
+                .queue = try MpscQueue(?completion.Completion).init(allocator, aux_cap),
                 .deferred = sr_def,
             };
             errdefer sr.queue.deinit(allocator);
@@ -371,7 +368,7 @@ pub const AppContext = struct {
             errdefer allocator.free(saq_def);
             // P0-2: 16384 → 8192。每分片 accept 队列，带延迟溢出。
             saq.* = .{
-                .queue = try MpscQueue(u64).init(allocator, 8192),
+                .queue = try MpscQueue(u64).init(allocator, aux_cap),
                 .deferred = saq_def,
             };
             errdefer saq.queue.deinit(allocator);
@@ -411,6 +408,7 @@ pub const AppContext = struct {
             .worker_threads = worker_threads,
             .spawned_thread_count = 0,
         };
+        self.udp_delivery_gate.timeout_ns = @as(u64, cfg.udp_close_gate_timeout_ms) * std.time.ns_per_ms;
         // 用每分片上下文为每个分片的协议运行时设置 completion sink，
         // 使 recv_ready 事件路由到其属主分片。
         for (stack.app_shards, 0..) |*shard, i| {

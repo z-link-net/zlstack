@@ -385,7 +385,7 @@ pub fn handleShareUmem(worker_id: u16, fd: i32, req: zabi.ipc.ShareUmemReq) !voi
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
 
     // 等待 queue UMEM 完成惰性分配（正常情况下 bind 已触发）。
-    if (!af_xdp.waitForQueueUmemReady(lend_queue, 5_000)) {
+    if (!af_xdp.waitForQueueUmemReady(lend_queue, config_mod.global.uds_umem_ready_timeout_ms)) {
         std.log.warn("share_umem: queue {} UMEM not ready for fd={}", .{ lend_queue, fd });
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
     }

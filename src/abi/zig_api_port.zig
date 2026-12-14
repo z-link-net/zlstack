@@ -27,7 +27,7 @@ pub fn registerIngressPort(port: u16) !void {
         swallowed.note(.abi_best_effort);
     };
     try af_xdp.ensurePortRedirectRegistered(port);
-    if (!af_xdp.waitForDataPlaneReady(5_000)) return error.BackendUnavailable;
+    if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_timeout_ms)) return error.BackendUnavailable;
 }
 
 /// 注册 UDP 入向端口
@@ -39,7 +39,7 @@ pub fn registerUdpIngressPort(port: u16) !void {
         swallowed.note(.abi_best_effort);
     };
     try af_xdp.ensurePortRedirectRegistered(port);
-    if (!af_xdp.waitForDataPlaneReady(5_000)) return error.BackendUnavailable;
+    if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_timeout_ms)) return error.BackendUnavailable;
 }
 
 /// 注销 UDP 入向端口

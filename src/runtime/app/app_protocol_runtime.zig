@@ -269,10 +269,10 @@ pub const AppProtocolRuntime = struct {
             .listeners = listeners,
             .deferred_events = std.AutoHashMap(u64, DeferredEventMask).init(allocator),
             .command_lane = command_lane,
-            .arp_probes = try ArpProbeTable.init(@intFromPtr(self), 250 * std.time.ns_per_ms),
+            .arp_probes = try ArpProbeTable.init(@intFromPtr(self), @as(u64, cfg.arp_probe_timeout_ms) * std.time.ns_per_ms),
         };
         // 预分配建立突发事件积压哈希表
-        try self.deferred_events.ensureTotalCapacity(DEFERRED_EVENT_CAPACITY);
+        try self.deferred_events.ensureTotalCapacity(@max(cfg.deferred_event_capacity, 1));
         return self;
     }
 

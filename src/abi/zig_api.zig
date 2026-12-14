@@ -238,7 +238,7 @@ pub fn listenOnAllShards(port: u16) !void {
     // 超时预算：zlwebserver 侧 IPC 等待为 30s（epoll_wait 30000ms），
     // 这里等待 5s 覆盖 8 队列并发 bind + 注册的冷启动时间，不会触发 IPC 超时。
     if (config_mod.global.backend == .af_xdp) {
-        if (!af_xdp.waitForDataPlaneReady(5_000)) { // 5s 超时（8 队列冷启动）
+        if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_timeout_ms)) {
             for (rt.shards, 0..) |*shard, shard_idx| {
                 if (listener_ids[shard_idx]) |listener_id| shard.sessionTable().destroyListener(listener_id);
             }
@@ -407,7 +407,7 @@ pub fn listen(port: u16) !ListenerHandle {
             shard.sessionTable().destroyListener(id);
             return err;
         };
-        if (!af_xdp.waitForDataPlaneReady(1_000)) {
+        if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_short_timeout_ms)) {
             af_xdp.unregisterPort(port) catch {
                 swallowed.note(.abi_best_effort);
             };

@@ -16,6 +16,7 @@
 //! 三层不合并的原因：操作不同 SessionTable、不同调用频率、不同锁保护机制。
 
 const std = @import("std");
+const config_mod = @import("../../config.zig");
 const session_mod = @import("../../core/session.zig");
 const SessionTable = session_mod.SessionTable;
 
@@ -82,7 +83,7 @@ pub const ShardGc = struct {
 
         var reclaimed: u32 = 0;
         // 短连接与基准测试场景：已标记为 closed 的连接或超时 time_wait 连接
-        const TIME_WAIT_TIMEOUT_NS: u64 = 1_000_000_000; // 1.0 秒快速回收
+        const TIME_WAIT_TIMEOUT_NS: u64 = @as(u64, config_mod.global.time_wait_reclaim_timeout_ms) * std.time.ns_per_ms;
 
         while (self.count > 0 and reclaimed < budget) {
             const slot = self.pending_slots[self.head];

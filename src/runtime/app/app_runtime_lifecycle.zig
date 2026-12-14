@@ -81,7 +81,7 @@ pub fn createWithHandle(
 }
 
 pub fn deinit(self: *AppRuntime) void {
-    var wait_budget: usize = 30000; // 30s 预算 (30000 * 1ms)
+    var wait_budget: usize = @max(@as(usize, self.cfg.shutdown_tx_drain_budget_ms), 1);
     while (self.tx_inflight.load(.acquire) != 0 and wait_budget > 0) : (wait_budget -= 1) {
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
     }

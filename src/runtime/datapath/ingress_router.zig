@@ -63,7 +63,6 @@ pub const UdpPortReservation = ingress_cid.UdpPortReservation;
 pub const CID_ROUTE_IDLE_NS = ingress_cid.CID_ROUTE_IDLE_NS;
 pub const QUIC_SRC_BUCKETS = ingress_cid.QUIC_SRC_BUCKETS;
 const CID_KEY_LEN = ingress_cid.CID_KEY_LEN;
-const CID_ROUTE_EXPIRE_BUDGET = ingress_cid.CID_ROUTE_EXPIRE_BUDGET;
 const CidEntry = ingress_cid.CidEntry;
 const CID_SHARD_BUCKETS = ingress_cid.CID_SHARD_BUCKETS;
 const QUIC_SRC_SHARD_BUCKETS = ingress_cid.QUIC_SRC_SHARD_BUCKETS;

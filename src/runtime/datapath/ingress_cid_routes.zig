@@ -9,9 +9,8 @@ const CidShard = ingress_cid.CidShard;
 pub const CidRouteStats = ingress_cid.CidRouteStats;
 const cidHash = ingress_cid.cidHash;
 const CID_KEY_LEN = ingress_cid.CID_KEY_LEN;
-const CID_ROUTE_IDLE_NS = ingress_cid.CID_ROUTE_IDLE_NS;
-const CID_ROUTE_EXPIRE_BUDGET = ingress_cid.CID_ROUTE_EXPIRE_BUDGET;
 const CID_SHARD_BUCKETS = ingress_cid.CID_SHARD_BUCKETS;
+const config_mod = @import("../../config.zig");
 const route_types = @import("ingress_route_types.zig");
 const AppRuntimeHandle = route_types.AppRuntimeHandle;
 const SLOT_EMPTY = route_types.SLOT_EMPTY;
@@ -73,7 +72,12 @@ pub fn registerCidRoute(self: anytype, target: AppRuntimeHandle, shard_index: u1
         index = (index + 1) % shard.entries.len;
     }
     if (first_tombstone == null) {
-        _ = shard.expireIdleLocked(self, now_ns, CID_ROUTE_IDLE_NS, CID_ROUTE_EXPIRE_BUDGET);
+        _ = shard.expireIdleLocked(
+            self,
+            now_ns,
+            @as(u64, config_mod.global.cid_route_idle_ms) * std.time.ns_per_ms,
+            config_mod.global.cid_route_expire_budget,
+        );
         first_tombstone = shard.findFirstTombstoneLocked();
         _ = self.cid_table_full.fetchAdd(1, .monotonic);
     }

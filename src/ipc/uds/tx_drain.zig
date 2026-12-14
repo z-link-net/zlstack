@@ -106,8 +106,14 @@ fn dispatchTxEntry(entry: state.TxDispatchEntry, wake_mask: *u64) bool {
 }
 
 const UDP_TX_BATCH_CAPACITY: usize = 32;
-const UDP_ARP_RETRY_INTERVAL_NS: u64 = 100 * std.time.ns_per_ms;
-const UDP_ARP_RETRY_TIMEOUT_NS: u64 = 2 * std.time.ns_per_s;
+
+inline fn udpArpRetryIntervalNs() u64 {
+    return @as(u64, config.global.udp_arp_retry_interval_ms) * std.time.ns_per_ms;
+}
+
+inline fn udpArpRetryTimeoutNs() u64 {
+    return @as(u64, config.global.udp_arp_retry_timeout_ms) * std.time.ns_per_ms;
+}
 
 fn enqueueUdpArpRetry(app: *App, item: app_mod.UdpArpRetry) bool {
     const ctx = app.app_context orelse return false;
@@ -155,7 +161,7 @@ fn drainUdpArpRetries(app: *App, now_ns: u64) void {
         if (again and enqueueUdpArpRetry(app, .{
             .desc = item.desc,
             .handle = item.handle,
-            .next_ns = now_ns +| UDP_ARP_RETRY_INTERVAL_NS,
+            .next_ns = now_ns +| udpArpRetryIntervalNs(),
             .deadline_ns = item.deadline_ns,
         })) continue;
         if (item.desc.buf_index != 0) app.shm_pool.releaseBuffer(item.desc.buf_index);
@@ -315,7 +321,7 @@ fn flushUdpBatchWith(app: *App, udp_items: []AppSendToBatchItem, udp_buf_refs: [
                 retry = isRetryableAppSendError(err);
                 if (err == error.ArpIncomplete and item.arp_retry_handle != 0) {
                     const now_ns = @import("../../runtime/core/runtime_tx.zig").monotonicNowNs();
-                    if (enqueueUdpArpRetry(app, .{ .desc = retry_desc, .handle = item.arp_retry_handle, .next_ns = now_ns +| UDP_ARP_RETRY_INTERVAL_NS, .deadline_ns = now_ns +| UDP_ARP_RETRY_TIMEOUT_NS })) continue;
+                    if (enqueueUdpArpRetry(app, .{ .desc = retry_desc, .handle = item.arp_retry_handle, .next_ns = now_ns +| udpArpRetryIntervalNs(), .deadline_ns = now_ns +| udpArpRetryTimeoutNs() })) continue;
                 }
             } else if (item.result_bytes < item.data.len) {
                 // UDP 是面向数据报的：部分结果不能

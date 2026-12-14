@@ -103,7 +103,11 @@ pub const FlowShard = struct {
                 SLOT_EMPTY => {
                     var destination = first_tombstone orelse index;
                     if (self.flow_count >= self.flow_entries.len) {
-                        const freed = self.expireIdleLocked(now_ns, std.time.ns_per_s * 10, 128);
+                        const freed = self.expireIdleLocked(
+                            now_ns,
+                            @as(u64, config_mod.global.ingress_pressure_idle_ms) * std.time.ns_per_ms,
+                            config_mod.global.ingress_pressure_expire_budget,
+                        );
                         if (freed > 0 and self.flow_entries[destination].state.load(.monotonic) == SLOT_USED) {
                             destination = self.findFirstTombstoneLocked() orelse return error.FlowTableFull;
                         } else if (self.flow_count >= self.flow_entries.len) {
@@ -121,7 +125,11 @@ pub const FlowShard = struct {
             index = (index + 1) % self.flow_entries.len;
         }
         if (first_tombstone == null and self.flow_count >= self.flow_entries.len) {
-            _ = self.expireIdleLocked(now_ns, std.time.ns_per_s * 10, 128);
+            _ = self.expireIdleLocked(
+                now_ns,
+                @as(u64, config_mod.global.ingress_pressure_idle_ms) * std.time.ns_per_ms,
+                config_mod.global.ingress_pressure_expire_budget,
+            );
             first_tombstone = self.findFirstTombstoneLocked();
         }
         if (first_tombstone) |destination| {

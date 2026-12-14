@@ -15,8 +15,6 @@ const config_mod = @import("../../config.zig");
 const build_options = @import("build_options");
 const swallowed = @import("../../common/swallowed.zig");
 const worker_util = @import("../worker/worker_util.zig");
-const APP_RX_DRAIN_MAX_PASSES: u32 = 8;
-const APP_RX_DRAIN_TIME_BUDGET_NS: u64 = 500 * std.time.ns_per_us;
 
 const AppContext = app_context_mod.AppContext;
 
@@ -391,7 +389,7 @@ pub const AppStackManager = struct {
             // 消费前直接灌爆 zlink 的 conn_rx_queues（默认容量 64）。
             const step_budget = @min(rx_budget, @max(@as(usize, cfg.max_rx_frames_per_conn) / 2, 16));
             const rx_t0 = if (comptime build_options.enable_stage_profiling) runtime_tx.monotonicNowNs() else 0;
-            while (!rx_admission_blocked and drain_passes < APP_RX_DRAIN_MAX_PASSES) : (drain_passes += 1) {
+            while (!rx_admission_blocked and drain_passes < @max(cfg.app_rx_drain_max_passes, 1)) : (drain_passes += 1) {
                 const drained = ctx.stack_runtime.shardDrainTypedRx(shard_index, now_ns, step_budget) catch |err| switch (err) {
                     error.RuntimeNotReady, error.ExecutionOwnerUnbound => 0,
                     else => blk: {
@@ -417,7 +415,7 @@ pub const AppStackManager = struct {
                 // 第二次满预算轮次时它才有意义。
                 if (rx_burst_t0 == 0) {
                     rx_burst_t0 = runtime_tx.monotonicNowNs();
-                } else if (runtime_tx.monotonicNowNs() -| rx_burst_t0 >= APP_RX_DRAIN_TIME_BUDGET_NS) {
+                } else if (runtime_tx.monotonicNowNs() -| rx_burst_t0 >= @as(u64, cfg.app_rx_drain_budget_us) * std.time.ns_per_us) {
                     break;
                 }
             }
@@ -487,13 +485,13 @@ pub const AppStackManager = struct {
             // P0-PERF 阶段 10: 双层自适应 GC 回收机制：
             // 1. 每 100ms 执行全量兜底扫描（budget 4096），确保漏网 stale 连接无一遗漏；
             // 2. 每 2ms 执行轻量增量平摊回收（budget 64），快速消化短连接 churn，杜绝 close_pending_gc 积压。
-            if (now_ns -% ctx.last_reclaim_ns[shard_index] >= 100 * std.time.ns_per_ms) {
+            if (now_ns -% ctx.last_reclaim_ns[shard_index] >= @as(u64, cfg.reclaim_full_interval_ms) * std.time.ns_per_ms) {
                 ctx.last_reclaim_ns[shard_index] = now_ns;
                 last_micro_reclaim_ns = now_ns;
-                _ = ctx.stack_runtime.shardReclaimClosedConns(shard_index, now_ns, @max(@as(usize, cfg.reclaim_budget), 4096));
-            } else if (now_ns -% last_micro_reclaim_ns >= 2 * std.time.ns_per_ms) {
+                _ = ctx.stack_runtime.shardReclaimClosedConns(shard_index, now_ns, @max(@as(usize, cfg.reclaim_full_budget), 1));
+            } else if (now_ns -% last_micro_reclaim_ns >= @as(u64, cfg.reclaim_micro_interval_ms) * std.time.ns_per_ms) {
                 last_micro_reclaim_ns = now_ns;
-                _ = ctx.stack_runtime.shardReclaimClosedConns(shard_index, now_ns, 64);
+                _ = ctx.stack_runtime.shardReclaimClosedConns(shard_index, now_ns, cfg.reclaim_micro_budget);
             }
             if (comptime build_options.enable_stage_profiling) {
                 _ = ctx.worker_reclaim_ns.fetchAdd(runtime_tx.monotonicNowNs() -| reclaim_t0, .monotonic);
@@ -613,7 +611,7 @@ pub const AppStackManager = struct {
                     } else if (backoff_ns > 0 and idle_streak >= med_thresh) {
                         var yield_ts = std.os.linux.timespec{
                             .sec = 0,
-                            .nsec = @intCast(@min(backoff_ns, 100 * std.time.ns_per_us)),
+                            .nsec = @intCast(@min(backoff_ns, @as(u64, cfg.worker_backoff_cap_us) * std.time.ns_per_us)),
                         };
                         _ = std.os.linux.nanosleep(&yield_ts, null);
                     } else {

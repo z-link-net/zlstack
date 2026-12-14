@@ -144,9 +144,10 @@ pub fn reclaimClosedConns(self: *AppProtocolRuntime, now_ns: u64, budget: usize)
     if (max == 0) return 0;
     // 快速回收超时：给底层协议引擎 10ms 排水时间（完成数据和 FIN 发送），
     // 相比原 100ms 提速 10 倍，同时彻底杜绝过早 purge 导致响应报文截断丢弃。
-    const TERMINAL_TIMEOUT_NS: u64 = 10 * std.time.ns_per_ms; // 10ms
-    const STALE_CONN_TIMEOUT_NS: u64 = 100 * std.time.ns_per_ms; // 100ms
-    const CLOSED_FORCE_TIMEOUT_NS: u64 = 10 * std.time.ns_per_ms; // 10ms
+    // 关闭路径超时由配置驱动（默认 10ms / 100ms），不再写死在回收循环内。
+    const TERMINAL_TIMEOUT_NS: u64 = @as(u64, self.cfg.protocol_reclaim_terminal_drain_ms) * std.time.ns_per_ms;
+    const STALE_CONN_TIMEOUT_NS: u64 = @as(u64, self.cfg.protocol_reclaim_stale_timeout_ms) * std.time.ns_per_ms;
+    const CLOSED_FORCE_TIMEOUT_NS: u64 = TERMINAL_TIMEOUT_NS;
     const LEAK_SCAN_COOLDOWN_NS: u64 = STALE_CONN_TIMEOUT_NS;
 
     self.lockProtocol();
@@ -160,7 +161,7 @@ pub fn reclaimClosedConns(self: *AppProtocolRuntime, now_ns: u64, budget: usize)
 
     // 自适应回收预算：当积压的待回收连接数较多时自动扩展单次处理预算，防止 50k+ 并发下 close_pending_gc 积压
     const effective_budget = if (sessions.stale_count > 512)
-        @max(budget, @min(sessions.stale_count / 4, 2048))
+        @max(budget, @min(sessions.stale_count / 4, @as(usize, self.cfg.protocol_reclaim_budget_cap)))
     else
         budget;
 
