@@ -52,12 +52,6 @@ const ingress_router_mod = @import("../datapath/ingress_router.zig");
 const Mutex = @import("../../ipc/uds/app.zig").Mutex;
 
 const idle_streak_threshold = worker_util.idle_streak_threshold;
-/// Router flow 过期有意保持有界，且局限于 IO owner 循环。
-/// 目前尚无对应配置字段；在 task 8 接管投影/配置面之前，
-/// 保留显式的兼容默认值。
-const DEFAULT_INGRESS_FLOW_IDLE_NS = rx_ingress.DEFAULT_INGRESS_FLOW_IDLE_NS;
-const DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET = rx_ingress.DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET;
-
 pub const shouldReportPressure = rx_ingress.shouldReportPressure;
 pub const boundedRxBatchLimit = rx_ingress.boundedRxBatchLimit;
 pub const consumeRxBudget = rx_ingress.consumeRxBudget;

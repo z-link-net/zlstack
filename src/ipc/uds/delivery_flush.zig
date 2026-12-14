@@ -2,6 +2,7 @@
 //! 从 server.zig 拆分：交付 ack/重试入队、已通知 efd 去重、
 //! flushAppDelivery/AppDeliveries、丢弃条目的缓冲区释放与 SHM 环回收。
 const std = @import("std");
+const config_mod = @import("../../config.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -412,7 +413,11 @@ pub fn flushAppDeliveries(worker_id: u16) void {
     // P0-PERF: 若存在 delivery_retry 积压（SHM 满或背压），休眠 1ms 让出 CPU 避免忙轮询；
     // 普通轻度队列排队保持 10us 微秒级快速流转。
     if (has_pending) {
-        const sleep_ns: u64 = if (has_retry) 1_000_000 else 10_000;
+        const sleep_us: u64 = if (has_retry)
+            config_mod.global.delivery_retry_sleep_us
+        else
+            config_mod.global.delivery_idle_sleep_us;
+        const sleep_ns: u64 = sleep_us * std.time.ns_per_us;
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(sleep_ns) }, null);
         state.signalDeliveryWorkForWorker(worker_id);
     }

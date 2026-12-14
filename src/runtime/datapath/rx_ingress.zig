@@ -52,10 +52,6 @@ pub fn consumeRxBudget(budget: usize, count: usize) !usize {
     return budget - count;
 }
 
-pub const DEFAULT_INGRESS_FLOW_IDLE_NS: u64 = 60 * std.time.ns_per_s;
-
-pub const DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET: usize = 64;
-
 pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
     const n = try ingestBackendRxIntoScratch(self, engine, backend, std.math.maxInt(usize));
     // mpsc_aggregate 路径：ingestBackendRx 会调用 incRxPackets，但本函数被
@@ -172,18 +168,18 @@ pub fn activeIngressRouter(self: *AppRuntimeWorker) ?*ingress_router_mod.Ingress
 
 pub fn expireIngressFlows(self: *AppRuntimeWorker, now_ns: u64) void {
     if (!self.is_io_worker) return;
-    if (now_ns < self.last_flow_expire_ns + 10 * std.time.ns_per_ms) return;
+    if (now_ns < self.last_flow_expire_ns + @as(u64, self.cfg.ingress_flow_expire_interval_ms) * std.time.ns_per_ms) return;
     self.last_flow_expire_ns = now_ns;
     const router = activeIngressRouter(
         self,
     ) orelse return;
     const expired = router.expireIdle(
         now_ns,
-        DEFAULT_INGRESS_FLOW_IDLE_NS,
-        DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET,
+        @as(u64, self.cfg.ingress_flow_idle_ms) * std.time.ns_per_ms,
+        self.cfg.ingress_flow_expire_budget,
     );
     if (expired > 0) {
-        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET });
+        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, self.cfg.ingress_flow_expire_budget });
     }
 }
 

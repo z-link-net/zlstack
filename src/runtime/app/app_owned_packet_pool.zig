@@ -5,8 +5,7 @@
 
 const std = @import("std");
 const zlink = @import("zlink");
-
-pub const max_bytes: usize = 8 * 1024 * 1024;
+const config_mod = @import("../../config.zig");
 
 pub const Pool = struct {
     free_list: std.ArrayList(*zlink.buffer.PacketBuf) = .empty,
@@ -77,7 +76,7 @@ pub const Pool = struct {
     }
 
     pub fn release(self: *Pool, allocator: std.mem.Allocator, packet: *zlink.buffer.PacketBuf) void {
-        if (self.bytes + packet.buf_len <= max_bytes) {
+        if (self.bytes + packet.buf_len <= @as(usize, config_mod.global.app_owned_packet_max_bytes)) {
             self.free_list.append(allocator, packet) catch {
                 allocator.free(packet.buf_addr[0..packet.buf_len]);
                 allocator.destroy(packet);

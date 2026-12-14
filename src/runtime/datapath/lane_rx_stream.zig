@@ -51,8 +51,6 @@ pub const accountTerminal = rx_ingress.accountTerminal;
 pub const recordQueueOwnerTerminal = rx_ingress.recordQueueOwnerTerminal;
 pub const submitTypedRxItem = rx_ingress.submitTypedRxItem;
 pub const TypedSubmitResult = rx_ingress.TypedSubmitResult;
-pub const DEFAULT_INGRESS_FLOW_IDLE_NS = rx_ingress.DEFAULT_INGRESS_FLOW_IDLE_NS;
-pub const DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET = rx_ingress.DEFAULT_INGRESS_FLOW_EXPIRE_BUDGET;
 
 // ingress_parser 重导出（payload/端口/流键提取），供调用方经 lane 命名访问。
 pub const ingress_parser = @import("ingress_parser.zig");

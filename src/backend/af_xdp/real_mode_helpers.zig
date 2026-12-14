@@ -7,7 +7,6 @@ const bpf = @import("bpf.zig");
 const cfg_helpers = @import("config_helpers.zig");
 const types_mod = @import("types.zig");
 
-const retry_cooldown_ns: u64 = 1_000_000_000;
 const zero_wakeup_buf = [_]u8{0};
 
 const SocketMode = enum(u8) { unbound, unknown, copy, zero_copy };
@@ -36,7 +35,7 @@ pub fn socketModeForRange(first: u32, count: u32) []const u8 {
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 
 pub fn retryCooldownNs() u64 {
-    return retry_cooldown_ns;
+    return @as(u64, config_mod.global.af_xdp_init_retry_cooldown_ms) * std.time.ns_per_ms;
 }
 
 /// AF_XDP 失败原因落盘路径：配置 > 环境变量 > 内置默认。

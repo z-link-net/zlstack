@@ -12,6 +12,7 @@ const io = @import("io.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const route_mod = @import("delivery_route.zig");
 const completion = @import("../../core/completion.zig");
+const config_mod = @import("../../config.zig");
 const epoll_register_mod = @import("epoll_register.zig");
 const completion_scan_mod = @import("completion_scan.zig");
 const delivery_flush_mod = @import("delivery_flush.zig");
@@ -204,7 +205,7 @@ fn udsServerLoop(worker_id: u16) void {
         // 停止的 IO plane 在 AppRuntime 仍活跃时被观察并重启。
         // 这在数据包/数据热路径之外；
         // eventfd 活动仍会立即唤醒循环。
-        const timeout: i32 = 1000;
+        const timeout: i32 = @intCast(config_mod.global.uds_control_poll_timeout_ms);
         const nfds = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_wait,
             @intCast(epoll_fd),

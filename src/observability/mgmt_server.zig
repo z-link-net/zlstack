@@ -138,14 +138,14 @@ fn runServer() void {
         }
 
         if (pcount == 0) {
-            os_compat.time.sleepMs(100);
+            os_compat.time.sleepMs(config_mod.global.mgmt_idle_sleep_ms);
             continue;
         }
 
-        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), 50);
+        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), @intCast(config_mod.global.mgmt_poll_timeout_ms));
 
         const now = os_compat.time.milliTimestamp();
-        if (now - last_export_ms >= 1000) {
+        if (now - last_export_ms >= config_mod.global.mgmt_export_interval_ms) {
             if (runtime.getOrNull()) |rt| updateProcFiles(rt);
             last_export_ms = now;
         }

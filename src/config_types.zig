@@ -357,6 +357,122 @@ pub const Config = struct {
     tx_submit_budget: u32 = 256,
     reclaim_budget: u32 = 256,
     advance_time_budget_us: u32 = 50,
+    /// App worker 全量兜底回收间隔（毫秒）。
+    reclaim_full_interval_ms: u32 = 100,
+    /// App worker 轻量增量回收间隔（毫秒）。
+    reclaim_micro_interval_ms: u32 = 2,
+    /// App worker 轻量增量回收单次预算。
+    reclaim_micro_budget: u32 = 64,
+    /// App worker 全量兜底回收单次最小预算。
+    reclaim_full_budget: u32 = 4096,
+    /// 连接 GC 单轮清理预算。
+    reclaim_gc_budget: u32 = 512,
+    /// 连接 GC 单轮扫描上限。
+    reclaim_gc_scan_limit: u32 = 4096,
+    /// terminal 事件投递超时（毫秒），超时后允许回收连接槽。
+    reclaim_terminal_timeout_ms: u32 = 1000,
+    /// 已关闭连接强制回收超时（毫秒）。
+    reclaim_closed_force_timeout_ms: u32 = 2000,
+    /// 引擎未产生 close 事件时的陈旧连接超时（毫秒）。
+    reclaim_stale_conn_timeout_ms: u32 = 2000,
+    /// 协议层关闭连接排水等待（毫秒），确保数据与 FIN 发送完成。
+    protocol_reclaim_terminal_drain_ms: u32 = 10,
+    /// 协议层 stale 连接判定超时（毫秒）。
+    protocol_reclaim_stale_timeout_ms: u32 = 100,
+    /// Ingress 流表空闲过期扫描间隔（毫秒）。
+    ingress_flow_expire_interval_ms: u32 = 10,
+    /// Ingress 流表空闲过期时间（毫秒）。
+    ingress_flow_idle_ms: u32 = 60000,
+    /// Ingress 流表空闲过期单次扫描预算。
+    ingress_flow_expire_budget: u32 = 64,
+    /// 流表满时压力淘汰的空闲判定时间（毫秒）。
+    ingress_pressure_idle_ms: u32 = 10000,
+    /// 流表满时压力淘汰的单次扫描预算。
+    ingress_pressure_expire_budget: u32 = 128,
+    /// CID 路由表空闲过期时间（毫秒）。
+    cid_route_idle_ms: u32 = 10000,
+    /// CID 路由表单次过期扫描预算。
+    cid_route_expire_budget: u32 = 128,
+    /// App worker 单轮 RX 排空最大轮次。
+    app_rx_drain_max_passes: u32 = 8,
+    /// App worker 单轮 RX 排空时间预算（微秒）。
+    app_rx_drain_budget_us: u32 = 500,
+    /// UDP ARP 解析重试间隔（毫秒）。
+    udp_arp_retry_interval_ms: u32 = 100,
+    /// UDP ARP 解析重试总超时（毫秒）。
+    udp_arp_retry_timeout_ms: u32 = 2000,
+    /// ARP 探测超时（毫秒）。
+    arp_probe_timeout_ms: u32 = 250,
+    /// 控制面维护周期任务 tick（微秒）。
+    control_plane_tick_us: u32 = 10000,
+    /// stale runtime 心跳窗口（毫秒）。
+    stale_runtime_timeout_ms: u32 = 5000,
+    /// 采样器触发的堆内存修剪间隔（毫秒）。
+    heap_trim_interval_ms: u32 = 15000,
+    /// IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。
+    io_idle_deep_block_ms: u32 = 5000,
+    /// IO worker 常规空闲阻塞 poll 超时（秒）。
+    io_idle_poll_timeout_s: u32 = 1,
+    /// IO worker 深空闲阻塞 poll 超时（秒），同时作为非 AF_XDP 后端的超时上限。
+    io_idle_deep_poll_timeout_s: u32 = 5,
+    /// IO worker 已关闭连接清理间隔（毫秒）。
+    io_cleanup_interval_ms: u32 = 100,
+    /// processing worker 已关闭连接清理间隔（毫秒）。
+    processing_cleanup_interval_ms: u32 = 5,
+    /// processing worker 每轮空闲休眠时长（微秒）。
+    processing_idle_sleep_us: u32 = 1000,
+    /// XSK map 健康检查周期（按 waitOn 调用次数计）。
+    xsk_health_check_interval_calls: u32 = 5000,
+    /// 管理面 proc 文件导出刷新间隔（毫秒）。
+    mgmt_export_interval_ms: u32 = 1000,
+    /// 管理面 poll 超时（毫秒）。
+    mgmt_poll_timeout_ms: u32 = 50,
+    /// 管理面无监听 fd 时的空转休眠（毫秒）。
+    mgmt_idle_sleep_ms: u32 = 100,
+    /// UDS 注册等待物理队列 UMEM 就绪的超时（毫秒）。
+    uds_umem_ready_timeout_ms: u32 = 5000,
+    /// App 入向队列容量。
+    app_ingress_queue_capacity: u32 = 16384,
+    /// App completion/accept/runtime 等辅助队列容量。
+    app_aux_queue_capacity: u32 = 8192,
+    /// UDP 关闭栅栏等待上限（毫秒）。
+    udp_close_gate_timeout_ms: u32 = 100,
+    /// 协议命令 lane futex 等待超时（微秒）。
+    protocol_command_wait_us: u32 = 100,
+    /// App worker 空闲 backoff 单次休眠上限（微秒）。
+    worker_backoff_cap_us: u32 = 100,
+    /// 数据面就绪等待超时（毫秒），用于监听/绑定路径。
+    data_plane_ready_timeout_ms: u32 = 5000,
+    /// 数据面就绪短等待超时（毫秒），用于已启动后的快速确认。
+    data_plane_ready_short_timeout_ms: u32 = 1000,
+    /// AF_XDP 初始化失败后的重试冷却（毫秒）。
+    af_xdp_init_retry_cooldown_ms: u32 = 1000,
+    /// UDS 控制面 epoll_wait 周期（毫秒）。
+    uds_control_poll_timeout_ms: u32 = 1000,
+    /// UDS listener 重试定时器心跳间隔（毫秒）。
+    uds_retry_timer_interval_ms: u32 = 20,
+    /// UDS completion/runtime-data 单轮扫描预算。
+    completion_scan_budget: u32 = 1024,
+    /// delivery 存在重试积压时的休眠时长（微秒）。
+    delivery_retry_sleep_us: u32 = 1000,
+    /// delivery 轻度排队时的休眠时长（微秒）。
+    delivery_idle_sleep_us: u32 = 10,
+    /// closing 连接 TIME_WAIT 快速回收阈值（毫秒）。
+    time_wait_reclaim_timeout_ms: u32 = 1000,
+    /// AppRuntime 关停时等待 TX inflight 排空的预算（毫秒）。
+    shutdown_tx_drain_budget_ms: u32 = 30000,
+    /// stale 积压时协议回收的自适应预算上限。
+    protocol_reclaim_budget_cap: u32 = 2048,
+    /// 协议未接入连接积压哈希表的预分配容量。
+    deferred_event_capacity: u32 = 65536,
+    /// 统计采样间隔（毫秒）。
+    stats_sample_interval_ms: u32 = 1000,
+    /// 统计采样线程空闲休眠（微秒）。
+    stats_idle_sleep_us: u32 = 10000,
+    /// TX kick 间隔环境变量的上限（微秒）。
+    tx_kick_interval_us_cap: u32 = 10000,
+    /// 单 App 持有包池字节上限。
+    app_owned_packet_max_bytes: u32 = 8388608,
     adaptive_batching: bool = if (builtin.is_test) false else true,
     adaptive_min_budget: u32 = 64,
     adaptive_max_budget: u32 = 2048,

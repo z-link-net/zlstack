@@ -194,7 +194,6 @@ TOML 键和上述环境变量名称保持不变。
 | `default_ring_capacity` | `default_ring_capacity` | `64` | 与 `[zlink]` 同字段 |
 | `max_rx_frames_per_conn` | `max_rx_frames_per_conn` | `64` | 与 `[zlink]` 同字段 |
 | `deferred_backlog_capacity` | `deferred_backlog_capacity` + `rx_ingress_deferred_capacity` | `16384` / 被同写 `8192→v` | **特殊：一个键同时写入两个字段**（覆盖 `[global]` 的两者） |
-| `eventfd_debounce_us` | — | — | ⚠️ 声明于 TOML schema 但无内部字段承接，设置无效果（避免误用） |
 
 ## 9. `[debug]` 与可观测性
 
@@ -333,12 +332,12 @@ mempool_quota = 33554432  # 可选，该 App 的 SHM mempool 配额（字节）
 
 ## 编写依据
 
-- 全部默认值、类型、合法枚举取值逐项对照 [src/config_types.zig](../../src/config_types.zig)：`Config` 结构体（177 字段）、`TomlConfig` 各节结构体；解析与应用逻辑（`parseToml`、`applyToml*`、`applyEnvFieldOverrides`、`applyDefaultsValidation`）在 [src/config.zig](../../src/config.zig)
+- 全部默认值、类型、合法枚举取值逐项对照 [src/config_types.zig](../../src/config_types.zig)：`Config` 结构体（235 字段）、`TomlConfig` 各节结构体；解析与应用逻辑（`parseToml`、`applyToml*`、`applyEnvFieldOverrides`、`applyDefaultsValidation`）在 [src/config.zig](../../src/config.zig)
 - 节/键落位与覆盖关系对照 `applyTomlDebug`/`applyTomlGlobal`/`applyTomlNetwork`/`applyTomlMemory`/`applyTomlAfXdp`/`applyTomlDpdk`/`applyTomlZlink`/`applyTomlIpc` 逐函数核实
 - `QueueConfig` 定义对照 [src/config/backend_config.zig](../../src/config/backend_config.zig)；`AppConfig` 对照 [src/config_types.zig](../../src/config_types.zig)
-- 发行版实际取值与调优注释对照 [zlstack.toml](../../zlstack.toml)（约 133 个有效键，与 `Config` 交集 93）
+- 发行版实际取值与调优注释对照 [zlstack.toml](../../zlstack.toml)；字段全集与默认值以 [配置字段参考](../CONFIG_REFERENCE.md) 为准
 - zero-copy、need_wakeup、software_rss 和 bind_flags 以当前源码与测试为准。
-- 已核实 `[ipc].eventfd_debounce_us` 声明于 `TomlConfig.Ipc`，但 `Config` 无同名字段、`applyTomlIpc` 未承接
+- `[ipc].eventfd_debounce_us` 已从 `TomlConfig.Ipc` 与 `IpcConfig` 删除：该键从未有 `Config` 字段承接，继续出现会按未知键告警（`ZLSTACK_CONFIG_STRICT=1` 时直接失败）
 
 ---
 

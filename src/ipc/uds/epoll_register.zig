@@ -414,7 +414,7 @@ pub fn armListenerRetryTimer(worker_id: u16, armed: bool) void {
     const fd = retry_wake.per_worker_retry_timer_fds[worker_id];
     if (fd == -1) return;
     // P0-FIX: 保持常驻 20ms 心跳扫描，防止系统进入空闲后，异步推入的 completion 丢失唤醒陷入死锁。
-    const interval_ns: i64 = 20_000_000;
+    const interval_ns: i64 = @intCast(@as(u64, config_mod.global.uds_retry_timer_interval_ms) * std.time.ns_per_ms);
     const spec = std.os.linux.itimerspec{
         .it_interval = .{ .sec = 0, .nsec = interval_ns },
         .it_value = .{ .sec = 0, .nsec = interval_ns },

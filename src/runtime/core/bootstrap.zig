@@ -102,7 +102,7 @@ fn startRuntimeServices(rt: *const runtime.StackRuntime, cfg: config_mod.Config)
         g_control_plane_io_group = control_plane_io_group_mod.ControlPlaneIoGroup.init(std.heap.page_allocator);
         const sampler = sampler_mod.getSampler();
         sampler.setCallback(&g_runtime.?, observability.statsCallback);
-        sampler.startOnIoGroup(&g_control_plane_io_group.?, 10_000) catch |err| {
+        sampler.startOnIoGroup(&g_control_plane_io_group.?, cfg.control_plane_tick_us) catch |err| {
             std.log.warn("sampler Io.Group periodic task failed to start: {any}", .{err});
         };
         // 控制面低频维护任务：Stale Runtime 检测/恢复。恢复引擎在测试/空闲
@@ -620,7 +620,7 @@ fn controlPlaneStaleRuntimeTick(ctx: *anyopaque) void {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-    const timeout_ns: u64 = 5_000_000_000; // 5s 心跳窗口
+    const timeout_ns: u64 = @as(u64, config_mod.global.stale_runtime_timeout_ms) * std.time.ns_per_ms;
     _ = rt.recoverStaleRuntimes(now_ns, timeout_ns) catch {
         swallowed.note(.runtime_best_effort);
     };

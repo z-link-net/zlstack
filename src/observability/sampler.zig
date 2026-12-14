@@ -6,6 +6,7 @@
 // 不侵入数据路径热代码
 const std = @import("std");
 const stats_mod = @import("stats.zig");
+const config_mod = @import("../config.zig");
 
 pub const Sampler = struct {
     // 采样间隔（纳秒）
@@ -53,8 +54,9 @@ pub const Sampler = struct {
         const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
         if (self.last_sample_ns > 0 and now_ns - self.last_sample_ns < self.sample_interval_ns) return;
 
-        // 低频堆内存修剪（每 15 秒执行一次，将空闲页通过 MADV_DONTNEED 归还 OS）
-        if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= 15_000_000_000) {
+        // 低频堆内存修剪：间隔由 heap_trim_interval_ms 配置驱动，
+        // 将空闲页通过 MADV_DONTNEED 归还 OS。
+        if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, config_mod.global.heap_trim_interval_ms) * std.time.ns_per_ms) {
             trimHeapMemory();
             self.last_trim_ns = now_ns;
         }
@@ -99,13 +101,13 @@ pub const Sampler = struct {
                 // P0-CPU-FIX: 1ms → 10ms 空闲睡眠。
                 // 之前 1ms sleep 导致 1000 唤醒/s，仅检查时间戳就消耗 ~4.6% CPU。
                 // 10ms sleep → 100 唤醒/s → ~0.5% CPU，采样精度仍为 1s（误差 < 10ms）。
-                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = 10_000_000 };
+                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(@as(u64, config_mod.global.stats_idle_sleep_us) * std.time.ns_per_us) };
                 _ = std.os.linux.nanosleep(&sleep_ts, null);
                 continue;
             }
 
-            // 低频堆内存修剪（每 15 秒执行一次，将空闲页通过 MADV_DONTNEED 归还 OS）
-            if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= 15_000_000_000) {
+            // 低频堆内存修剪：间隔由 heap_trim_interval_ms 配置驱动。
+            if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, config_mod.global.heap_trim_interval_ms) * std.time.ns_per_ms) {
                 trimHeapMemory();
                 self.last_trim_ns = now_ns;
             }
@@ -138,7 +140,7 @@ var g_sampler: ?Sampler = null;
 
 pub fn getSampler() *Sampler {
     if (g_sampler == null) {
-        g_sampler = Sampler.init(1000); // 默认 1 秒采样间隔
+        g_sampler = Sampler.init(config_mod.global.stats_sample_interval_ms);
     }
     return &g_sampler.?;
 }

@@ -12,6 +12,10 @@
 | [zlstack-8g.toml](zlstack-8g.toml) | 8 GB | 30,000 ~ 50,000 | 4 队列 / 4 分片 | 16,384（共 65,536） | 128 MB × 4 = 512 MB | 256 |
 | [zlstack-16g.toml](zlstack-16g.toml) | 16 GB+ | 50,000 ~ 100,000+ | 4 队列 / 4 分片 | 16,384（共 65,536） | 256 MB × 4 = 1024 MB | 1024 |
 
+## 运行时调优块
+
+各预设的 `[global]` 段末尾附有一组注释形式的运行时超时/退避/容量键，覆盖连接回收、Ingress 流表与 CID 路由过期、UDP ARP 重试、控制面采样、IO/processing 循环与休眠、管理面导出节奏、App 队列容量、启动就绪与 AF_XDP 重试、UDS 控制面与 delivery、关停排空与统计采样等维度。默认值与改造前的硬编码一致，取消注释即可覆盖；也可用 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级更高）。完整字段与默认值见 [配置字段参考](../docs/CONFIG_REFERENCE.md)。
+
 ## 使用方式
 
 1. 复制对应配置到 `zlstack/zlstack.toml`（或通过环境变量 `ZLSTACK_CONFIG` 指定路径）：

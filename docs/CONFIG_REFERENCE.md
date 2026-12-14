@@ -4,7 +4,7 @@
 > 不要手工编辑；改字段后运行 `python3 scripts/lib/gen_config_reference.py`，
 > `scripts/gate/ci_gate.sh` 会用 `--check` 校验是否过期。
 
-当前共 **177** 个 `Config` 字段。标量和枚举字段可用
+当前共 **235** 个 `Config` 字段。标量和枚举字段可用
 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级：环境变量 > TOML > 默认值）；`dns` 使用 TOML。
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
@@ -128,6 +128,64 @@
 | `tx_submit_budget` | `u32` | `256` | `ZLSTACK_TX_SUBMIT_BUDGET` |  |
 | `reclaim_budget` | `u32` | `256` | `ZLSTACK_RECLAIM_BUDGET` |  |
 | `advance_time_budget_us` | `u32` | `50` | `ZLSTACK_ADVANCE_TIME_BUDGET_US` |  |
+| `reclaim_full_interval_ms` | `u32` | `100` | `ZLSTACK_RECLAIM_FULL_INTERVAL_MS` | App worker 全量兜底回收间隔（毫秒）。 |
+| `reclaim_micro_interval_ms` | `u32` | `2` | `ZLSTACK_RECLAIM_MICRO_INTERVAL_MS` | App worker 轻量增量回收间隔（毫秒）。 |
+| `reclaim_micro_budget` | `u32` | `64` | `ZLSTACK_RECLAIM_MICRO_BUDGET` | App worker 轻量增量回收单次预算。 |
+| `reclaim_full_budget` | `u32` | `4096` | `ZLSTACK_RECLAIM_FULL_BUDGET` | App worker 全量兜底回收单次最小预算。 |
+| `reclaim_gc_budget` | `u32` | `512` | `ZLSTACK_RECLAIM_GC_BUDGET` | 连接 GC 单轮清理预算。 |
+| `reclaim_gc_scan_limit` | `u32` | `4096` | `ZLSTACK_RECLAIM_GC_SCAN_LIMIT` | 连接 GC 单轮扫描上限。 |
+| `reclaim_terminal_timeout_ms` | `u32` | `1000` | `ZLSTACK_RECLAIM_TERMINAL_TIMEOUT_MS` | terminal 事件投递超时（毫秒），超时后允许回收连接槽。 |
+| `reclaim_closed_force_timeout_ms` | `u32` | `2000` | `ZLSTACK_RECLAIM_CLOSED_FORCE_TIMEOUT_MS` | 已关闭连接强制回收超时（毫秒）。 |
+| `reclaim_stale_conn_timeout_ms` | `u32` | `2000` | `ZLSTACK_RECLAIM_STALE_CONN_TIMEOUT_MS` | 引擎未产生 close 事件时的陈旧连接超时（毫秒）。 |
+| `protocol_reclaim_terminal_drain_ms` | `u32` | `10` | `ZLSTACK_PROTOCOL_RECLAIM_TERMINAL_DRAIN_MS` | 协议层关闭连接排水等待（毫秒），确保数据与 FIN 发送完成。 |
+| `protocol_reclaim_stale_timeout_ms` | `u32` | `100` | `ZLSTACK_PROTOCOL_RECLAIM_STALE_TIMEOUT_MS` | 协议层 stale 连接判定超时（毫秒）。 |
+| `ingress_flow_expire_interval_ms` | `u32` | `10` | `ZLSTACK_INGRESS_FLOW_EXPIRE_INTERVAL_MS` | Ingress 流表空闲过期扫描间隔（毫秒）。 |
+| `ingress_flow_idle_ms` | `u32` | `60000` | `ZLSTACK_INGRESS_FLOW_IDLE_MS` | Ingress 流表空闲过期时间（毫秒）。 |
+| `ingress_flow_expire_budget` | `u32` | `64` | `ZLSTACK_INGRESS_FLOW_EXPIRE_BUDGET` | Ingress 流表空闲过期单次扫描预算。 |
+| `ingress_pressure_idle_ms` | `u32` | `10000` | `ZLSTACK_INGRESS_PRESSURE_IDLE_MS` | 流表满时压力淘汰的空闲判定时间（毫秒）。 |
+| `ingress_pressure_expire_budget` | `u32` | `128` | `ZLSTACK_INGRESS_PRESSURE_EXPIRE_BUDGET` | 流表满时压力淘汰的单次扫描预算。 |
+| `cid_route_idle_ms` | `u32` | `10000` | `ZLSTACK_CID_ROUTE_IDLE_MS` | CID 路由表空闲过期时间（毫秒）。 |
+| `cid_route_expire_budget` | `u32` | `128` | `ZLSTACK_CID_ROUTE_EXPIRE_BUDGET` | CID 路由表单次过期扫描预算。 |
+| `app_rx_drain_max_passes` | `u32` | `8` | `ZLSTACK_APP_RX_DRAIN_MAX_PASSES` | App worker 单轮 RX 排空最大轮次。 |
+| `app_rx_drain_budget_us` | `u32` | `500` | `ZLSTACK_APP_RX_DRAIN_BUDGET_US` | App worker 单轮 RX 排空时间预算（微秒）。 |
+| `udp_arp_retry_interval_ms` | `u32` | `100` | `ZLSTACK_UDP_ARP_RETRY_INTERVAL_MS` | UDP ARP 解析重试间隔（毫秒）。 |
+| `udp_arp_retry_timeout_ms` | `u32` | `2000` | `ZLSTACK_UDP_ARP_RETRY_TIMEOUT_MS` | UDP ARP 解析重试总超时（毫秒）。 |
+| `arp_probe_timeout_ms` | `u32` | `250` | `ZLSTACK_ARP_PROBE_TIMEOUT_MS` | ARP 探测超时（毫秒）。 |
+| `control_plane_tick_us` | `u32` | `10000` | `ZLSTACK_CONTROL_PLANE_TICK_US` | 控制面维护周期任务 tick（微秒）。 |
+| `stale_runtime_timeout_ms` | `u32` | `5000` | `ZLSTACK_STALE_RUNTIME_TIMEOUT_MS` | stale runtime 心跳窗口（毫秒）。 |
+| `heap_trim_interval_ms` | `u32` | `15000` | `ZLSTACK_HEAP_TRIM_INTERVAL_MS` | 采样器触发的堆内存修剪间隔（毫秒）。 |
+| `io_idle_deep_block_ms` | `u32` | `5000` | `ZLSTACK_IO_IDLE_DEEP_BLOCK_MS` | IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。 |
+| `io_idle_poll_timeout_s` | `u32` | `1` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_S` | IO worker 常规空闲阻塞 poll 超时（秒）。 |
+| `io_idle_deep_poll_timeout_s` | `u32` | `5` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_S` | IO worker 深空闲阻塞 poll 超时（秒），同时作为非 AF_XDP 后端的超时上限。 |
+| `io_cleanup_interval_ms` | `u32` | `100` | `ZLSTACK_IO_CLEANUP_INTERVAL_MS` | IO worker 已关闭连接清理间隔（毫秒）。 |
+| `processing_cleanup_interval_ms` | `u32` | `5` | `ZLSTACK_PROCESSING_CLEANUP_INTERVAL_MS` | processing worker 已关闭连接清理间隔（毫秒）。 |
+| `processing_idle_sleep_us` | `u32` | `1000` | `ZLSTACK_PROCESSING_IDLE_SLEEP_US` | processing worker 每轮空闲休眠时长（微秒）。 |
+| `xsk_health_check_interval_calls` | `u32` | `5000` | `ZLSTACK_XSK_HEALTH_CHECK_INTERVAL_CALLS` | XSK map 健康检查周期（按 waitOn 调用次数计）。 |
+| `mgmt_export_interval_ms` | `u32` | `1000` | `ZLSTACK_MGMT_EXPORT_INTERVAL_MS` | 管理面 proc 文件导出刷新间隔（毫秒）。 |
+| `mgmt_poll_timeout_ms` | `u32` | `50` | `ZLSTACK_MGMT_POLL_TIMEOUT_MS` | 管理面 poll 超时（毫秒）。 |
+| `mgmt_idle_sleep_ms` | `u32` | `100` | `ZLSTACK_MGMT_IDLE_SLEEP_MS` | 管理面无监听 fd 时的空转休眠（毫秒）。 |
+| `uds_umem_ready_timeout_ms` | `u32` | `5000` | `ZLSTACK_UDS_UMEM_READY_TIMEOUT_MS` | UDS 注册等待物理队列 UMEM 就绪的超时（毫秒）。 |
+| `app_ingress_queue_capacity` | `u32` | `16384` | `ZLSTACK_APP_INGRESS_QUEUE_CAPACITY` | App 入向队列容量。 |
+| `app_aux_queue_capacity` | `u32` | `8192` | `ZLSTACK_APP_AUX_QUEUE_CAPACITY` | App completion/accept/runtime 等辅助队列容量。 |
+| `udp_close_gate_timeout_ms` | `u32` | `100` | `ZLSTACK_UDP_CLOSE_GATE_TIMEOUT_MS` | UDP 关闭栅栏等待上限（毫秒）。 |
+| `protocol_command_wait_us` | `u32` | `100` | `ZLSTACK_PROTOCOL_COMMAND_WAIT_US` | 协议命令 lane futex 等待超时（微秒）。 |
+| `worker_backoff_cap_us` | `u32` | `100` | `ZLSTACK_WORKER_BACKOFF_CAP_US` | App worker 空闲 backoff 单次休眠上限（微秒）。 |
+| `data_plane_ready_timeout_ms` | `u32` | `5000` | `ZLSTACK_DATA_PLANE_READY_TIMEOUT_MS` | 数据面就绪等待超时（毫秒），用于监听/绑定路径。 |
+| `data_plane_ready_short_timeout_ms` | `u32` | `1000` | `ZLSTACK_DATA_PLANE_READY_SHORT_TIMEOUT_MS` | 数据面就绪短等待超时（毫秒），用于已启动后的快速确认。 |
+| `af_xdp_init_retry_cooldown_ms` | `u32` | `1000` | `ZLSTACK_AF_XDP_INIT_RETRY_COOLDOWN_MS` | AF_XDP 初始化失败后的重试冷却（毫秒）。 |
+| `uds_control_poll_timeout_ms` | `u32` | `1000` | `ZLSTACK_UDS_CONTROL_POLL_TIMEOUT_MS` | UDS 控制面 epoll_wait 周期（毫秒）。 |
+| `uds_retry_timer_interval_ms` | `u32` | `20` | `ZLSTACK_UDS_RETRY_TIMER_INTERVAL_MS` | UDS listener 重试定时器心跳间隔（毫秒）。 |
+| `completion_scan_budget` | `u32` | `1024` | `ZLSTACK_COMPLETION_SCAN_BUDGET` | UDS completion/runtime-data 单轮扫描预算。 |
+| `delivery_retry_sleep_us` | `u32` | `1000` | `ZLSTACK_DELIVERY_RETRY_SLEEP_US` | delivery 存在重试积压时的休眠时长（微秒）。 |
+| `delivery_idle_sleep_us` | `u32` | `10` | `ZLSTACK_DELIVERY_IDLE_SLEEP_US` | delivery 轻度排队时的休眠时长（微秒）。 |
+| `time_wait_reclaim_timeout_ms` | `u32` | `1000` | `ZLSTACK_TIME_WAIT_RECLAIM_TIMEOUT_MS` | closing 连接 TIME_WAIT 快速回收阈值（毫秒）。 |
+| `shutdown_tx_drain_budget_ms` | `u32` | `30000` | `ZLSTACK_SHUTDOWN_TX_DRAIN_BUDGET_MS` | AppRuntime 关停时等待 TX inflight 排空的预算（毫秒）。 |
+| `protocol_reclaim_budget_cap` | `u32` | `2048` | `ZLSTACK_PROTOCOL_RECLAIM_BUDGET_CAP` | stale 积压时协议回收的自适应预算上限。 |
+| `deferred_event_capacity` | `u32` | `65536` | `ZLSTACK_DEFERRED_EVENT_CAPACITY` | 协议未接入连接积压哈希表的预分配容量。 |
+| `stats_sample_interval_ms` | `u32` | `1000` | `ZLSTACK_STATS_SAMPLE_INTERVAL_MS` | 统计采样间隔（毫秒）。 |
+| `stats_idle_sleep_us` | `u32` | `10000` | `ZLSTACK_STATS_IDLE_SLEEP_US` | 统计采样线程空闲休眠（微秒）。 |
+| `tx_kick_interval_us_cap` | `u32` | `10000` | `ZLSTACK_TX_KICK_INTERVAL_US_CAP` | TX kick 间隔环境变量的上限（微秒）。 |
+| `app_owned_packet_max_bytes` | `u32` | `8388608` | `ZLSTACK_APP_OWNED_PACKET_MAX_BYTES` | 单 App 持有包池字节上限。 |
 | `adaptive_batching` | `bool` | `if (builtin.is_test) false else true` | `ZLSTACK_ADAPTIVE_BATCHING` |  |
 | `adaptive_min_budget` | `u32` | `64` | `ZLSTACK_ADAPTIVE_MIN_BUDGET` |  |
 | `adaptive_max_budget` | `u32` | `2048` | `ZLSTACK_ADAPTIVE_MAX_BUDGET` |  |

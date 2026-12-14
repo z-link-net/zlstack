@@ -42,6 +42,178 @@ test "config_defaults: stage budgets load from global TOML" {
     try std.testing.expectEqual(@as(u32, 7), cfg.advance_time_budget_us);
 }
 
+test "config_defaults: runtime timeout and backoff knobs are configurable" {
+    const cfg_default = Config{};
+    try std.testing.expectEqual(@as(u32, 100), cfg_default.reclaim_full_interval_ms);
+    try std.testing.expectEqual(@as(u32, 2), cfg_default.reclaim_micro_interval_ms);
+    try std.testing.expectEqual(@as(u32, 64), cfg_default.reclaim_micro_budget);
+    try std.testing.expectEqual(@as(u32, 4096), cfg_default.reclaim_full_budget);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.reclaim_terminal_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 60000), cfg_default.ingress_flow_idle_ms);
+    try std.testing.expectEqual(@as(u32, 10000), cfg_default.cid_route_idle_ms);
+    try std.testing.expectEqual(@as(u32, 100), cfg_default.udp_arp_retry_interval_ms);
+    try std.testing.expectEqual(@as(u32, 2000), cfg_default.udp_arp_retry_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 5000), cfg_default.stale_runtime_timeout_ms);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        \\[global]
+        \\reclaim_full_interval_ms = 250
+        \\reclaim_micro_interval_ms = 5
+        \\reclaim_micro_budget = 32
+        \\reclaim_full_budget = 2048
+        \\reclaim_gc_budget = 256
+        \\reclaim_gc_scan_limit = 8192
+        \\reclaim_terminal_timeout_ms = 1500
+        \\reclaim_closed_force_timeout_ms = 3000
+        \\reclaim_stale_conn_timeout_ms = 4000
+        \\protocol_reclaim_terminal_drain_ms = 20
+        \\protocol_reclaim_stale_timeout_ms = 200
+        \\ingress_flow_expire_interval_ms = 20
+        \\ingress_flow_idle_ms = 30000
+        \\ingress_flow_expire_budget = 128
+        \\ingress_pressure_idle_ms = 5000
+        \\ingress_pressure_expire_budget = 256
+        \\cid_route_idle_ms = 20000
+        \\cid_route_expire_budget = 64
+        \\app_rx_drain_max_passes = 4
+        \\app_rx_drain_budget_us = 250
+        \\udp_arp_retry_interval_ms = 50
+        \\udp_arp_retry_timeout_ms = 1000
+        \\arp_probe_timeout_ms = 100
+        \\control_plane_tick_us = 20000
+        \\stale_runtime_timeout_ms = 8000
+        \\heap_trim_interval_ms = 30000
+        \\
+    ,
+        &cfg,
+    );
+    try std.testing.expectEqual(@as(u32, 250), cfg.reclaim_full_interval_ms);
+    try std.testing.expectEqual(@as(u32, 8192), cfg.reclaim_gc_scan_limit);
+    try std.testing.expectEqual(@as(u32, 1500), cfg.reclaim_terminal_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 4000), cfg.reclaim_stale_conn_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 20), cfg.protocol_reclaim_terminal_drain_ms);
+    try std.testing.expectEqual(@as(u32, 30000), cfg.ingress_flow_idle_ms);
+    try std.testing.expectEqual(@as(u32, 20000), cfg.cid_route_idle_ms);
+    try std.testing.expectEqual(@as(u32, 4), cfg.app_rx_drain_max_passes);
+    try std.testing.expectEqual(@as(u32, 50), cfg.udp_arp_retry_interval_ms);
+    try std.testing.expectEqual(@as(u32, 100), cfg.arp_probe_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 20000), cfg.control_plane_tick_us);
+    try std.testing.expectEqual(@as(u32, 30000), cfg.heap_trim_interval_ms);
+}
+
+test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
+    const cfg_default = Config{};
+    try std.testing.expectEqual(@as(u32, 5000), cfg_default.io_idle_deep_block_ms);
+    try std.testing.expectEqual(@as(u32, 1), cfg_default.io_idle_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 5), cfg_default.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 100), cfg_default.io_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 5), cfg_default.processing_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.processing_idle_sleep_us);
+    try std.testing.expectEqual(@as(u32, 5000), cfg_default.xsk_health_check_interval_calls);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.mgmt_export_interval_ms);
+    try std.testing.expectEqual(@as(u32, 16384), cfg_default.app_ingress_queue_capacity);
+    try std.testing.expectEqual(@as(u32, 8192), cfg_default.app_aux_queue_capacity);
+    try std.testing.expectEqual(@as(u32, 100), cfg_default.udp_close_gate_timeout_ms);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        \\[global]
+        \\io_idle_deep_block_ms = 3000
+        \\io_idle_poll_timeout_s = 2
+        \\io_idle_deep_poll_timeout_s = 4
+        \\io_cleanup_interval_ms = 50
+        \\processing_cleanup_interval_ms = 8
+        \\processing_idle_sleep_us = 500
+        \\xsk_health_check_interval_calls = 2000
+        \\mgmt_export_interval_ms = 500
+        \\mgmt_poll_timeout_ms = 20
+        \\mgmt_idle_sleep_ms = 50
+        \\uds_umem_ready_timeout_ms = 3000
+        \\app_ingress_queue_capacity = 4096
+        \\app_aux_queue_capacity = 2048
+        \\udp_close_gate_timeout_ms = 50
+        \\protocol_command_wait_us = 50
+        \\worker_backoff_cap_us = 200
+        \\
+    ,
+        &cfg,
+    );
+    try std.testing.expectEqual(@as(u32, 3000), cfg.io_idle_deep_block_ms);
+    try std.testing.expectEqual(@as(u32, 2), cfg.io_idle_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 4), cfg.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 50), cfg.io_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 8), cfg.processing_cleanup_interval_ms);
+    try std.testing.expectEqual(@as(u32, 500), cfg.processing_idle_sleep_us);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.xsk_health_check_interval_calls);
+    try std.testing.expectEqual(@as(u32, 500), cfg.mgmt_export_interval_ms);
+    try std.testing.expectEqual(@as(u32, 20), cfg.mgmt_poll_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 50), cfg.mgmt_idle_sleep_ms);
+    try std.testing.expectEqual(@as(u32, 3000), cfg.uds_umem_ready_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.app_ingress_queue_capacity);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.app_aux_queue_capacity);
+    try std.testing.expectEqual(@as(u32, 50), cfg.udp_close_gate_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 50), cfg.protocol_command_wait_us);
+    try std.testing.expectEqual(@as(u32, 200), cfg.worker_backoff_cap_us);
+}
+
+test "config_defaults: startup/uds/lifecycle runtime knobs are configurable" {
+    const cfg_default = Config{};
+    try std.testing.expectEqual(@as(u32, 5000), cfg_default.data_plane_ready_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.data_plane_ready_short_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.af_xdp_init_retry_cooldown_ms);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.uds_control_poll_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 20), cfg_default.uds_retry_timer_interval_ms);
+    try std.testing.expectEqual(@as(u32, 1024), cfg_default.completion_scan_budget);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.time_wait_reclaim_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 30000), cfg_default.shutdown_tx_drain_budget_ms);
+    try std.testing.expectEqual(@as(u32, 65536), cfg_default.deferred_event_capacity);
+    try std.testing.expectEqual(@as(u32, 1000), cfg_default.stats_sample_interval_ms);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        \\[global]
+        \\data_plane_ready_timeout_ms = 8000
+        \\data_plane_ready_short_timeout_ms = 500
+        \\af_xdp_init_retry_cooldown_ms = 500
+        \\uds_control_poll_timeout_ms = 250
+        \\uds_retry_timer_interval_ms = 10
+        \\completion_scan_budget = 512
+        \\delivery_retry_sleep_us = 2000
+        \\delivery_idle_sleep_us = 20
+        \\time_wait_reclaim_timeout_ms = 500
+        \\shutdown_tx_drain_budget_ms = 10000
+        \\protocol_reclaim_budget_cap = 1024
+        \\deferred_event_capacity = 32768
+        \\stats_sample_interval_ms = 500
+        \\stats_idle_sleep_us = 5000
+        \\tx_kick_interval_us_cap = 5000
+        \\app_owned_packet_max_bytes = 4194304
+        \\
+    ,
+        &cfg,
+    );
+    try std.testing.expectEqual(@as(u32, 8000), cfg.data_plane_ready_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 500), cfg.data_plane_ready_short_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 500), cfg.af_xdp_init_retry_cooldown_ms);
+    try std.testing.expectEqual(@as(u32, 250), cfg.uds_control_poll_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 10), cfg.uds_retry_timer_interval_ms);
+    try std.testing.expectEqual(@as(u32, 512), cfg.completion_scan_budget);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.delivery_retry_sleep_us);
+    try std.testing.expectEqual(@as(u32, 20), cfg.delivery_idle_sleep_us);
+    try std.testing.expectEqual(@as(u32, 500), cfg.time_wait_reclaim_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 10000), cfg.shutdown_tx_drain_budget_ms);
+    try std.testing.expectEqual(@as(u32, 1024), cfg.protocol_reclaim_budget_cap);
+    try std.testing.expectEqual(@as(u32, 32768), cfg.deferred_event_capacity);
+    try std.testing.expectEqual(@as(u32, 500), cfg.stats_sample_interval_ms);
+    try std.testing.expectEqual(@as(u32, 5000), cfg.stats_idle_sleep_us);
+    try std.testing.expectEqual(@as(u32, 5000), cfg.tx_kick_interval_us_cap);
+    try std.testing.expectEqual(@as(u32, 4194304), cfg.app_owned_packet_max_bytes);
+}
+
 test "config_defaults: pressure-aware rebalance stays opt-in and requires the runtime gate" {
     const cfg = Config{};
     try std.testing.expect(!cfg.pressure_aware_rebalance);
@@ -170,6 +342,16 @@ test "config_defaults: unknown TOML keys warn but do not abort the parse" {
     var cfg = Config{};
     try parseToml(alloc, "[global]\nworkers = 6\nno_such_knob = 1\n", &cfg);
     try std.testing.expectEqual(@as(u16, 6), cfg.workers);
+}
+
+test "config_defaults: removed ipc eventfd_debounce_us leaves the schema" {
+    // 死键已删除：schema 与结构化配置都不应再声明它，重新出现会走未知键告警路径。
+    inline for (std.meta.fields(config.TomlConfig.Ipc)) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f.name, "eventfd_debounce_us"));
+    }
+    inline for (std.meta.fields(config.IpcConfig)) |f| {
+        try std.testing.expect(!std.mem.eql(u8, f.name, "eventfd_debounce_us"));
+    }
 }
 
 test "config_defaults: network explicit configuration flags and auto detection" {

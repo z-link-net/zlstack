@@ -14,19 +14,17 @@ pub const IpcConfig = struct {
     /// 单连接最大事件队列深度
     max_events: u32 = 65536,
     /// 单连接最大待发 TX 条目
-    max_pending_tx: u32 = 65536,
+    max_pending_tx: u32 = 131072,
     /// 单连接默认 RX 环容量
     default_ring_capacity: u32 = 64,
     /// 单连接最大 RX 缓冲帧数
     max_rx_frames_per_conn: u32 = 64,
     /// 最大并发 TCP 连接数
-    max_tcp_conn: u32 = 65536,
+    max_tcp_conn: u32 = 16384,
     /// 最大 Pending Accept 队列长度
-    max_pending_accepts: u32 = 65536,
+    max_pending_accepts: u32 = 16384,
     /// 最大并发 UDP 会话数
-    max_udp_sessions: u32 = 65536,
+    max_udp_sessions: u32 = 4096,
     /// 阶段回退/溢出队列容量（针对 50k+ 瞬发）
-    deferred_backlog_capacity: usize = 65536,
-    /// EventFD 节流防抖时间 (微秒，0 表示禁用防抖)
-    eventfd_debounce_us: u32 = 50,
+    deferred_backlog_capacity: usize = 16384,
 };

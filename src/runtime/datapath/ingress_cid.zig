@@ -11,9 +11,13 @@ const SLOT_EMPTY = route_types.SLOT_EMPTY;
 const SLOT_USED = route_types.SLOT_USED;
 const SLOT_TOMBSTONE = route_types.SLOT_TOMBSTONE;
 
+const config_mod = @import("../../config.zig");
+
 pub const CID_KEY_LEN: usize = 20; // RFC 9000 最大 CID 长度；表项按定长存储
-pub const CID_ROUTE_IDLE_NS: u64 = 10 * std.time.ns_per_s; // 与 flow 表同口径
-pub const CID_ROUTE_EXPIRE_BUDGET: usize = 128; // 单次压力刷新的扫描预算
+/// 运行时以 `Config.cid_route_idle_ms` / `Config.cid_route_expire_budget` 为准，
+/// 此处保留默认值常量供测试与兼容引用。
+pub const CID_ROUTE_IDLE_NS: u64 = @as(u64, (config_mod.Config{}).cid_route_idle_ms) * std.time.ns_per_ms;
+pub const CID_ROUTE_EXPIRE_BUDGET: usize = (config_mod.Config{}).cid_route_expire_budget;
 
 pub const CidEntry = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(SLOT_EMPTY),

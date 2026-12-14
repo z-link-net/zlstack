@@ -1,14 +1,16 @@
 //! UDP 组关闭期间 App 投递的准入屏障。
 const std = @import("std");
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
+const config_mod = @import("../../config.zig");
 
 pub const Gate = struct {
     const closed_bit: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
     const active_mask = closed_bit - 1;
-    const timeout_ns: u64 = 100 * std.time.ns_per_ms;
     const max_wait_iterations: usize = 10_000_000;
 
     state: std.atomic.Value(usize) = .init(0),
+    /// 关闭栅栏等待上限；AppContext 初始化时按配置覆盖。
+    timeout_ns: u64 = @as(u64, (config_mod.Config{}).udp_close_gate_timeout_ms) * std.time.ns_per_ms,
 
     /// Worker 绝不在此等待：它们必须始终能执行 close 命令。
     pub fn tryEnter(self: *Gate) bool {
@@ -37,7 +39,7 @@ pub const Gate = struct {
         var iterations: usize = 0;
         while (self.state.load(.seq_cst) & active_mask != 0) {
             const now = nowNs();
-            if (start == 0 or now == 0 or now < previous or now - start >= timeout_ns or iterations >= max_iterations) {
+            if (start == 0 or now == 0 or now < previous or now - start >= self.timeout_ns or iterations >= max_iterations) {
                 self.reopen();
                 return error.WouldBlock;
             }
@@ -147,7 +149,11 @@ test "udp delivery gate: clock retreat after advancement fails" {
         var calls: usize = 0;
         fn now() u64 {
             calls += 1;
-            return switch (calls) { 1 => 100, 2 => 110, else => 105 };
+            return switch (calls) {
+                1 => 100,
+                2 => 110,
+                else => 105,
+            };
         }
     };
     var gate: Gate = .{};

@@ -150,13 +150,15 @@ if ! run_stage benchmark-gate-selftest scripts/gate/test_benchmark_gate.sh; then
     exit 4
 fi
 pass "benchmark gate self-test passed"
-if ! run_stage soak-contract-selftest python3 -m unittest discover -s scripts -p 'test_soak_48h*.py'; then
+# 3.11+ 的 discover 只递归可导入包；scripts/ 与 scripts/soak/ 均无 __init__.py，
+# 必须把 start/top-level 都指向测试所在目录，否则会 NO TESTS RAN 静默空跑。
+if ! run_stage soak-contract-selftest python3 -m unittest discover -s scripts/soak -t scripts/soak -p 'test_soak_48h*.py'; then
     fail "soak fault-injection tests failed (log: $RUN_DIR/soak-contract-selftest.log)"
     cat "$RUN_DIR/soak-contract-selftest.log" >&2
     exit 4
 fi
 pass "soak runner and JSON fault-injection tests passed"
-if ! run_stage soak-resource-selftest python3 -m unittest discover -s scripts -p 'test_*conservation.py'; then
+if ! run_stage soak-resource-selftest python3 -m unittest discover -s scripts/gate -t scripts/gate -p 'test_*conservation.py'; then
     fail "conservation sampler tests failed (log: $RUN_DIR/soak-resource-selftest.log)"
     cat "$RUN_DIR/soak-resource-selftest.log" >&2
     exit 4

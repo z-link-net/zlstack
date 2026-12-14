@@ -33,7 +33,7 @@ fn txKickIntervalNs() u64 {
     var us: u64 = 0;
     if (std.c.getenv("ZLSTACK_TX_KICK_INTERVAL_US")) |raw| {
         us = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0;
-        if (us > 10_000) us = 10_000;
+        if (us > config_mod.global.tx_kick_interval_us_cap) us = config_mod.global.tx_kick_interval_us_cap;
     }
     const ns = us * std.time.ns_per_us;
     tx_kick_interval_ns_cache.store(ns, .monotonic);

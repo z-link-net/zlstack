@@ -36,7 +36,7 @@ pub const BackendConfig = struct {
     /// AF_XDP: 使用的硬件队列数量
     af_xdp_queue_count: u32 = 1,
     /// AF_XDP: UMEM 总内存大小（字节）
-    af_xdp_umem_bytes: usize = 16 * 1024 * 1024,
+    af_xdp_umem_bytes: usize = 64 * 1024 * 1024,
     /// AF_XDP: RX 环大小
     af_xdp_rx_entries: u32 = 2048,
     /// AF_XDP: TX 环大小

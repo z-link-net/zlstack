@@ -49,6 +49,135 @@ worker_idle_sleep_med_us = 1000
 worker_idle_sleep_max_ms = 10
 io_idle_block_us = 1000
 
+# ============================================================================
+# 运行时超时/退避/容量调优 (Runtime Timeout/Backoff Tuning)
+# 默认值即改造前的硬编码值，取消注释即可覆盖；也可用
+# ZLSTACK_<字段名大写> 环境变量覆盖（优先级高于本文件）。
+# 完整字段说明见 docs/CONFIG_REFERENCE.md。
+# ============================================================================
+# --- 连接回收 (Reclaim) ---
+# App worker 全量兜底回收间隔（毫秒）
+# reclaim_full_interval_ms = 100
+# App worker 轻量增量回收间隔（毫秒）
+# reclaim_micro_interval_ms = 2
+# App worker 轻量增量回收单次预算
+# reclaim_micro_budget = 64
+# App worker 全量兜底回收单次最小预算
+# reclaim_full_budget = 4096
+# 连接 GC 单轮清理预算 / 单轮扫描上限
+# reclaim_gc_budget = 512
+# reclaim_gc_scan_limit = 4096
+# terminal 事件投递超时（毫秒）
+# reclaim_terminal_timeout_ms = 1000
+# 已关闭连接强制回收超时（毫秒）
+# reclaim_closed_force_timeout_ms = 2000
+# 引擎未产生 close 事件时的陈旧连接超时（毫秒）
+# reclaim_stale_conn_timeout_ms = 2000
+# 协议层关闭连接排水等待 / stale 判定超时（毫秒）
+# protocol_reclaim_terminal_drain_ms = 10
+# protocol_reclaim_stale_timeout_ms = 100
+
+# --- Ingress 流表 / CID 路由过期 ---
+# 空闲过期扫描间隔（毫秒）
+# ingress_flow_expire_interval_ms = 10
+# 空闲过期时间（毫秒）
+# ingress_flow_idle_ms = 60000
+# 单次过期扫描预算
+# ingress_flow_expire_budget = 64
+# 流表满时压力淘汰的空闲判定时间（毫秒）与扫描预算
+# ingress_pressure_idle_ms = 10000
+# ingress_pressure_expire_budget = 128
+# CID 路由表空闲过期时间（毫秒）与扫描预算
+# cid_route_idle_ms = 10000
+# cid_route_expire_budget = 128
+
+# --- App worker 与 UDP ARP 重试 ---
+# 单轮 RX 排空最大轮次 / 时间预算（微秒）
+# app_rx_drain_max_passes = 8
+# app_rx_drain_budget_us = 500
+# UDP ARP 解析重试间隔 / 总超时（毫秒）
+# udp_arp_retry_interval_ms = 100
+# udp_arp_retry_timeout_ms = 2000
+# ARP 探测超时（毫秒）
+# arp_probe_timeout_ms = 250
+
+# --- 控制面与采样 ---
+# 控制面维护周期任务 tick（微秒）
+# control_plane_tick_us = 10000
+# stale runtime 心跳窗口（毫秒）
+# stale_runtime_timeout_ms = 5000
+# 采样器触发的堆内存修剪间隔（毫秒）
+# heap_trim_interval_ms = 15000
+
+# --- IO / processing 循环与休眠 ---
+# IO worker 深空闲判定阈值（毫秒）
+# io_idle_deep_block_ms = 5000
+# IO worker 常规 / 深空闲阻塞 poll 超时（秒）
+# io_idle_poll_timeout_s = 1
+# io_idle_deep_poll_timeout_s = 5
+# IO worker 已关闭连接清理间隔（毫秒）
+# io_cleanup_interval_ms = 100
+# processing worker 清理间隔（毫秒）/ 空闲休眠（微秒）
+# processing_cleanup_interval_ms = 5
+# processing_idle_sleep_us = 1000
+# XSK map 健康检查周期（按 waitOn 调用次数）
+# xsk_health_check_interval_calls = 5000
+
+# --- 管理面与 UDS ---
+# proc 导出刷新间隔 / poll 超时 / 空转休眠（毫秒）
+# mgmt_export_interval_ms = 1000
+# mgmt_poll_timeout_ms = 50
+# mgmt_idle_sleep_ms = 100
+# UDS 注册等待 UMEM 就绪超时（毫秒）
+# uds_umem_ready_timeout_ms = 5000
+
+# --- App 队列与命令 lane ---
+# App 入向队列 / 辅助队列容量
+# app_ingress_queue_capacity = 16384
+# app_aux_queue_capacity = 8192
+# UDP 关闭栅栏等待上限（毫秒）
+# udp_close_gate_timeout_ms = 100
+# 协议命令 lane futex 等待（微秒）
+# protocol_command_wait_us = 100
+# App worker 空闲 backoff 单次上限（微秒）
+# worker_backoff_cap_us = 100
+
+# --- 启动就绪与 AF_XDP 重试 ---
+# 数据面就绪等待超时（毫秒）/ 短等待超时（毫秒）
+# data_plane_ready_timeout_ms = 5000
+# data_plane_ready_short_timeout_ms = 1000
+# AF_XDP 初始化失败重试冷却（毫秒）
+# af_xdp_init_retry_cooldown_ms = 1000
+# TX kick 间隔环境变量上限（微秒）
+# tx_kick_interval_us_cap = 10000
+
+# --- UDS 控制面与 delivery ---
+# epoll_wait 周期 / listener 重试心跳（毫秒）
+# uds_control_poll_timeout_ms = 1000
+# uds_retry_timer_interval_ms = 20
+# completion / runtime-data 单轮扫描预算
+# completion_scan_budget = 1024
+# delivery 重试 / 轻度排队休眠（微秒）
+# delivery_retry_sleep_us = 1000
+# delivery_idle_sleep_us = 10
+
+# --- 生命周期与回收 ---
+# TIME_WAIT 快速回收阈值（毫秒）
+# time_wait_reclaim_timeout_ms = 1000
+# 关停等待 TX inflight 排空预算（毫秒）
+# shutdown_tx_drain_budget_ms = 30000
+# stale 积压时协议回收预算上限
+# protocol_reclaim_budget_cap = 2048
+
+# --- App 容量与统计采样 ---
+# 协议延迟事件预分配容量
+# deferred_event_capacity = 65536
+# 单 App 持有包池字节上限
+# app_owned_packet_max_bytes = 8388608
+# 统计采样间隔（毫秒）/ 空闲休眠（微秒）
+# stats_sample_interval_ms = 1000
+# stats_idle_sleep_us = 10000
+
 [ipc]
 max_tcp_conn = 16384
 max_pending_accepts = 8192
