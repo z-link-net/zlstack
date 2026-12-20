@@ -519,6 +519,10 @@ fn writeFdWatermark(writer: anytype) void {
 
 fn handleConnection(fd: i32) void {
     defer os_compat.fs.close(fd);
+    if (!os_compat.net.peerSameUid(fd)) {
+        std.log.warn("mgmt_api: rejected UDS peer with different uid fd={}", .{fd});
+        return;
+    }
     var buf: [1024]u8 = undefined;
     const read_rc = std.os.linux.read(fd, &buf, buf.len);
     // errno 编码错误同 handleHttpConnection：先解码再限幅。

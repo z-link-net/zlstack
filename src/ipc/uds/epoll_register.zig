@@ -30,7 +30,7 @@ pub const ACCEPT_BACKPRESSURE_WATERMARK_PCT: u32 = 85;
 fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct { pushed: usize, done: bool } {
     if (app.rx_efd < 0 or app.tx_efd < 0) return .{ .pushed = 0, .done = false };
     // 方案 07B: 85% 水位限流。当控制环水位达到 85% 时，停止主动从内核/引擎拉取连接，施加背压
-    if (app.shm_pool.control_shm.isAcceptWatermarkHigh(ACCEPT_BACKPRESSURE_WATERMARK_PCT)) {
+    if (app.shm_pool.isAcceptWatermarkHighTrusted(ACCEPT_BACKPRESSURE_WATERMARK_PCT)) {
         return .{ .pushed = 0, .done = false };
     }
 
@@ -41,7 +41,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
     var entry_batch: [64]zabi.shm_control.AppAcceptEntry = undefined;
 
     while (pushed_count < max_accept) {
-        if (app.shm_pool.control_shm.isAcceptWatermarkHigh(ACCEPT_BACKPRESSURE_WATERMARK_PCT)) break;
+        if (app.shm_pool.isAcceptWatermarkHighTrusted(ACCEPT_BACKPRESSURE_WATERMARK_PCT)) break;
         const want = @min(max_accept - pushed_count, conn_batch.len);
         var pulled = zig_api.acceptBatch(listener_id, conn_batch[0..want]);
         if (pulled == 0) {
@@ -82,7 +82,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
             }
         }
         if (entry_count > 0) {
-            const ctrl_pushed = app.shm_pool.control_shm.pushAcceptBatch(entry_batch[0..entry_count]);
+            const ctrl_pushed = app.shm_pool.pushAcceptBatchTrusted(entry_batch[0..entry_count]);
             pushed_count += ctrl_pushed;
             if (ctrl_pushed < entry_count) {
                 // 没有旧式 accept ring 回退：未交付的连接

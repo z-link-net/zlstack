@@ -133,14 +133,46 @@ pub const net = struct {
             _ = std.os.linux.close(sfd);
             return error.BindError;
         }
+        const chmod_rc = std.os.linux.chmod(path_buf[0..path.len :0].ptr, 0o600);
+        if (std.os.linux.errno(chmod_rc) != .SUCCESS) {
+            _ = std.os.linux.close(sfd);
+            _ = std.os.linux.unlink(path_buf[0..path.len :0].ptr);
+            return error.ChmodError;
+        }
 
         const l_rc = std.os.linux.listen(sfd, 16);
         if (std.os.linux.errno(l_rc) != .SUCCESS) {
             _ = std.os.linux.close(sfd);
+            _ = std.os.linux.unlink(path_buf[0..path.len :0].ptr);
             return error.ListenError;
         }
 
         return sfd;
+    }
+
+    const PeerUcred = extern struct {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    };
+
+    const SO_PEERCRED: u32 = 17;
+
+    /// 校验 Unix 连接对端是否与当前进程同 UID（使用内核凭据，不信任客户端声明）。
+    pub fn peerSameUid(fd: i32) bool {
+        if (fd < 0) return false;
+        var cred: PeerUcred = undefined;
+        var cred_len: std.os.linux.socklen_t = @sizeOf(PeerUcred);
+        const rc = std.os.linux.syscall5(
+            std.os.linux.SYS.getsockopt,
+            @as(usize, @intCast(fd)),
+            std.os.linux.SOL.SOCKET,
+            SO_PEERCRED,
+            @intFromPtr(&cred),
+            @intFromPtr(&cred_len),
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return false;
+        return cred.uid == std.os.linux.getuid();
     }
 
     /// 解析点分十进制 IPv4 地址为网络字节序数值。
@@ -235,3 +267,31 @@ pub const io = struct {
         }
     };
 };
+
+test "os_compat: listenUnix creates owner-only socket" {
+    const pid = std.os.linux.getpid();
+    var path_buf: [128:0]u8 = undefined;
+    const path = try std.fmt.bufPrint(path_buf[0..127], "/tmp/zlstack-listen-test-{d}.sock", .{pid});
+    path_buf[path.len] = 0;
+    _ = std.os.linux.unlink(path_buf[0..path.len :0].ptr);
+    const fd = try net.listenUnix(path);
+    defer {
+        _ = std.os.linux.close(fd);
+        _ = std.os.linux.unlink(path_buf[0..path.len :0].ptr);
+    }
+    var st: std.os.linux.Statx = undefined;
+    const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path_buf[0..path.len :0].ptr, 0, .{ .MODE = true }, &st);
+    if (std.os.linux.errno(rc) == .SUCCESS) {
+        try std.testing.expectEqual(@as(u16, 0o600), st.mode & 0o777);
+    }
+}
+
+test "os_compat: peerSameUid accepts same-user Unix sockets" {
+    var fds: [2]i32 = undefined;
+    const rc = std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &fds);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+    defer _ = std.os.linux.close(fds[0]);
+    defer _ = std.os.linux.close(fds[1]);
+    try std.testing.expect(net.peerSameUid(fds[0]));
+    try std.testing.expect(!net.peerSameUid(-1));
+}

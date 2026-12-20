@@ -290,8 +290,8 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
     };
 
     const ctrl = app.shm_pool.control_shm;
-    const ctrl_cap = ctrl.getRingCapacity();
-    const ctrl_ver = if (ctrl.magic == zabi.shm_control.SHM_MAGIC) ctrl.abi_version else zabi.shm_control.SHM_ABI_VERSION_1;
+    const ctrl_cap = app.shm_pool.control_capacity;
+    const ctrl_ver = app.shm_pool.control_version;
     const ctrl_caps = if (ctrl.magic == zabi.shm_control.SHM_MAGIC) ctrl.capabilities else 0;
 
     var resp = zabi.ipc.RegisterAppResp{

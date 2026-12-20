@@ -18,6 +18,7 @@ const buffer_mod = zlink.buffer;
 const ethernet_mod = zlink.ethernet;
 const ipv6_mod = zlink.ipv6;
 const icmpv6_mod = zlink.icmpv6;
+const udp_mod = zlink.udp;
 const setPendingTx = zlink.setPendingTx;
 
 // ── 辅助函数 ─────────────────────────────────────────────────────────────
@@ -94,6 +95,9 @@ fn buildIpv6UdpFrame(
     std.mem.writeInt(u16, frame[58..60][0..2], payload_len, .big);
     std.mem.writeInt(u16, frame[60..62][0..2], 0, .big); // checksum
     @memcpy(frame[62..][0..payload.len], payload);
+    var csum = ~udp_mod.checksumIpv6(src_ip6, dst_ip6, payload_len, frame[54 .. 54 + payload_len]);
+    if (csum == 0) csum = 0xFFFF;
+    std.mem.writeInt(u16, frame[60..62][0..2], csum, .big);
 
     return frame;
 }

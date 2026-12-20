@@ -21,7 +21,7 @@ fn drainCloseRingForApp(worker_id: u16, app: *App) void {
     // P2.2: 优先消费 AppControlShm 中的无锁 Close 条目
     var close_entries: [zabi.ipc.CLOSE_BATCH_MAX]zabi.shm_control.AppCloseEntry = undefined;
     while (true) {
-        const count = app.shm_pool.control_shm.popCloseBatch(&close_entries);
+        const count = app.shm_pool.popCloseBatchTrusted(&close_entries);
         if (count == 0) break;
         for (close_entries[0..count]) |entry| {
             const status = close_conn.processConnClose(worker_id, -1, entry.conn_id, app);
