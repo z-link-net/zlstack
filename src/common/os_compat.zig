@@ -49,6 +49,8 @@ pub const fs = struct {
         write: bool = false,
         create: bool = false,
         truncate: bool = false,
+        nofollow: bool = false,
+        nonblock: bool = false,
         mode: u16 = 0o644,
     };
 
@@ -80,10 +82,14 @@ pub const fs = struct {
         const O_WRONLY: u32 = 1;
         const O_CREAT: u32 = 64;
         const O_TRUNC: u32 = 512;
+        const O_NONBLOCK: u32 = 0o4000;
+        const O_NOFOLLOW: u32 = 0o400000;
 
         var os_flags_val: u32 = if (flags.write) O_WRONLY else O_RDONLY;
         if (flags.create) os_flags_val |= O_CREAT;
         if (flags.truncate) os_flags_val |= O_TRUNC;
+        if (flags.nofollow) os_flags_val |= O_NOFOLLOW;
+        if (flags.nonblock) os_flags_val |= O_NONBLOCK;
         const os_flags = @as(std.os.linux.O, @bitCast(os_flags_val));
 
         const fd = std.os.linux.open(&path_buf, os_flags, flags.mode);

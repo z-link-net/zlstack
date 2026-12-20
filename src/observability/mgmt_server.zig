@@ -1099,7 +1099,7 @@ fn writeProcFile(rt: *runtime.StackRuntime, name: []const u8, content: []const u
     if (rt.config.proc_path.len == 0) return;
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ rt.config.proc_path, name }) catch return;
-    const fd = os_compat.fs.openFileAbsolute(path, .{ .write = true, .create = true, .truncate = true }) catch -1;
+    const fd = os_compat.fs.openFileAbsolute(path, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch -1;
     if (fd >= 0) {
         defer os_compat.fs.close(fd);
         writeAllReliable(fd, content) catch {

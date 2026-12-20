@@ -87,7 +87,7 @@ pub fn emitBackendInitFailureDiag(diag_path: ?[]const u8, requested: []const u8,
 }
 
 fn writeDiagLine(diag_path: []const u8, line: []const u8) void {
-    const fd = os_compat.fs.openFileAbsolute(diag_path, .{ .write = true, .create = true, .truncate = true }) catch return;
+    const fd = os_compat.fs.openFileAbsolute(diag_path, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch return;
     defer os_compat.fs.close(fd);
     _ = os_compat.fs.writeAll(fd, line) catch {
         swallowed.note(.observability_best_effort);
