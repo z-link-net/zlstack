@@ -280,11 +280,11 @@ test "app_crash: CascadeReaper does not clear UDP ownership when shared lock is 
 
 test "app_crash: at least 64 consecutive clean crash cycles reclaim exactly once and preserve slot capacity" {
     const state = @import("../ipc/uds/state.zig");
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    defer app_registry.app_id_bitmap = saved_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    defer app_registry.registry.app_id_bitmap = saved_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -327,7 +327,7 @@ test "app_crash: at least 64 consecutive clean crash cycles reclaim exactly once
         try std.testing.expect(stats.is_crash);
 
         state.releaseAppId(app_id);
-        try std.testing.expectEqual(@as(usize, 0), app_registry.app_id_bitmap.count());
+        try std.testing.expectEqual(@as(usize, 0), app_registry.registry.app_id_bitmap.count());
     }
 
     // 验证全部 16 个槽位可同时干净地分配
@@ -339,17 +339,17 @@ test "app_crash: at least 64 consecutive clean crash cycles reclaim exactly once
     for (allocated_ids) |id| {
         state.releaseAppId(id);
     }
-    try std.testing.expectEqual(@as(usize, 0), app_registry.app_id_bitmap.count());
+    try std.testing.expectEqual(@as(usize, 0), app_registry.registry.app_id_bitmap.count());
 }
 
 test "app_crash: quarantine retains up to MAX_APPS and enforces fail-closed capacity limit" {
     const state = @import("../ipc/uds/state.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    defer app_registry.app_id_bitmap = saved_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    defer app_registry.registry.app_id_bitmap = saved_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
 
     var store = cleanup.QuarantineStore{};
     const apps = try std.testing.allocator.alloc(app_mod.App, state.MAX_APPS);
@@ -391,34 +391,34 @@ test "app_crash: quarantine retains up to MAX_APPS and enforces fail-closed capa
     for (apps) |app| {
         state.releaseAppId(app.app_id);
     }
-    try std.testing.expectEqual(@as(usize, 0), app_registry.app_id_bitmap.count());
+    try std.testing.expectEqual(@as(usize, 0), app_registry.registry.app_id_bitmap.count());
 }
 
 test "app_crash: quarantined apps with dead peer are automatically reclaimed and recycle slots for 64 cycles" {
     const state = @import("../ipc/uds/state.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
-    app_registry.global_apps_lock.lock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        app_registry.app_id_bitmap = saved_bitmap;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        app_registry.registry.app_id_bitmap = saved_bitmap;
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     var cycle: usize = 0;
     while (cycle < 64) : (cycle += 1) {
-        app_registry.global_apps_lock.lock();
+        app_registry.registry.global_apps_lock.lock();
         var app_id = state.allocateAppId();
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
 
         if (app_id == null) {
             const reclaimed = cleanup.quarantined_apps.tryReclaimQuiescentApps();
             try std.testing.expect(reclaimed > 0);
-            app_registry.global_apps_lock.lock();
+            app_registry.registry.global_apps_lock.lock();
             app_id = state.allocateAppId();
-            app_registry.global_apps_lock.unlock();
+            app_registry.registry.global_apps_lock.unlock();
         }
 
         const id = app_id orelse return error.ShouldAllocate;
@@ -441,28 +441,28 @@ test "app_crash: quarantined apps with dead peer are automatically reclaimed and
 
     _ = cleanup.quarantined_apps.tryReclaimQuiescentApps();
     try std.testing.expectEqual(@as(usize, 0), cleanup.quarantined_apps.count);
-    app_registry.global_apps_lock.lock();
-    const count = app_registry.app_id_bitmap.count();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const count = app_registry.registry.app_id_bitmap.count();
+    app_registry.registry.global_apps_lock.unlock();
     try std.testing.expectEqual(@as(usize, 0), count);
 }
 
 test "cleanup: read-only quiescence verification rejects live peer and non-idle cells without mutating table" {
     const state = @import("../ipc/uds/state.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
-    app_registry.global_apps_lock.lock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        app_registry.app_id_bitmap = saved_bitmap;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        app_registry.registry.app_id_bitmap = saved_bitmap;
+        app_registry.registry.global_apps_lock.unlock();
     }
 
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     const app_id = state.allocateAppId() orelse return error.ShouldAllocate;
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
 
     const app = try std.heap.c_allocator.create(app_mod.App);
     app.* = .{
@@ -504,29 +504,29 @@ test "cleanup: read-only quiescence verification rejects live peer and non-idle 
 test "cleanup: overflow apps are preserved when reclaim batch is bounded" {
     const state = @import("../ipc/uds/state.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
-    app_registry.global_apps_lock.lock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        app_registry.app_id_bitmap = saved_bitmap;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        app_registry.registry.app_id_bitmap = saved_bitmap;
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     var store = cleanup.QuarantineStore{};
     const total_apps: usize = state.MAX_APPS + 2;
     var apps: [state.MAX_APPS + 2]*app_mod.App = undefined;
     for (&apps, 0..) |*app_ptr, i| {
-        app_registry.global_apps_lock.lock();
+        app_registry.registry.global_apps_lock.lock();
         const app_id = if (i < state.MAX_APPS)
             (state.allocateAppId() orelse {
-                app_registry.global_apps_lock.unlock();
+                app_registry.registry.global_apps_lock.unlock();
                 return error.ShouldAllocate;
             })
         else
             0;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
 
         const a = try std.heap.c_allocator.create(app_mod.App);
         a.* = .{
@@ -564,14 +564,14 @@ test "app_crash: umem lend alone triggers quarantine, holds while producer live,
     const state = @import("../ipc/uds/state.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
 
-    app_registry.global_apps_lock.lock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    app_registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    app_registry.registry.app_id_bitmap = std.bit_set.IntegerBitSet(state.MAX_APPS).initEmpty();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        app_registry.app_id_bitmap = saved_bitmap;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        app_registry.registry.app_id_bitmap = saved_bitmap;
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     var tmp = std.testing.tmpDir(.{});
@@ -590,12 +590,12 @@ test "app_crash: umem lend alone triggers quarantine, holds while producer live,
     _ = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
     _ = pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
 
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     const app_id = state.allocateAppId() orelse {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return error.ShouldAllocate;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
 
     const app = try std.heap.c_allocator.create(app_mod.App);
     app.* = .{
@@ -633,10 +633,10 @@ test "app_crash: umem lend alone triggers quarantine, holds while producer live,
     try std.testing.expectEqual(@as(usize, 1), store.tryReclaimQuiescentApps());
     try std.testing.expectEqual(@as(usize, 0), store.count);
 
-    app_registry.global_apps_lock.lock();
-    try std.testing.expectEqual(@as(usize, 0), app_registry.app_id_bitmap.count());
+    app_registry.registry.global_apps_lock.lock();
+    try std.testing.expectEqual(@as(usize, 0), app_registry.registry.app_id_bitmap.count());
     const next_app_id = state.allocateAppId();
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     try std.testing.expect(next_app_id != null);
     state.releaseAppId(next_app_id.?);
 }

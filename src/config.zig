@@ -151,7 +151,6 @@ pub const TomlConfig = struct {
         debug: ?bool = null,
         pcap: ?bool = null,
         backend: ?[]const u8 = null,
-        af_xdp_port: ?u16 = null,
         diag_path: ?[]const u8 = null,
         af_xdp_fail_reason_path: ?[]const u8 = null,
         fail_fast: ?bool = null,
@@ -180,9 +179,6 @@ pub const TomlConfig = struct {
         quic_new_conn_placement: ?[]const u8 = null,
         typed_tx_descriptor: ?bool = null,
         processing_workers: ?u16 = null,
-        adaptive_low_load_qps: ?u32 = null,
-        adaptive_high_load_qps: ?u32 = null,
-        adaptive_sample_interval_ms: ?u32 = null,
         pressure_aware_rebalance: ?bool = null,
         pressure_aware_production_enable: ?bool = null,
         pressure_aware_health_window_ms: ?u32 = null,
@@ -304,10 +300,7 @@ pub const TomlConfig = struct {
         use_need_wakeup: ?bool = null,
         tx_kick_threshold: ?u32 = null,
         fake_xsk: ?bool = null,
-        try_xsk: ?bool = null,
-        bind_try: ?bool = null,
         pin_cores: ?bool = null,
-        poll_fd: ?bool = null,
         xskmap_pin: ?[]const u8 = null,
         portsmap_pin: ?[]const u8 = null,
         port_owners_pin: ?[]const u8 = null,
@@ -318,7 +311,6 @@ pub const TomlConfig = struct {
         umem_bytes: ?usize = null,
         software_rss: ?bool = null,
         lend_chunks: ?u32 = null,
-        mode: ?[]const u8 = null,
         zc_policy: ?[]const u8 = null,
     };
     pub const Dpdk = struct {
@@ -528,7 +520,6 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.max_apps) |v| cfg.max_apps = clampMaxApps(v);
     if (g.debug) |v| cfg.debug = v;
     if (g.pcap) |v| cfg.pcap = v;
-    if (g.af_xdp_port) |v| cfg.af_xdp_port = v;
     if (g.diag_path) |v| cfg.diag_path = alloc.dupe(u8, v) catch cfg.diag_path;
     if (g.af_xdp_fail_reason_path) |v| cfg.af_xdp_fail_reason_path = alloc.dupe(u8, v) catch cfg.af_xdp_fail_reason_path;
     if (g.fail_fast) |v| cfg.fail_fast = v;
@@ -568,9 +559,6 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     }
     if (g.typed_tx_descriptor) |v| cfg.typed_tx_descriptor = v;
     if (g.processing_workers) |v| cfg.processing_workers = v;
-    if (g.adaptive_low_load_qps) |v| cfg.adaptive_low_load_qps = v;
-    if (g.adaptive_high_load_qps) |v| cfg.adaptive_high_load_qps = v;
-    if (g.adaptive_sample_interval_ms) |v| cfg.adaptive_sample_interval_ms = v;
     if (g.pressure_aware_rebalance) |v| cfg.pressure_aware_rebalance = v;
     if (g.pressure_aware_production_enable) |v| cfg.pressure_aware_production_enable = v;
     if (g.pressure_aware_health_window_ms) |v| cfg.pressure_aware_health_window_ms = v;
@@ -712,7 +700,6 @@ fn applyTomlNetwork(alloc: std.mem.Allocator, cfg: *Config, n: anytype) void {
     }
     if (n.ipv6) |v| {
         cfg.iface_ipv6 = alloc.dupe(u8, v) catch cfg.iface_ipv6;
-        cfg.explicit_iface_ipv6 = true;
     }
 }
 
@@ -739,10 +726,7 @@ fn applyTomlAfXdp(alloc: std.mem.Allocator, cfg: *Config, x: anytype) void {
     if (x.use_need_wakeup) |v| cfg.af_xdp_use_need_wakeup = v;
     if (x.tx_kick_threshold) |v| cfg.af_xdp_tx_kick_threshold = v;
     if (x.fake_xsk) |v| cfg.af_xdp_fake_xsk = v;
-    if (x.try_xsk) |v| cfg.af_xdp_try_xsk = v;
-    if (x.bind_try) |v| cfg.af_xdp_bind_try = v;
     if (x.pin_cores) |v| cfg.af_xdp_pin_cores = v;
-    if (x.poll_fd) |v| cfg.af_xdp_poll_fd = v;
     if (x.xskmap_pin) |v| cfg.af_xdp_xskmap_pin = alloc.dupe(u8, v) catch cfg.af_xdp_xskmap_pin;
     if (x.portsmap_pin) |v| cfg.af_xdp_portsmap_pin = alloc.dupe(u8, v) catch cfg.af_xdp_portsmap_pin;
     if (x.port_owners_pin) |v| cfg.af_xdp_port_owners_pin = alloc.dupe(u8, v) catch cfg.af_xdp_port_owners_pin;
@@ -753,7 +737,6 @@ fn applyTomlAfXdp(alloc: std.mem.Allocator, cfg: *Config, x: anytype) void {
     if (x.umem_bytes) |v| cfg.af_xdp_umem_bytes = v;
     if (x.software_rss) |v| cfg.af_xdp_software_rss = v;
     if (x.lend_chunks) |v| cfg.af_xdp_lend_chunks = v;
-    if (x.mode) |v| cfg.af_xdp_mode = alloc.dupe(u8, v) catch cfg.af_xdp_mode;
     if (x.zc_policy) |v| {
         if (std.ascii.eqlIgnoreCase(v, "require")) cfg.af_xdp_zc_policy = .require;
         if (std.ascii.eqlIgnoreCase(v, "prefer")) cfg.af_xdp_zc_policy = .prefer;
@@ -1015,7 +998,6 @@ fn applyEnvFieldOverrides(cfg: *Config) void {
             if (std.mem.eql(u8, f.name, "iface_netmask")) cfg.explicit_iface_netmask = true;
             if (std.mem.eql(u8, f.name, "iface_mtu")) cfg.explicit_iface_mtu = true;
             if (std.mem.eql(u8, f.name, "iface_gateway")) cfg.explicit_iface_gateway = true;
-            if (std.mem.eql(u8, f.name, "iface_ipv6")) cfg.explicit_iface_ipv6 = true;
 
             const trimmed = std.mem.trim(u8, v, " \t\r\n");
             if (f.type == bool) {

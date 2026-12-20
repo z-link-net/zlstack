@@ -2,8 +2,8 @@
 //! 实现 BackendOps 接口，提供 DPDK 的初始化、销毁、单包/批量收发、轮询及统计查询功能。
 
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const trait = @import("../trait.zig");
-const config_mod = @import("../../config.zig");
 const stats_mod = @import("../../observability/stats.zig");
 
 const types = @import("types.zig");
@@ -57,7 +57,7 @@ pub fn init() !void {
     packet_bridge.global_bridge.init();
     packet_bridge.registerBulkFree();
 
-    const cfg = dpdk_config.parseConfig(std.heap.page_allocator, config_mod.global);
+    const cfg = dpdk_config.parseConfig(std.heap.page_allocator, bootstrap.config());
     g_dpdk_ctx.config = cfg;
 
     std.log.info("DPDK: config port={s} interface={s} queues={} mempool={}", .{ cfg.port_name, cfg.interface, cfg.queue_count, cfg.mempool_size });

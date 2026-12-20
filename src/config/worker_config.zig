@@ -51,12 +51,6 @@ pub const WorkerConfig = struct {
     worker_idle_sleep_med_us: u32 = 1000,
     /// App worker 三级深度休眠时长 (毫秒)
     worker_idle_sleep_max_ms: u32 = 10,
-    /// 自适应低负载阈值
-    adaptive_low_load_qps: u32 = 10000,
-    /// 自适应高负载阈值
-    adaptive_high_load_qps: u32 = 50000,
-    /// 自适应采样间隔 (毫秒)
-    adaptive_sample_interval_ms: u32 = 100,
     /// 压力感知重平衡
     pressure_aware_rebalance: bool = false,
     /// 压力感知生产门禁

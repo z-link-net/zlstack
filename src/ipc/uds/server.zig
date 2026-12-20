@@ -1,5 +1,6 @@
 //! UDS 服务循环：epoll 事件处理、交付冲刷与 worker 启停。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const state = @import("state.zig");
 const conn_state = @import("state_conn.zig");
 const eventfd_pool = @import("eventfd_pool.zig");
@@ -12,7 +13,6 @@ const io = @import("io.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const route_mod = @import("delivery_route.zig");
 const completion = @import("../../core/completion.zig");
-const config_mod = @import("../../config.zig");
 const epoll_register_mod = @import("epoll_register.zig");
 const completion_scan_mod = @import("completion_scan.zig");
 const delivery_flush_mod = @import("delivery_flush.zig");
@@ -54,18 +54,18 @@ pub fn reclaimAppRuntimeConn(user_data: ?*anyopaque, opaque_conn: u64) void {
     const worker_id = app.client_worker_id;
 
     if (fds.tx != -1 and fds.tx != app.tx_efd) {
-        conn_state.app_tx_epoll_mutex.lock();
-        if (conn_state.app_tx_epoll_source_slots.fetchRemove(fds.tx)) |entry| {
+        conn_state.tables.app_tx_epoll_mutex.lock();
+        if (conn_state.tables.app_tx_epoll_source_slots.fetchRemove(fds.tx)) |entry| {
             const epoll_tx_fd = entry.value;
-            _ = conn_state.app_tx_epoll_fd_slots.remove(epoll_tx_fd);
-            conn_state.app_tx_epoll_mutex.unlock();
-            const w0_epoll = worker_tables.worker_epoll_fds[0];
+            _ = conn_state.tables.app_tx_epoll_fd_slots.remove(epoll_tx_fd);
+            conn_state.tables.app_tx_epoll_mutex.unlock();
+            const w0_epoll = worker_tables.tables.worker_epoll_fds[0];
             if (w0_epoll != -1) {
                 _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(w0_epoll), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
             }
             _ = std.os.linux.close(epoll_tx_fd);
         } else {
-            conn_state.app_tx_epoll_mutex.unlock();
+            conn_state.tables.app_tx_epoll_mutex.unlock();
         }
     }
 
@@ -167,27 +167,27 @@ fn udsServerLoop(worker_id: u16) void {
     defer _ = std.os.linux.close(epoll_fd);
 
     // P1-OPT: 存储 epoll_fd 到全局数组，允许跨 worker 的 setClientInterest。
-    worker_tables.worker_epoll_fds[worker_id] = epoll_fd;
+    worker_tables.tables.worker_epoll_fds[worker_id] = epoll_fd;
 
     if (worker_id == 0) {
-        addEpollFd(epoll_fd, state.server_fd, std.os.linux.EPOLL.IN);
-        if (retry_wake.retry_wake_fd != -1) addEpollFd(epoll_fd, retry_wake.retry_wake_fd, std.os.linux.EPOLL.IN);
-        if (retry_wake.listener_retry_timer_fd != -1) addEpollFd(epoll_fd, retry_wake.listener_retry_timer_fd, std.os.linux.EPOLL.IN);
-        for (&txd.tx_dispatches) |*dispatch| {
+        addEpollFd(epoll_fd, state.shared.server_fd, std.os.linux.EPOLL.IN);
+        if (retry_wake.shared.retry_wake_fd != -1) addEpollFd(epoll_fd, retry_wake.shared.retry_wake_fd, std.os.linux.EPOLL.IN);
+        if (retry_wake.shared.listener_retry_timer_fd != -1) addEpollFd(epoll_fd, retry_wake.shared.listener_retry_timer_fd, std.os.linux.EPOLL.IN);
+        for (&txd.tables.tx_dispatches) |*dispatch| {
             if (dispatch.space_efd != -1) addEpollFd(epoll_fd, dispatch.space_efd, std.os.linux.EPOLL.IN);
         }
     }
-    if (worker_tables.accept_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, worker_tables.accept_wake_fds[worker_id], std.os.linux.EPOLL.IN);
-    if (retry_wake.per_worker_retry_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.per_worker_retry_wake_fds[worker_id], std.os.linux.EPOLL.IN);
-    if (retry_wake.per_worker_retry_timer_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.per_worker_retry_timer_fds[worker_id], std.os.linux.EPOLL.IN);
-    if (retry_wake.delivery_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.delivery_wake_fds[worker_id], std.os.linux.EPOLL.IN);
+    if (worker_tables.tables.accept_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, worker_tables.tables.accept_wake_fds[worker_id], std.os.linux.EPOLL.IN);
+    if (retry_wake.shared.per_worker_retry_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.shared.per_worker_retry_wake_fds[worker_id], std.os.linux.EPOLL.IN);
+    if (retry_wake.shared.per_worker_retry_timer_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.shared.per_worker_retry_timer_fds[worker_id], std.os.linux.EPOLL.IN);
+    if (retry_wake.shared.delivery_wake_fds[worker_id] != -1) addEpollFd(epoll_fd, retry_wake.shared.delivery_wake_fds[worker_id], std.os.linux.EPOLL.IN);
     // 每 shard 重试定时器不在此注册 —— shard worker 在每次
     // forwardShmTraffic 调用中内联处理重试。在此注册会产生
     // 数据竞争（UDS 线程与 shard worker 同时修改 conn 状态）。
 
     var events: [state.MAX_EPOLL_EVENTS]std.os.linux.epoll_event = undefined;
     var last_control_scan_ns: u64 = 0;
-    while (state.uds_running.load(.acquire)) {
+    while (state.shared.uds_running.load(.acquire)) {
         ensureIoPlaneForActiveApps();
         if (worker_id == 0) {
             if (state.takeTxEpollRegistryDirty()) {
@@ -195,9 +195,9 @@ fn udsServerLoop(worker_id: u16) void {
                 unregisterMissingTxEventFds(epoll_fd);
             }
             // P0-优化: 仅在存在停止的 app 时才执行 prune——稳态下无 app 停止时跳过
-            if (txd.tx_schedule_dirty) {
+            if (txd.tables.tx_schedule_dirty) {
                 state.pruneStoppedTxSchedules();
-                txd.tx_schedule_dirty = false;
+                txd.tables.tx_schedule_dirty = false;
             }
         }
 
@@ -205,7 +205,7 @@ fn udsServerLoop(worker_id: u16) void {
         // 停止的 IO plane 在 AppRuntime 仍活跃时被观察并重启。
         // 这在数据包/数据热路径之外；
         // eventfd 活动仍会立即唤醒循环。
-        const timeout: i32 = @intCast(config_mod.global.uds_control_poll_timeout_ms);
+        const timeout: i32 = @intCast(bootstrap.config().uds_control_poll_timeout_ms);
         const nfds = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_wait,
             @intCast(epoll_fd),
@@ -240,11 +240,11 @@ fn udsServerLoop(worker_id: u16) void {
                 handler.cleanupAppByFdAsync(worker_id, fd);
                 continue;
             }
-            if (worker_id == 0 and fd == state.server_fd) {
+            if (worker_id == 0 and fd == state.shared.server_fd) {
                 while (true) {
                     var client_addr: std.os.linux.sockaddr = undefined;
                     var client_addr_len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr);
-                    const client_fd_raw = std.os.linux.accept4(state.server_fd, &client_addr, &client_addr_len, std.os.linux.SOCK.NONBLOCK);
+                    const client_fd_raw = std.os.linux.accept4(state.shared.server_fd, &client_addr, &client_addr_len, std.os.linux.SOCK.NONBLOCK);
                     const accept_err = std.os.linux.errno(client_fd_raw);
                     if (accept_err == .AGAIN) break;
                     if (accept_err != .SUCCESS) {
@@ -261,38 +261,38 @@ fn udsServerLoop(worker_id: u16) void {
                     // P1-OPT: 使用共享的 client-fd 投影，使
                     // epoll 拥有者与 worker_apps 查找不会分歧。
                     const target_worker = state.workerForClientFd(client_fd);
-                    worker_tables.pending_client_locks[target_worker].lock();
-                    worker_tables.pending_client_fds[target_worker].append(std.heap.c_allocator, client_fd) catch {
-                        worker_tables.pending_client_locks[target_worker].unlock();
+                    worker_tables.tables.pending_client_locks[target_worker].lock();
+                    worker_tables.tables.pending_client_fds[target_worker].append(std.heap.c_allocator, client_fd) catch {
+                        worker_tables.tables.pending_client_locks[target_worker].unlock();
                         _ = std.os.linux.close(client_fd);
                         continue;
                     };
-                    worker_tables.pending_client_locks[target_worker].unlock();
+                    worker_tables.tables.pending_client_locks[target_worker].unlock();
                     const one: u64 = 1;
-                    _ = std.os.linux.write(worker_tables.accept_wake_fds[target_worker], @ptrCast(&one), @sizeOf(u64));
+                    _ = std.os.linux.write(worker_tables.tables.accept_wake_fds[target_worker], @ptrCast(&one), @sizeOf(u64));
                 }
-            } else if (worker_id == 0 and fd == retry_wake.retry_wake_fd) {
+            } else if (worker_id == 0 and fd == retry_wake.shared.retry_wake_fd) {
                 state.clearGlobalRetryWakePending();
                 drainEventFd(fd);
                 retryPendingAccepts(worker_id);
                 flushAppDeliveries(worker_id);
-            } else if (worker_id == 0 and fd == retry_wake.listener_retry_timer_fd) {
+            } else if (worker_id == 0 and fd == retry_wake.shared.listener_retry_timer_fd) {
                 drainEventFd(fd);
                 retryPendingAccepts(worker_id);
-            } else if (fd == retry_wake.per_worker_retry_wake_fds[worker_id]) {
+            } else if (fd == retry_wake.shared.per_worker_retry_wake_fds[worker_id]) {
                 state.clearRetryWakePending(worker_id);
                 drainEventFd(fd);
                 retryPendingAccepts(worker_id);
                 flushAppDeliveries(worker_id);
-            } else if (fd == retry_wake.per_worker_retry_timer_fds[worker_id]) {
+            } else if (fd == retry_wake.shared.per_worker_retry_timer_fds[worker_id]) {
                 drainEventFd(fd);
                 retryPendingAccepts(worker_id);
-            } else if (fd == worker_tables.accept_wake_fds[worker_id]) {
+            } else if (fd == worker_tables.tables.accept_wake_fds[worker_id]) {
                 drainEventFd(fd);
-                worker_tables.pending_client_locks[worker_id].lock();
-                const fds = worker_tables.pending_client_fds[worker_id].items;
-                worker_tables.pending_client_fds[worker_id].items.len = 0;
-                worker_tables.pending_client_locks[worker_id].unlock();
+                worker_tables.tables.pending_client_locks[worker_id].lock();
+                const fds = worker_tables.tables.pending_client_fds[worker_id].items;
+                worker_tables.tables.pending_client_fds[worker_id].items.len = 0;
+                worker_tables.tables.pending_client_locks[worker_id].unlock();
                 for (fds) |client_fd| {
                     var client_ev = std.os.linux.epoll_event{
                         .events = std.os.linux.EPOLL.IN | std.os.linux.EPOLL.RDHUP,
@@ -301,7 +301,7 @@ fn udsServerLoop(worker_id: u16) void {
                     const ctl_rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_ADD, @intCast(client_fd), @intFromPtr(&client_ev));
                     if (std.os.linux.errno(ctl_rc) != .SUCCESS) _ = std.os.linux.close(client_fd);
                 }
-            } else if (fd == retry_wake.delivery_wake_fds[worker_id]) {
+            } else if (fd == retry_wake.shared.delivery_wake_fds[worker_id]) {
                 drainEventFd(fd);
                 // P0-FIX 2026-08-02: 先处理再清标志——原顺序（先清除再处理）导致
                 // flushAppDeliveries 期间新入队的 item 立即触发 eventfd 重写，
@@ -314,12 +314,12 @@ fn udsServerLoop(worker_id: u16) void {
                 // 旧合并标志仍被视为已设置状态。
                 state.clearDeliveryWakePending(worker_id);
                 flushAppDeliveries(worker_id);
-            } else if (fd == retry_wake.listener_retry_timer_fd) {
+            } else if (fd == retry_wake.shared.listener_retry_timer_fd) {
                 drainEventFd(fd);
                 retryPendingAccepts(worker_id);
             } else {
                 var was_tx_space = false;
-                for (&txd.tx_dispatches) |*dispatch| {
+                for (&txd.tables.tx_dispatches) |*dispatch| {
                     if (fd != dispatch.space_efd) continue;
                     drainEventFd(fd);
                     // 空间通知是合并唤醒。app 的
@@ -357,7 +357,7 @@ fn udsServerLoop(worker_id: u16) void {
 }
 
 pub fn start(path: []const u8) !void {
-    if (state.uds_running.load(.acquire)) return;
+    if (state.shared.uds_running.load(.acquire)) return;
     if (path.len >= server_path.len or path.len >= @sizeOf(@FieldType(std.os.linux.sockaddr.un, "path"))) return error.PathTooLong;
     @memcpy(server_path[0..path.len], path);
     server_path_len = path.len;
@@ -369,36 +369,36 @@ pub fn start(path: []const u8) !void {
     );
     const signed_fd = @as(isize, @bitCast(fd_raw));
     if (signed_fd < 0) return error.SocketCreateFailed;
-    state.server_fd = @intCast(signed_fd);
+    state.shared.server_fd = @intCast(signed_fd);
 
     // P0-PERF 2026-08-03: 增大 UDS socket 接收缓冲区，避免 close_conn 批量
     // 到达时因 recvmsg buffer 满被丢弃，导致连接关闭积压。
     const recvbuf_size: usize = 1024 * 1024; // 1MB
-    _ = std.os.linux.setsockopt(state.server_fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVBUF, @ptrCast(&recvbuf_size), @sizeOf(usize));
+    _ = std.os.linux.setsockopt(state.shared.server_fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.RCVBUF, @ptrCast(&recvbuf_size), @sizeOf(usize));
 
     errdefer {
-        _ = std.os.linux.close(state.server_fd);
-        state.server_fd = -1;
+        _ = std.os.linux.close(state.shared.server_fd);
+        state.shared.server_fd = -1;
     }
 
     const retry_wake_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
     if (std.os.linux.errno(retry_wake_raw) != .SUCCESS) return error.EventFdCreateFailed;
-    retry_wake.retry_wake_fd = @intCast(retry_wake_raw);
+    retry_wake.shared.retry_wake_fd = @intCast(retry_wake_raw);
     errdefer {
-        _ = std.os.linux.close(retry_wake.retry_wake_fd);
-        retry_wake.retry_wake_fd = -1;
+        _ = std.os.linux.close(retry_wake.shared.retry_wake_fd);
+        retry_wake.shared.retry_wake_fd = -1;
     }
 
     for (0..state.UDS_WORKER_COUNT) |i| {
         const delivery_wake_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
         if (std.os.linux.errno(delivery_wake_raw) != .SUCCESS) return error.EventFdCreateFailed;
-        retry_wake.delivery_wake_fds[i] = @intCast(delivery_wake_raw);
-        retry_wake.delivery_wake_pending[i].store(false, .release);
+        retry_wake.shared.delivery_wake_fds[i] = @intCast(delivery_wake_raw);
+        retry_wake.shared.delivery_wake_pending[i].store(false, .release);
         errdefer {
             for (0..state.UDS_WORKER_COUNT) |j| {
-                if (retry_wake.delivery_wake_fds[j] != -1) {
-                    _ = std.os.linux.close(retry_wake.delivery_wake_fds[j]);
-                    retry_wake.delivery_wake_fds[j] = -1;
+                if (retry_wake.shared.delivery_wake_fds[j] != -1) {
+                    _ = std.os.linux.close(retry_wake.shared.delivery_wake_fds[j]);
+                    retry_wake.shared.delivery_wake_fds[j] = -1;
                 }
             }
         }
@@ -408,8 +408,8 @@ pub fn start(path: []const u8) !void {
     for (0..state.UDS_WORKER_COUNT) |i| {
         const accept_wake_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
         if (std.os.linux.errno(accept_wake_raw) != .SUCCESS) return error.EventFdCreateFailed;
-        worker_tables.accept_wake_fds[i] = @intCast(accept_wake_raw);
-        worker_tables.pending_client_locks[i] = .{};
+        worker_tables.tables.accept_wake_fds[i] = @intCast(accept_wake_raw);
+        worker_tables.tables.pending_client_locks[i] = .{};
     }
     // P2-OPT: eventfd 池（每 worker 16384 对，支持并发安全与就地初始化）
     for (0..state.UDS_WORKER_COUNT) |i| {
@@ -417,24 +417,24 @@ pub fn start(path: []const u8) !void {
     }
     // P2-OPT: fd→app 映射
     for (0..state.UDS_WORKER_COUNT) |i| {
-        state.worker_apps[i] = std.AutoHashMap(i32, *App).init(std.heap.c_allocator);
+        state.shared.worker_apps[i] = std.AutoHashMap(i32, *App).init(std.heap.c_allocator);
     }
     // P1-OPT: 每 worker 重试唤醒 + 定时器
     for (0..state.UDS_WORKER_COUNT) |i| {
         const pw_retry_wake_raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
         if (std.os.linux.errno(pw_retry_wake_raw) != .SUCCESS) return error.EventFdCreateFailed;
-        retry_wake.per_worker_retry_wake_fds[i] = @intCast(pw_retry_wake_raw);
+        retry_wake.shared.per_worker_retry_wake_fds[i] = @intCast(pw_retry_wake_raw);
         const pw_retry_timer_raw = std.os.linux.timerfd_create(.MONOTONIC, .{ .NONBLOCK = true, .CLOEXEC = true });
         if (std.os.linux.errno(pw_retry_timer_raw) != .SUCCESS) return error.TimerFdCreateFailed;
-        retry_wake.per_worker_retry_timer_fds[i] = @intCast(pw_retry_timer_raw);
+        retry_wake.shared.per_worker_retry_timer_fds[i] = @intCast(pw_retry_timer_raw);
     }
 
     const listener_timer_raw = std.os.linux.timerfd_create(.MONOTONIC, .{ .NONBLOCK = true, .CLOEXEC = true });
     if (std.os.linux.errno(listener_timer_raw) != .SUCCESS) return error.TimerFdCreateFailed;
-    retry_wake.listener_retry_timer_fd = @intCast(listener_timer_raw);
+    retry_wake.shared.listener_retry_timer_fd = @intCast(listener_timer_raw);
     errdefer {
-        _ = std.os.linux.close(retry_wake.listener_retry_timer_fd);
-        retry_wake.listener_retry_timer_fd = -1;
+        _ = std.os.linux.close(retry_wake.shared.listener_retry_timer_fd);
+        retry_wake.shared.listener_retry_timer_fd = -1;
     }
     try state.initRetryTimers();
     errdefer state.deinitRetryTimers();
@@ -454,7 +454,7 @@ pub fn start(path: []const u8) !void {
 
     // 传递精确地址长度，避免内核检查 path[107] 是否为 null。
     const addr_len: std.os.linux.socklen_t = @intCast(@sizeOf(u16) + path.len + 1);
-    const bind_rc = std.os.linux.bind(state.server_fd, @ptrCast(&addr), addr_len);
+    const bind_rc = std.os.linux.bind(state.shared.server_fd, @ptrCast(&addr), addr_len);
     if (std.os.linux.errno(bind_rc) != .SUCCESS) {
         return error.SocketBindFailed;
     }
@@ -464,60 +464,60 @@ pub fn start(path: []const u8) !void {
         _ = std.os.linux.chmod(path_z.ptr, 0o600);
     } else |_| {}
 
-    const listen_rc = std.os.linux.listen(state.server_fd, 128);
+    const listen_rc = std.os.linux.listen(state.shared.server_fd, 128);
     if (std.os.linux.errno(listen_rc) != .SUCCESS) {
         return error.SocketListenFailed;
     }
 
-    state.uds_running.store(true, .release);
+    state.shared.uds_running.store(true, .release);
     for (0..state.UDS_WORKER_COUNT) |i| {
         const worker_id: u16 = @intCast(i);
-        state.uds_threads[i] = try std.Thread.spawn(.{}, udsServerLoop, .{worker_id});
+        state.shared.uds_threads[i] = try std.Thread.spawn(.{}, udsServerLoop, .{worker_id});
         std.log.info("UDS worker {} started on {s}", .{ worker_id, path });
     }
 }
 
 pub fn stop() void {
-    if (!state.uds_running.load(.acquire)) return;
-    state.uds_running.store(false, .release);
+    if (!state.shared.uds_running.load(.acquire)) return;
+    state.shared.uds_running.store(false, .release);
     // epoll_wait 使用实际无限超时，因此仅修改标志
     // 无法唤醒 UDS 线程以完成 join。
     for (0..state.UDS_WORKER_COUNT) |i| {
-        if (retry_wake.delivery_wake_fds[i] != -1) {
+        if (retry_wake.shared.delivery_wake_fds[i] != -1) {
             const one: u64 = 1;
-            _ = std.os.linux.write(retry_wake.delivery_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
+            _ = std.os.linux.write(retry_wake.shared.delivery_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
         }
-        if (worker_tables.accept_wake_fds[i] != -1) {
+        if (worker_tables.tables.accept_wake_fds[i] != -1) {
             const one: u64 = 1;
-            _ = std.os.linux.write(worker_tables.accept_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
+            _ = std.os.linux.write(worker_tables.tables.accept_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
         }
-        if (retry_wake.per_worker_retry_wake_fds[i] != -1) {
+        if (retry_wake.shared.per_worker_retry_wake_fds[i] != -1) {
             const one: u64 = 1;
-            _ = std.os.linux.write(retry_wake.per_worker_retry_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
+            _ = std.os.linux.write(retry_wake.shared.per_worker_retry_wake_fds[i], @ptrCast(&one), @sizeOf(u64));
         }
     }
-    if (retry_wake.retry_wake_fd != -1) {
+    if (retry_wake.shared.retry_wake_fd != -1) {
         const one: u64 = 1;
-        _ = std.os.linux.write(retry_wake.retry_wake_fd, @ptrCast(&one), @sizeOf(u64));
+        _ = std.os.linux.write(retry_wake.shared.retry_wake_fd, @ptrCast(&one), @sizeOf(u64));
     }
     for (0..state.UDS_WORKER_COUNT) |i| {
-        if (state.uds_threads[i]) |t| {
+        if (state.shared.uds_threads[i]) |t| {
             t.join();
-            state.uds_threads[i] = null;
+            state.shared.uds_threads[i] = null;
         }
     }
     // 已 join 的 worker 是唯一的异步清理生产者。保持所有 server
     // 和运行时资源存活，直到其分离任务完成。
     @import("cleanup.zig").waitForAsyncCleanup();
     state.closeTxEpollDuplicates();
-    if (state.server_fd != -1) {
-        _ = std.os.linux.close(state.server_fd);
-        state.server_fd = -1;
+    if (state.shared.server_fd != -1) {
+        _ = std.os.linux.close(state.shared.server_fd);
+        state.shared.server_fd = -1;
     }
 
-    if (retry_wake.retry_wake_fd != -1) {
-        _ = std.os.linux.close(retry_wake.retry_wake_fd);
-        retry_wake.retry_wake_fd = -1;
+    if (retry_wake.shared.retry_wake_fd != -1) {
+        _ = std.os.linux.close(retry_wake.shared.retry_wake_fd);
+        retry_wake.shared.retry_wake_fd = -1;
     }
     // D-5 修复：把 App 清理循环上移到本循环之前。cleanupAppByFd → detachAppByFd →
     // state.removeAppFromWorker(fd) 会读 worker_apps[worker_id]（及 eventfd_pools /
@@ -525,41 +525,41 @@ pub fn stop() void {
     // 才 cleanup（本函数尾部），访问已释放的 HashMap → `@alignCast` 失败
     // “incorrect alignment” panic（state.zig:460）。threads 已 join，此处无并发。
     while (true) {
-        app_registry.global_apps_lock.lock();
-        const fd = if (app_registry.global_apps.items.len == 0) -1 else app_registry.global_apps.items[0].socket_fd;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        const fd = if (app_registry.registry.global_apps.items.len == 0) -1 else app_registry.registry.global_apps.items[0].socket_fd;
+        app_registry.registry.global_apps_lock.unlock();
         if (fd == -1) break;
         handler.cleanupAppByFd(0, fd);
     }
     for (0..state.UDS_WORKER_COUNT) |i| {
-        if (retry_wake.delivery_wake_fds[i] != -1) {
-            _ = std.os.linux.close(retry_wake.delivery_wake_fds[i]);
-            retry_wake.delivery_wake_fds[i] = -1;
+        if (retry_wake.shared.delivery_wake_fds[i] != -1) {
+            _ = std.os.linux.close(retry_wake.shared.delivery_wake_fds[i]);
+            retry_wake.shared.delivery_wake_fds[i] = -1;
         }
-        if (worker_tables.accept_wake_fds[i] != -1) {
-            _ = std.os.linux.close(worker_tables.accept_wake_fds[i]);
-            worker_tables.accept_wake_fds[i] = -1;
+        if (worker_tables.tables.accept_wake_fds[i] != -1) {
+            _ = std.os.linux.close(worker_tables.tables.accept_wake_fds[i]);
+            worker_tables.tables.accept_wake_fds[i] = -1;
         }
-        if (worker_tables.pending_client_fds[i].items.len > 0) {
-            for (worker_tables.pending_client_fds[i].items) |cfd| {
+        if (worker_tables.tables.pending_client_fds[i].items.len > 0) {
+            for (worker_tables.tables.pending_client_fds[i].items) |cfd| {
                 _ = std.os.linux.close(cfd);
             }
         }
-        worker_tables.pending_client_fds[i].deinit(std.heap.c_allocator);
-        if (retry_wake.per_worker_retry_wake_fds[i] != -1) {
-            _ = std.os.linux.close(retry_wake.per_worker_retry_wake_fds[i]);
-            retry_wake.per_worker_retry_wake_fds[i] = -1;
+        worker_tables.tables.pending_client_fds[i].deinit(std.heap.c_allocator);
+        if (retry_wake.shared.per_worker_retry_wake_fds[i] != -1) {
+            _ = std.os.linux.close(retry_wake.shared.per_worker_retry_wake_fds[i]);
+            retry_wake.shared.per_worker_retry_wake_fds[i] = -1;
         }
-        if (retry_wake.per_worker_retry_timer_fds[i] != -1) {
-            _ = std.os.linux.close(retry_wake.per_worker_retry_timer_fds[i]);
-            retry_wake.per_worker_retry_timer_fds[i] = -1;
+        if (retry_wake.shared.per_worker_retry_timer_fds[i] != -1) {
+            _ = std.os.linux.close(retry_wake.shared.per_worker_retry_timer_fds[i]);
+            retry_wake.shared.per_worker_retry_timer_fds[i] = -1;
         }
         eventfd_pool.eventfd_pools[i].deinit();
-        state.worker_apps[i].deinit();
+        state.shared.worker_apps[i].deinit();
     }
-    if (retry_wake.listener_retry_timer_fd != -1) {
-        _ = std.os.linux.close(retry_wake.listener_retry_timer_fd);
-        retry_wake.listener_retry_timer_fd = -1;
+    if (retry_wake.shared.listener_retry_timer_fd != -1) {
+        _ = std.os.linux.close(retry_wake.shared.listener_retry_timer_fd);
+        retry_wake.shared.listener_retry_timer_fd = -1;
     }
     state.deinitRetryTimers();
     state.deinitTxDispatches();
@@ -567,10 +567,10 @@ pub fn stop() void {
     // D-5：App 清理已上至 worker_apps deinit 之前（见 closeTxEpollDuplicates 后），
     // 此处不再重复清理，仅继续回收剩余全局状态。
     state.clearDrainApps();
-    app_registry.global_apps.deinit(std.heap.c_allocator);
-    app_registry.global_apps = std.ArrayList(*@import("app.zig").App).empty;
-    app_registry.global_listeners.deinit();
-    app_registry.global_listeners = @TypeOf(app_registry.global_listeners).init(std.heap.c_allocator);
+    app_registry.registry.global_apps.deinit(std.heap.c_allocator);
+    app_registry.registry.global_apps = std.ArrayList(*@import("app.zig").App).empty;
+    app_registry.registry.global_listeners.deinit();
+    app_registry.registry.global_listeners = @TypeOf(app_registry.registry.global_listeners).init(std.heap.c_allocator);
     if (server_path_len > 0) {
         server_path[server_path_len] = 0;
         _ = std.os.linux.unlink(server_path[0..server_path_len :0].ptr);

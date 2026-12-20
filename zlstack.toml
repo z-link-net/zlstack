@@ -341,6 +341,10 @@ mode = "plugin"
 
 
 [zlink]
+# Ring 水位采样间隔（毫秒），0 表示禁用全局流控 (默认 10)
+# flow_ctrl_sample_interval_ms = 10
+# 是否启用全局 Ring 水位感知流控 (默认 true)
+# flow_ctrl_enabled = true
 # 每分片支持的最大 TCP 连接数（4 分片 × 16384 = 单实例 65536 连接，完美覆盖 50k 压测并节省 4GB 内存）
 max_tcp_conn = 16384
 # 最大等待连接队列
@@ -436,12 +440,6 @@ tcp_max_retrans = 8
 # tcp_icmp_rate_budget_frames = 512
 # 是否在单线程模式下运行引擎 (默认 true，移除 SpscRing 中的原子操作以获得更高单线程性能)
 # single_threaded = true
-
-# --- 流控配置 (Flow Control) ---
-# Ring 水位采样间隔（毫秒），0 表示禁用全局流控 (默认 10)
-# flow_ctrl_sample_interval_ms = 10
-# 是否启用全局 Ring 水位感知流控 (默认 true)
-# flow_ctrl_enabled = true
 
 # --- 内存管理配置 (Memory Config) ---
 # Slab 内存池中 2048 字节数据包缓冲区数量（科学配置：AF_XDP 零拷贝走 UMEM，Slab 作为 per-engine 兜底缓冲，8192 × 4 shards = 32768/app，全量 20 engines 节省 3.2GB 内存）

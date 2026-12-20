@@ -1,5 +1,6 @@
 //! App 绑定生命周期测试模块
 const std = @import("std");
+const config_mod = @import("../config.zig");
 const zabi = @import("zlstack_abi");
 const app_context = @import("../runtime/app/app_context.zig");
 const io_manager = @import("../runtime/core/io_manager.zig");
@@ -44,7 +45,7 @@ test "app_binding: register-time runtime owns full identity before listener bind
     defer manager.deinit();
 
     const handle = try manager.allocateRuntimeHandle(1);
-    const context = try manager.createAppContextWithHandle(900, handle);
+    const context = try manager.createAppContextWithHandle(900, handle, &config_mod.global);
     defer {
         if (manager.unregisterAppStack(900)) |removed| removed.deinit();
     }
@@ -62,7 +63,7 @@ test "app_binding: runtime creation rollback releases reserved slot and context 
     defer manager.deinit();
 
     const first_handle = try manager.allocateRuntimeHandle(1);
-    _ = try manager.createAppContextWithHandle(901, first_handle);
+    _ = try manager.createAppContextWithHandle(901, first_handle, &config_mod.global);
     defer {
         if (manager.unregisterAppStack(901)) |removed| removed.deinit();
     }
@@ -70,7 +71,7 @@ test "app_binding: runtime creation rollback releases reserved slot and context 
     const rejected_handle = try manager.allocateRuntimeHandle(1);
     try std.testing.expectError(
         error.AppIdInUse,
-        manager.createAppContextWithHandle(901, rejected_handle),
+        manager.createAppContextWithHandle(901, rejected_handle, &config_mod.global),
     );
     try std.testing.expect(manager.getAppContextForRuntimeHandle(rejected_handle) == null);
 

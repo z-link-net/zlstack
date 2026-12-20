@@ -1,5 +1,6 @@
 //! UDS IPC 消息处理：分发各命令并批量处理 close_conn。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const io = @import("io.zig");
 const register = @import("register.zig");
@@ -72,7 +73,7 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
             const req = try io.decodePayload(zabi.ipc.GetDnsConfigReq, &record);
             const app = @import("state.zig").retainAppByFdOnWorker(worker_id, fd);
             defer if (app) |owned| owned.releaseProducer();
-            var resp = makeDnsConfigResponse(app != null, req, @import("../../config.zig").global.dns);
+            var resp = makeDnsConfigResponse(app != null, req, bootstrap.config().dns);
             try io.writeIpcResponseToAppOrFd(app, fd, .get_dns_config, @ptrCast(&resp), @sizeOf(zabi.ipc.GetDnsConfigResp));
         },
 
@@ -258,21 +259,21 @@ test "handler: DNS IPC releases the registered app reference" {
     app.uds_worker_id = 0;
     app.producer_refs = .init(0);
     app.stopping = .init(false);
-    app_registry.global_apps_lock.lock();
-    app_registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
-        app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    app_registry.registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        for (app_registry.global_apps.items, 0..) |entry, index| {
+        app_registry.registry.global_apps_lock.lock();
+        for (app_registry.registry.global_apps.items, 0..) |entry, index| {
             if (entry == &app) {
-                _ = app_registry.global_apps.swapRemove(index);
+                _ = app_registry.registry.global_apps.swapRemove(index);
                 break;
             }
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     }
     const req = zabi.ipc.GetDnsConfigReq{};
     try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .get_dns_config, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));

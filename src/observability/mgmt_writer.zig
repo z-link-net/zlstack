@@ -1,6 +1,6 @@
 //! 管理面输出写出器：App/队列/运行时统计的文本与 JSON 渲染。
 const std = @import("std");
-const config_mod = @import("../config.zig");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const stats_mod = @import("stats.zig");
 const os_compat = @import("../common/os_compat.zig");
@@ -48,7 +48,7 @@ pub fn writeFlowText(writer: anytype) void {
 }
 
 pub fn writeQueueText(writer: anytype) void {
-    const q = af_xdp.debugQueueTelemetry(config_mod.global.af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
     // capacity 字段与 occupancy 同帧下发：CLI 侧禁止再用假设容量计算水位百分比
     // （假设值与 TOML af_xdp.rx_entries 等覆盖值可能差 16 倍以上）。
     writer.print(
@@ -60,10 +60,10 @@ pub fn writeQueueText(writer: anytype) void {
             q.completion_ring_occupancy,
             q.mirror_ring_occupancy,
             q.free_ring_occupancy,
-            config_mod.global.af_xdp_rx_entries,
-            config_mod.global.af_xdp_tx_entries,
-            config_mod.global.af_xdp_fill_entries,
-            config_mod.global.af_xdp_comp_entries,
+            bootstrap.config().af_xdp_rx_entries,
+            bootstrap.config().af_xdp_tx_entries,
+            bootstrap.config().af_xdp_fill_entries,
+            bootstrap.config().af_xdp_comp_entries,
         },
     ) catch {
         swallowed.note(.mgmt_io);
@@ -320,9 +320,9 @@ pub fn writePipelineText(writer: anytype) void {
     writePipelineField(writer, "execution_duplicate_ingest", execution.duplicate_ingest);
     writePipelineField(writer, "execution_unaccounted_release", execution.unaccounted_release);
     writePipelineField(writer, "execution_tx_capability_degraded", execution.tx_capability_degraded);
-    writePipelineField(writer, "config_rx_spsc", if (config_mod.global.rx_spsc) 1 else 0);
-    writePipelineField(writer, "config_app_shard_protocol_owner", if (config_mod.global.app_shard_protocol_owner) 1 else 0);
-    writePipelineField(writer, "config_typed_tx_descriptor", if (config_mod.global.typed_tx_descriptor) 1 else 0);
+    writePipelineField(writer, "config_rx_spsc", if (bootstrap.config().rx_spsc) 1 else 0);
+    writePipelineField(writer, "config_app_shard_protocol_owner", if (bootstrap.config().app_shard_protocol_owner) 1 else 0);
+    writePipelineField(writer, "config_typed_tx_descriptor", if (bootstrap.config().typed_tx_descriptor) 1 else 0);
     const schedule = rt.queueScheduleAccounting();
     writePipelineField(writer, "queue_schedule_rounds", schedule.rounds);
     writePipelineField(writer, "queue_schedule_ready_picks", schedule.ready_picks);
@@ -471,8 +471,8 @@ fn writeAppLentAccountingJson(writer: anytype, accounting: ?AppLentAccounting) v
 
 fn lentTxDispatchCounters() LentTxDispatchCounters {
     return .{
-        .ok = state_obs.tx_flush_lent_ok.load(.monotonic),
-        .failed = state_obs.tx_flush_lent_failed.load(.monotonic),
+        .ok = state_obs.counters.tx_flush_lent_ok.load(.monotonic),
+        .failed = state_obs.counters.tx_flush_lent_failed.load(.monotonic),
     };
 }
 
@@ -484,17 +484,17 @@ fn writeLentTxDispatchCountersText(writer: anytype, counters: LentTxDispatchCoun
 
 pub fn writeTxText(writer: anytype) void {
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(config_mod.global.af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
     const tx_copy = af_xdp.debugTxCopyTelemetry();
     const rt = @import("../runtime/core/init.zig").getOrInit();
     const app_tx = rt.appTxAccounting();
     // ── SHM delivery queue / flush batch 观测 ──
-    const dq_sum = state_obs.delivery_queue_depth_sum.load(.monotonic);
-    const dq_samples = state_obs.delivery_queue_depth_samples.load(.monotonic);
-    const dq_max = state_obs.delivery_queue_depth_max.load(.monotonic);
+    const dq_sum = state_obs.counters.delivery_queue_depth_sum.load(.monotonic);
+    const dq_samples = state_obs.counters.delivery_queue_depth_samples.load(.monotonic);
+    const dq_max = state_obs.counters.delivery_queue_depth_max.load(.monotonic);
     const dq_avg: u64 = if (dq_samples > 0) dq_sum / dq_samples else 0;
-    const fi = state_obs.tx_flush_items.load(.monotonic);
-    const fd = state_obs.tx_flush_dispatched.load(.monotonic);
+    const fi = state_obs.counters.tx_flush_items.load(.monotonic);
+    const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
     const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
     const lent_tx_dispatch = lentTxDispatchCounters();
     const app_lent = appLentRuntimeAccounting();
@@ -511,7 +511,7 @@ pub fn writeTxText(writer: anytype) void {
             tx_copy.copy_len_65_128,
             tx_copy.copy_len_129_512,
             tx_copy.copy_len_gt_512,
-            if (config_mod.global.typed_tx_descriptor) "typed_descriptor" else "compat_copy",
+            if (bootstrap.config().typed_tx_descriptor) "typed_descriptor" else "compat_copy",
             app_tx.typed_enqueued,
             app_tx.typed_dequeued,
             app_tx.typed_pending,
@@ -536,7 +536,7 @@ pub fn writeTxText(writer: anytype) void {
     };
     writeLentTxDispatchCountersText(writer, lent_tx_dispatch);
     // B5 链路证实：UDP TX dispatch 入口计数（与 tx_submit 结局成对）。
-    writer.print("tx_udp_dispatched={d}\n", .{state_obs.tx_udp_dispatched.load(.monotonic)}) catch {
+    writer.print("tx_udp_dispatched={d}\n", .{state_obs.counters.tx_udp_dispatched.load(.monotonic)}) catch {
         swallowed.note(.mgmt_io);
     };
     writeAppLentAccountingText(writer, app_lent);
@@ -709,7 +709,7 @@ pub fn writeFlowJson(writer: anytype) void {
 }
 
 fn writeQueueJsonBody(writer: anytype) void {
-    const q = af_xdp.debugQueueTelemetry(config_mod.global.af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
     writer.print(
         "{{\"schema_version\":{d},\"view\":\"queue\",\"rx_ring_occupancy\":{d},\"tx_ring_occupancy\":{d},\"fill_ring_occupancy\":{d},\"completion_ring_occupancy\":{d},\"mirror_ring_occupancy\":{d},\"free_ring_occupancy\":{d},\"rx_capacity\":{d},\"tx_capacity\":{d},\"fill_capacity\":{d},\"comp_capacity\":{d}}}",
         .{
@@ -720,10 +720,10 @@ fn writeQueueJsonBody(writer: anytype) void {
             q.completion_ring_occupancy,
             q.mirror_ring_occupancy,
             q.free_ring_occupancy,
-            config_mod.global.af_xdp_rx_entries,
-            config_mod.global.af_xdp_tx_entries,
-            config_mod.global.af_xdp_fill_entries,
-            config_mod.global.af_xdp_comp_entries,
+            bootstrap.config().af_xdp_rx_entries,
+            bootstrap.config().af_xdp_tx_entries,
+            bootstrap.config().af_xdp_fill_entries,
+            bootstrap.config().af_xdp_comp_entries,
         },
     ) catch {
         swallowed.note(.mgmt_io);
@@ -857,14 +857,14 @@ pub fn writeStageJson(writer: anytype) void {
 
 fn writeTxJsonBody(writer: anytype) void {
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(config_mod.global.af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
     const tx_copy = af_xdp.debugTxCopyTelemetry();
-    const dq_sum = state_obs.delivery_queue_depth_sum.load(.monotonic);
-    const dq_samples = state_obs.delivery_queue_depth_samples.load(.monotonic);
-    const dq_max = state_obs.delivery_queue_depth_max.load(.monotonic);
+    const dq_sum = state_obs.counters.delivery_queue_depth_sum.load(.monotonic);
+    const dq_samples = state_obs.counters.delivery_queue_depth_samples.load(.monotonic);
+    const dq_max = state_obs.counters.delivery_queue_depth_max.load(.monotonic);
     const dq_avg: u64 = if (dq_samples > 0) dq_sum / dq_samples else 0;
-    const fi = state_obs.tx_flush_items.load(.monotonic);
-    const fd = state_obs.tx_flush_dispatched.load(.monotonic);
+    const fi = state_obs.counters.tx_flush_items.load(.monotonic);
+    const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
     const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
     const lent_tx_dispatch = lentTxDispatchCounters();
     const app_lent = appLentRuntimeAccounting();
@@ -896,7 +896,7 @@ fn writeTxJsonBody(writer: anytype) void {
             fi,
             lent_tx_dispatch.ok,
             lent_tx_dispatch.failed,
-            state_obs.tx_udp_dispatched.load(.monotonic),
+            state_obs.counters.tx_udp_dispatched.load(.monotonic),
             lend_json,
         },
     ) catch {
@@ -978,8 +978,8 @@ pub fn writeLendAuditJson(writer: anytype) void {
     const app_registry = @import("../ipc/uds/app_registry.zig");
     const cleanup = @import("../ipc/uds/cleanup.zig");
 
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
     cleanup.quarantined_apps.lock.lock();
     defer cleanup.quarantined_apps.lock.unlock();
 
@@ -989,11 +989,11 @@ pub fn writeLendAuditJson(writer: anytype) void {
 
     var first = true;
     var covered_hardware_queues = std.bit_set.StaticBitSet(64).initEmpty();
-    const q_base = config_mod.global.af_xdp_queue;
-    const q_count = @max(config_mod.global.af_xdp_queue_count, 1);
+    const q_base = bootstrap.config().af_xdp_queue;
+    const q_count = @max(bootstrap.config().af_xdp_queue_count, 1);
 
     // 1. 审计活跃 app
-    for (app_registry.global_apps.items) |app| {
+    for (app_registry.registry.global_apps.items) |app| {
         writeLendAuditAppEntries(writer, app, "active", q_base, q_count, &first, &covered_hardware_queues);
     }
 
@@ -1181,9 +1181,9 @@ pub fn estimateRxBatchP95(b: stats_mod.BatchStatsSnapshot) u64 {
 }
 
 test "mgmt_writer: prometheus text contains core metrics names" {
-    const old_backend = config_mod.global.backend;
-    config_mod.global.backend = .tap;
-    defer config_mod.global.backend = old_backend;
+    const old_backend = bootstrap.config().backend;
+    bootstrap.configMut().backend = .tap;
+    defer bootstrap.configMut().backend = old_backend;
 
     var buf: [16384]u8 = undefined;
     var fbs = os_compat.io.FixedBufferStream.init(&buf);
@@ -1241,14 +1241,14 @@ test "mgmt_writer: all view is one complete JSON object" {
 }
 
 test "mgmt_writer: tx views serialize lent dispatch counters with dispatch-only semantics" {
-    const old_ok = state_obs.tx_flush_lent_ok.load(.monotonic);
-    const old_failed = state_obs.tx_flush_lent_failed.load(.monotonic);
+    const old_ok = state_obs.counters.tx_flush_lent_ok.load(.monotonic);
+    const old_failed = state_obs.counters.tx_flush_lent_failed.load(.monotonic);
     defer {
-        state_obs.tx_flush_lent_ok.store(old_ok, .monotonic);
-        state_obs.tx_flush_lent_failed.store(old_failed, .monotonic);
+        state_obs.counters.tx_flush_lent_ok.store(old_ok, .monotonic);
+        state_obs.counters.tx_flush_lent_failed.store(old_failed, .monotonic);
     }
-    state_obs.tx_flush_lent_ok.store(1234, .monotonic);
-    state_obs.tx_flush_lent_failed.store(56, .monotonic);
+    state_obs.counters.tx_flush_lent_ok.store(1234, .monotonic);
+    state_obs.counters.tx_flush_lent_failed.store(56, .monotonic);
 
     var text_buf: [128]u8 = undefined;
     var text_stream = os_compat.io.FixedBufferStream.init(&text_buf);
@@ -1268,9 +1268,9 @@ test "mgmt_writer: tx views serialize lent dispatch counters with dispatch-only 
 }
 
 test "mgmt_writer: tx view serializes udp dispatch entry counter for B5 link proof" {
-    const old_udp = state_obs.tx_udp_dispatched.load(.monotonic);
-    defer state_obs.tx_udp_dispatched.store(old_udp, .monotonic);
-    state_obs.tx_udp_dispatched.store(777, .monotonic);
+    const old_udp = state_obs.counters.tx_udp_dispatched.load(.monotonic);
+    defer state_obs.counters.tx_udp_dispatched.store(old_udp, .monotonic);
+    state_obs.counters.tx_udp_dispatched.store(777, .monotonic);
 
     var json_buf: [8192]u8 = undefined;
     var json_stream = os_compat.io.FixedBufferStream.init(&json_buf);

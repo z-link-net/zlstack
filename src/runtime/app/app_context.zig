@@ -1,5 +1,6 @@
 //! App 上下文：持有每 App 的协议运行时、收发队列、分片事件与诊断计数。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const app_runtime_mod = @import("app_runtime.zig");
 const app_handle_mod = @import("app_handle.zig");
 const ingress_router_mod = @import("../datapath/ingress_router.zig");
@@ -286,7 +287,7 @@ pub const AppContext = struct {
     pub fn init(allocator: std.mem.Allocator, app_id: u32, stack: *app_runtime_mod.AppRuntime) !*AppContext {
         const self = try allocator.create(AppContext);
         errdefer allocator.destroy(self);
-        const cfg = @import("../../config.zig").global;
+        const cfg = &stack.cfg;
         const ingress_cap = @max(@as(usize, cfg.app_ingress_queue_capacity), 1);
         const aux_cap = @max(@as(usize, cfg.app_aux_queue_capacity), 1);
         const ingress = try allocator.create(MpscQueue(?*PacketBuf));
@@ -796,8 +797,8 @@ pub const AppContext = struct {
     pub fn recordDirectShmPushFailure(push_res: zabi.shm_pool.ShmPool.PushResult) void {
         switch (push_res) {
             .ok => {},
-            .ring_full => _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic),
-            .lock_contended => _ = state_obs.delivery_flush_lock_contended.fetchAdd(1, .monotonic),
+            .ring_full => _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic),
+            .lock_contended => _ = state_obs.counters.delivery_flush_lock_contended.fetchAdd(1, .monotonic),
         }
     }
 
@@ -1127,7 +1128,7 @@ pub const AppContext = struct {
                                 recordDirectShmPushFailure(push_res);
                             },
                             .full => {
-                                _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic);
+                                _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                             },
                         }
                     }
@@ -1181,7 +1182,7 @@ test "app_context: shard pending direct SHM preserves bytes across ring full and
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = bootstrap.config().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 801, 1000, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 801, runtime);
@@ -1256,7 +1257,7 @@ test "app_context: shard pending direct SHM counts lock contention separately an
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = bootstrap.config().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 802, 1001, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 802, runtime);
@@ -1272,16 +1273,16 @@ test "app_context: shard pending direct SHM counts lock contention separately an
         .flags = 0,
     }));
 
-    const full_before = state_obs.delivery_flush_shm_full.load(.acquire);
-    const lock_before = state_obs.delivery_flush_lock_contended.load(.acquire);
+    const full_before = state_obs.counters.delivery_flush_shm_full.load(.acquire);
+    const lock_before = state_obs.counters.delivery_flush_lock_contended.load(.acquire);
 
     // 模拟另一生产者持有分片 push 自旋锁。
     app.shm_pool.header.rx_sub_rings[0].push_lock.store(true, .release);
     try std.testing.expectEqual(@as(usize, 0), ctx.drainRuntimeRxEventsDirectShm(&app, 0, 8));
     app.shm_pool.header.rx_sub_rings[0].push_lock.store(false, .release);
 
-    try std.testing.expectEqual(full_before, state_obs.delivery_flush_shm_full.load(.acquire));
-    try std.testing.expectEqual(lock_before + 1, state_obs.delivery_flush_lock_contended.load(.acquire));
+    try std.testing.expectEqual(full_before, state_obs.counters.delivery_flush_shm_full.load(.acquire));
+    try std.testing.expectEqual(lock_before + 1, state_obs.counters.delivery_flush_lock_contended.load(.acquire));
 
     // 争用清除后，保留的描述符被投递。
     try std.testing.expectEqual(@as(usize, 1), ctx.drainRuntimeRxEventsDirectShm(&app, 0, 8));
@@ -1302,7 +1303,7 @@ test "app_context: stopping or deinit releases shard pending direct SHM buffers"
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = bootstrap.config().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 803, 1002, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 803, runtime);

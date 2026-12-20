@@ -1,9 +1,9 @@
 //! AF_XDP 真实模式初始化模块
 //! 探测真实 AF_XDP 设备并执行延迟初始化 (包括 XSK 创建、UMEM 注册和绑定)
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const util = @import("../../common/util.zig");
 const zlink = @import("zlink");
-const config_mod = @import("../../config.zig");
 const lifecycle = @import("lifecycle.zig");
 const free_ring_manager = @import("free_ring_manager.zig");
 const cfg_helpers = @import("config_helpers.zig");
@@ -22,7 +22,7 @@ pub fn probeRealMode(
     real_contexts: []types_mod.RealCtx,
     loopback: anytype,
 ) !void {
-    const iface = config_mod.global.af_xdp_iface orelse {
+    const iface = bootstrap.config().af_xdp_iface orelse {
         debug.init_stage.store(.unavailable, .release);
         return error.BackendUnavailable;
     };
@@ -53,8 +53,8 @@ pub fn probeRealMode(
     // 导致 IO workers 1-7 的 real_contexts[i].ifindex = 0，
     // tryBindXsk 用 ifindex=0 调用 bind() 返回 EINVAL，
     // 3 次失败后触发 bind_short_circuit，XSK 永远无法注册到 XSKMAP。
-    const queue_count = config_mod.global.af_xdp_queue_count;
-    const base_queue = config_mod.global.af_xdp_queue;
+    const queue_count = bootstrap.config().af_xdp_queue_count;
+    const base_queue = bootstrap.config().af_xdp_queue;
     if (queue_count == 0 or base_queue >= real_contexts.len or queue_count > real_contexts.len - base_queue) {
         debug.init_stage.store(.unavailable, .release);
         return error.BackendUnavailable;
@@ -150,7 +150,7 @@ pub fn ensureLazyInit(
         return error.BackendUnavailable;
     }
 
-    if (!tl_pinned.* and config_mod.global.af_xdp_pin_cores) {
+    if (!tl_pinned.* and bootstrap.config().af_xdp_pin_cores) {
         const base_cpu: u32 = if (std.c.getenv("ZLSTACK_IO_CPU_BASE")) |v| blk: {
             const span = std.mem.span(v);
             break :blk std.fmt.parseInt(u32, span, 10) catch 1;
@@ -195,7 +195,7 @@ pub fn ensureLazyInit(
     std.log.info("ensureLazyInit: starting for queue={} pid={}", .{ ctx.queue, pid_now });
 
     // 清理 XSKMAP 中该队列的陈旧条目（来自前一次崩溃的残留 XSK fd）
-    const map_pin = config_mod.global.af_xdp_xskmap_pin;
+    const map_pin = bootstrap.config().af_xdp_xskmap_pin;
     if (map_pin) |pin| {
         bpf.deleteXskFromPinnedMap(ctx.queue, pin);
     }
@@ -227,7 +227,7 @@ pub fn ensureLazyInit(
         ctx.map_registered = false;
         // 保留 umem_bytes，使 setupXskRings 可以复用现有 UMEM。
         // P0-8QUEUE-FIX: 不要清零 ifindex！
-        ctx.ifindex = lifecycle.resolveIfindex(config_mod.global.af_xdp_iface orelse "") catch 0;
+        ctx.ifindex = lifecycle.resolveIfindex(bootstrap.config().af_xdp_iface orelse "") catch 0;
         // 保留 queue 以便下次绑定仍用同一队列
         ctx.queue = keep_queue_val;
         return error.BackendUnavailable;

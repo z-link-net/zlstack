@@ -1,7 +1,7 @@
 //! AF_XDP 诊断与状态访问器（debug_accessors）
 //! 从 af_xdp/main.zig 拆分：debug/telemetry/queue/ring 状态查询与就绪判定。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const debug = @import("debug.zig");
 const counters = @import("counters.zig");
 const telemetry_mod = @import("telemetry.zig");
@@ -192,9 +192,9 @@ pub fn debugXskFd() i32 {
 
 pub fn isDataPlaneReady() bool {
     if (debug.init_stage.load(.acquire) != .real_ready) return false;
-    const queue_count = config_mod.global.af_xdp_queue_count;
+    const queue_count = bootstrap.config().af_xdp_queue_count;
     if (queue_count == 0 or queue_count > MAX_QUEUES) return false;
-    const base_queue = config_mod.global.af_xdp_queue;
+    const base_queue = bootstrap.config().af_xdp_queue;
     if (base_queue >= MAX_QUEUES or queue_count > MAX_QUEUES - base_queue) return false;
     const start: usize = @intCast(base_queue);
     const end: usize = start + @as(usize, @intCast(queue_count));

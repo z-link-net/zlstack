@@ -2,6 +2,7 @@
 //! 从 shm_forward.zig 拆分：SHM TX 派发、App TX 批量冲刷、
 //! 入口为 drainTxTrafficForApp/drainTxTraffic。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
 const app_registry = @import("app_registry.zig");
@@ -42,7 +43,7 @@ pub fn appStillOwnsTxEntry(entry: state.TxDispatchEntry, target_shard: u16) bool
 }
 
 fn appIsLiveLocked(app: *App) bool {
-    for (app_registry.global_apps.items) |live_app| {
+    for (app_registry.registry.global_apps.items) |live_app| {
         if (live_app == app) return true;
     }
     return false;
@@ -52,7 +53,7 @@ fn dispatchTxEntry(entry: state.TxDispatchEntry, wake_mask: *u64) bool {
     const app = entry.app orelse return true;
     if (entry.desc.flags & ShmDescriptor.FLAG_UDP != 0) {
         // B5 入口计数：每个进入 AF_XDP TX dispatch 的 FLAG_UDP 描述符计一次。
-        _ = state_obs.tx_udp_dispatched.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.tx_udp_dispatched.fetchAdd(1, .monotonic);
         const dst_ip: u32 = @truncate(entry.desc.conn_id >> 32);
         const dst_port: u16 = @truncate((entry.desc.conn_id >> 16) & 0xFFFF);
         const handle_or_port: u16 = @truncate(entry.desc.conn_id & 0xFFFF);
@@ -108,11 +109,11 @@ fn dispatchTxEntry(entry: state.TxDispatchEntry, wake_mask: *u64) bool {
 const UDP_TX_BATCH_CAPACITY: usize = 32;
 
 inline fn udpArpRetryIntervalNs() u64 {
-    return @as(u64, config.global.udp_arp_retry_interval_ms) * std.time.ns_per_ms;
+    return @as(u64, bootstrap.config().udp_arp_retry_interval_ms) * std.time.ns_per_ms;
 }
 
 inline fn udpArpRetryTimeoutNs() u64 {
-    return @as(u64, config.global.udp_arp_retry_timeout_ms) * std.time.ns_per_ms;
+    return @as(u64, bootstrap.config().udp_arp_retry_timeout_ms) * std.time.ns_per_ms;
 }
 
 fn enqueueUdpArpRetry(app: *App, item: app_mod.UdpArpRetry) bool {
@@ -303,7 +304,7 @@ fn flushUdpBatchWith(app: *App, udp_items: []AppSendToBatchItem, udp_buf_refs: [
     if (udp_count.* == 0) return false;
     // B5 入口计数（批量路径）：h3 QUIC 批量 TX 经此 flush→sendToBatchProduction
     // →AF_XDP，绕过单条 dispatchTxEntry。与 dispatchTxEntry 计数合计覆盖全 UDP TX。
-    _ = state_obs.tx_udp_dispatched.fetchAdd(@intCast(udp_count.*), .monotonic);
+    _ = state_obs.counters.tx_udp_dispatched.fetchAdd(@intCast(udp_count.*), .monotonic);
     const retry_pending = send_to_batch(app, udp_items[0..udp_count.*]);
     var release_indices: [UDP_TX_BATCH_CAPACITY]u32 = undefined;
     var release_count: usize = 0;
@@ -326,7 +327,7 @@ fn flushUdpBatchWith(app: *App, udp_items: []AppSendToBatchItem, udp_buf_refs: [
             } else if (item.result_bytes < item.data.len) {
                 // UDP 是面向数据报的：部分结果不能
                 // 作为第二个数据报继续。计一次并丢弃。
-                _ = state_obs.tx_dispatch_partial_send.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.tx_dispatch_partial_send.fetchAdd(1, .monotonic);
             }
         }
         if (retry) {
@@ -562,7 +563,7 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
         .{ .buf_index = 0, .desc = .{ .conn_id = 33, .buf_index = 0, .offset = 0, .len = 4, .flags = ShmDescriptor.FLAG_UDP }, .from_retry = true },
     };
     var count: usize = items.len;
-    const partial_before = state_obs.tx_dispatch_partial_send.load(.monotonic);
+    const partial_before = state_obs.counters.tx_dispatch_partial_send.load(.monotonic);
     try std.testing.expect(flushUdpBatchWith(&app, &items, &refs, &count, fakePartialAndWouldBlockUdpBatch, null));
     try std.testing.expectEqual(@as(usize, 0), count);
 
@@ -578,7 +579,7 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
         try std.testing.expectEqual(want.len, actual.len);
     }
     try std.testing.expect(!app.dequeueTxRetry(&actual));
-    try std.testing.expectEqual(partial_before + 1, state_obs.tx_dispatch_partial_send.load(.monotonic));
+    try std.testing.expectEqual(partial_before + 1, state_obs.counters.tx_dispatch_partial_send.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), app.tx_retry_exhausted.load(.monotonic));
 }
 
@@ -590,7 +591,7 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
 /// SHM TX ring 不被排空的问题（282 响应卡住 → 连接超时）。
 pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) void {
     if (!app.has_shm_pool or app.pool_closed) return;
-    _ = state_obs.tx_flush_calls.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.tx_flush_calls.fetchAdd(1, .monotonic);
     var did_dispatch = false;
     var popped: usize = 0;
     // 批量唤醒：在本轮冲刷中把需要 eventfd_write 的目标 shard
@@ -599,7 +600,7 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
     var wake_mask: u64 = 0;
     defer {
         handleRetryStallGuard(app, popped, did_dispatch);
-        if (did_dispatch) _ = state_obs.tx_flush_dispatched.fetchAdd(1, .monotonic);
+        if (did_dispatch) _ = state_obs.counters.tx_flush_dispatched.fetchAdd(1, .monotonic);
         state.flushTxWakes(wake_mask);
     }
 
@@ -983,11 +984,11 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
         state.setAppTxScheduled(app, true);
         const drain_shard = app.drain_shard;
         if (drain_shard < state.MAX_SHARDS) {
-            sched.tx_work_pending[drain_shard].store(true, .release);
+            sched.flags.tx_work_pending[drain_shard].store(true, .release);
         }
     }
     // 记录本次 flush 的 dispatch 有效批量
-    _ = state_obs.tx_flush_items.fetchAdd(popped, .monotonic);
+    _ = state_obs.counters.tx_flush_items.fetchAdd(popped, .monotonic);
     sampleDeliveryQueueDepth(app);
 } // drainTxTrafficForApp 结束
 
@@ -1023,11 +1024,11 @@ fn sampleDeliveryQueueDepth(app: *App) void {
     tlr.tick +%= 1;
     if (tlr.tick & 63 == 0) {
         const dq_depth = app.delivery_queue.len();
-        _ = state_obs.delivery_queue_depth_sum.fetchAdd(dq_depth, .monotonic);
-        _ = state_obs.delivery_queue_depth_samples.fetchAdd(1, .monotonic);
-        var prev = state_obs.delivery_queue_depth_max.load(.monotonic);
+        _ = state_obs.counters.delivery_queue_depth_sum.fetchAdd(dq_depth, .monotonic);
+        _ = state_obs.counters.delivery_queue_depth_samples.fetchAdd(1, .monotonic);
+        var prev = state_obs.counters.delivery_queue_depth_max.load(.monotonic);
         while (dq_depth > prev) {
-            if (state_obs.delivery_queue_depth_max.cmpxchgWeak(prev, dq_depth, .monotonic, .monotonic)) |cur| {
+            if (state_obs.counters.delivery_queue_depth_max.cmpxchgWeak(prev, dq_depth, .monotonic, .monotonic)) |cur| {
                 prev = cur;
             } else {
                 break;
@@ -1065,7 +1066,7 @@ pub fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     // - 单 app 时仍由单一 shard 独占（SPSC 语义不变，第一个 app 仍映射
     // shard 0，与旧行为一致）。
     // noteAppTxReady 只设置本 shard 的 tx_work_pending[shard_idx]。
-    const work_flag = &sched.tx_work_pending[shard_idx];
+    const work_flag = &sched.flags.tx_work_pending[shard_idx];
 
     // ── 采样统计：每 1024 次采样一次，避免高频调用下的 atomic 开销 ──
     // 用 thread-local 计数器避免跨 CPU 的 cache line 竞争
@@ -1087,10 +1088,10 @@ pub fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     const force_scan = (tlr.tick & 32767) == 0;
 
     // 快速路径：无本 shard TX 工作待处理时直接跳过（force_scan 时绕过）
-    const deadline = sched.udp_arp_retry_deadline[shard_idx].load(.acquire);
+    const deadline = sched.flags.udp_arp_retry_deadline[shard_idx].load(.acquire);
     const now_ns = if (deadline != std.math.maxInt(u64)) @import("../../runtime/core/runtime_tx.zig").monotonicNowNs() else 0;
     const due = deadline != std.math.maxInt(u64) and now_ns >= deadline;
-    if (due) _ = sched.udp_arp_retry_deadline[shard_idx].swap(std.math.maxInt(u64), .acq_rel);
+    if (due) _ = sched.flags.udp_arp_retry_deadline[shard_idx].swap(std.math.maxInt(u64), .acq_rel);
     const has_work = takeTxWork(work_flag, force_scan);
     if (!has_work and !due) return false;
 
@@ -1099,14 +1100,14 @@ pub fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     // 路径维护，快照时 retainProducer，保证锁外 drain 期间 teardown 不能释放 App。
     var local_apps: [state.MAX_DRAIN_APPS]*App = undefined;
     if (do_sample) {
-        _ = state_obs.drain_tx_total.fetchAdd(1, .monotonic);
-        _ = state_obs.drain_tx_per_shard[shard_idx].fetchAdd(1, .monotonic);
+        _ = state_obs.counters.drain_tx_total.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.drain_tx_per_shard[shard_idx].fetchAdd(1, .monotonic);
         const t0 = trace.monotonicNowNs();
         const copy_count = state.retainDrainApps(shard_idx, &local_apps);
         if (due) for (local_apps[0..copy_count]) |app| drainUdpArpRetries(app, now_ns);
         const t1 = trace.monotonicNowNs();
-        _ = state_obs.drain_apps_lock_calls.fetchAdd(1, .monotonic);
-        _ = state_obs.drain_apps_lock_wait_ns.fetchAdd(t1 - t0, .monotonic);
+        _ = state_obs.counters.drain_apps_lock_calls.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.drain_apps_lock_wait_ns.fetchAdd(t1 - t0, .monotonic);
         return drainRetainedApps(shard_idx, force_scan, &local_apps, copy_count, do_sample, cfg);
     }
 

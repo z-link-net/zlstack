@@ -2,6 +2,8 @@
 //! 从 app_context.zig 拆分：AppStackManager 生命周期、app/port/flow 路由
 //! 注册与投影、app worker 循环、全局单例。
 const std = @import("std");
+const config_mod = @import("../../config.zig");
+const bootstrap = @import("../core/bootstrap.zig");
 const app_runtime_mod = @import("app_runtime.zig");
 const app_handle_mod = @import("app_handle.zig");
 const completion = @import("../../core/completion.zig");
@@ -11,7 +13,6 @@ const Mutex = @import("../../ipc/uds/app.zig").Mutex;
 const rx_batch_mod = @import("../datapath/rx_batch.zig");
 const runtime_debug_mod = @import("../core/runtime_debug.zig");
 const app_context_mod = @import("app_context.zig");
-const config_mod = @import("../../config.zig");
 const build_options = @import("build_options");
 const swallowed = @import("../../common/swallowed.zig");
 const worker_util = @import("../worker/worker_util.zig");
@@ -65,16 +66,16 @@ pub const AppStackManager = struct {
         };
     }
 
-    pub fn createAppContext(self: *AppStackManager, app_id: u32, app_shard_id: u16) !*AppContext {
-        return self.createAppContextWithHandle(app_id, try app_handle_mod.AppRuntimeHandle.init(app_shard_id, 1));
+    pub fn createAppContext(self: *AppStackManager, app_id: u32, app_shard_id: u16, cfg: *const config_mod.Config) !*AppContext {
+        return self.createAppContextWithHandle(app_id, try app_handle_mod.AppRuntimeHandle.init(app_shard_id, 1), cfg);
     }
 
-    pub fn createAppContextWithHandle(self: *AppStackManager, app_id: u32, app_handle: app_handle_mod.AppRuntimeHandle) !*AppContext {
+    pub fn createAppContextWithHandle(self: *AppStackManager, app_id: u32, app_handle: app_handle_mod.AppRuntimeHandle, cfg: *const config_mod.Config) !*AppContext {
         const stack = app_runtime_mod.AppRuntime.createWithHandle(
             self.allocator,
             app_id,
             app_handle,
-            @import("../../config.zig").global,
+            cfg.*,
         ) catch |err| {
             self.releaseRuntimeHandle(app_handle);
             return err;
@@ -292,7 +293,7 @@ pub const AppStackManager = struct {
     }
 
     fn appWorkerLoop(ctx: *AppContext, shard_id: u16, shard_index: u16) void {
-        const cfg = @import("../../config.zig").global;
+        const cfg = &ctx.stack_runtime.cfg;
         if (cfg.af_xdp_pin_cores) {
             const base_cpu: u32 = if (std.c.getenv("ZLSTACK_SHARD_CPU_BASE")) |v| blk: {
                 const span = std.mem.span(v);
@@ -747,7 +748,7 @@ pub const AppStackManager = struct {
         if (!ctx.stack_runtime.runtimeHandle().same(runtime)) return error.StaleGeneration;
         const existing = @atomicLoad(u32, &self.port_to_app_map[port], .acquire);
         if (existing != 0 and existing != app_id) {
-            if (!config_mod.global.so_reuseport) return error.AddressInUse;
+            if (!ctx.stack_runtime.cfg.so_reuseport) return error.AddressInUse;
         }
 
         for (ctx.ports.items) |existing_port| {

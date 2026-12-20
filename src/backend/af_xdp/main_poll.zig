@@ -3,7 +3,7 @@
 //! 该模块通过受控循环 import 访问 main.zig 的共享全局状态（current_ctx / real_contexts /
 //! loopback / init_ok / ensureLazyInit / processCompletionRing / ensureMapRegistered）。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const counters = @import("counters.zig");
 const pipeline_counters = @import("../../observability/pipeline_counters.zig");
 const free_ring_manager = @import("free_ring_manager.zig");
@@ -31,7 +31,7 @@ pub const xdp_statistics = extern struct {
 };
 
 pub fn getGlobalRxDrops() u64 {
-    if (config_mod.global.af_xdp_sim) {
+    if (bootstrap.config().af_xdp_sim) {
         return sim.sim_rx_dropped.load(.acquire);
     }
     if (!main.init_ok) return 0;

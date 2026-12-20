@@ -4,8 +4,8 @@
 //! 由 zig_api.zig re-export 以保持 ABI 表面不变。
 
 const std = @import("std");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const runtime = @import("../runtime/core/init.zig");
-const config_mod = @import("../config.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const swallowed = @import("../common/swallowed.zig");
 
@@ -15,7 +15,7 @@ pub fn bindWorkerToQueue(
     numa_node: u32,
     cpu_id: u32,
 ) !void {
-    if (config_mod.global.backend == .dpdk) {
+    if (bootstrap.config().backend == .dpdk) {
         const linux = std.os.linux;
         var set: linux.cpu_set_t = std.mem.zeroes(linux.cpu_set_t);
         const cpu_usize: usize = @intCast(cpu_id);
@@ -84,8 +84,8 @@ pub fn registerWorker(config: WorkerConfig) !u32 {
         return 0;
     }
 
-    const base_queue = config_mod.global.af_xdp_queue;
-    const queue_count = config_mod.global.af_xdp_queue_count;
+    const base_queue = bootstrap.config().af_xdp_queue;
+    const queue_count = bootstrap.config().af_xdp_queue_count;
     var queue_id: u32 = base_queue + @as(u32, @intCast(config.worker_id));
     const max_queue = base_queue + queue_count;
     if (queue_id >= max_queue) queue_id = max_queue - 1;

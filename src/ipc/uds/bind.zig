@@ -1,5 +1,6 @@
 //! UDS listener 绑定与解绑：发布 AppRuntime listener 及兼容投影。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
@@ -24,9 +25,8 @@ pub fn publishLendGeometry(app: *App) void {
     // 后续 bind 绝不能重建包含活跃借出的栈。
     if (app.lend_geometry_published) return;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const config_mod = @import("../../config.zig");
-    const queue_count = config_mod.global.af_xdp_queue_count;
-    const lend_queue = config_mod.global.af_xdp_queue;
+    const queue_count = bootstrap.config().af_xdp_queue_count;
+    const lend_queue = bootstrap.config().af_xdp_queue;
     const base = af_xdp.getLendChunkBase(lend_queue);
     const count = af_xdp.getLendChunkCount(lend_queue);
     const umem_size = af_xdp.getUmemSize(lend_queue) orelse 0;
@@ -64,7 +64,7 @@ pub fn publishLendGeometry(app: *App) void {
     if (af_xdp.getLendArbiter(lend_queue)) |arb| {
         arb.evaluateAndPublish(pool.header);
     } else {
-        const is_active = config_mod.global.tx_zero_copy_mode == .auto;
+        const is_active = bootstrap.config().tx_zero_copy_mode == .auto;
         const initial_mode: zabi.shm_pool.LendTxMode = if (is_active and pool.header.lend_chunk_count > 0) .zero_copy else .copy;
         pool.header.lend_tx_mode.store(@intFromEnum(initial_mode), .release);
     }
@@ -135,11 +135,11 @@ fn rollbackBindTransaction(
         state_tx.app_listener_projected = false;
     }
     if (state_tx.global_listener_projected) {
-        app_registry.global_apps_lock.lock();
-        if (app_registry.global_listeners.get(listener_id)) |owner| {
-            if (owner == app) _ = app_registry.global_listeners.remove(listener_id);
+        app_registry.registry.global_apps_lock.lock();
+        if (app_registry.registry.global_listeners.get(listener_id)) |owner| {
+            if (owner == app) _ = app_registry.registry.global_listeners.remove(listener_id);
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         state_tx.global_listener_projected = false;
     }
 
@@ -183,9 +183,9 @@ pub fn bindAppPortTransaction(app: *App, port: u16) !u64 {
     // 在启动全局 IO plane 之前解析每个兼容投影。
     // 被拒绝的 bind 不得创建 worker 或暴露瞬时
     // 路由，即使冲突属于另一个 App。
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     const port_conflict = isPortBoundByOtherApp(port, app.socket_fd);
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     if (port_conflict) return error.AddressInUse;
 
     // AppProtocolRuntime.listen 是幂等的并返回已有句柄；
@@ -217,27 +217,27 @@ pub fn bindAppPortTransaction(app: *App, port: u16) !u64 {
 
     const shard_handles: []const u64 = if (context.stack_runtime.getListenerShardHandles(port)) |handles| handles else &[_]u64{listener_id};
 
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     for (shard_handles) |sh_id| {
-        if (app_registry.global_listeners.get(sh_id)) |owner| {
+        if (app_registry.registry.global_listeners.get(sh_id)) |owner| {
             if (owner != app) {
-                app_registry.global_apps_lock.unlock();
+                app_registry.registry.global_apps_lock.unlock();
                 return error.AddressInUse;
             }
         } else {
-            app_registry.global_listeners.put(sh_id, app) catch |err| {
-                app_registry.global_apps_lock.unlock();
+            app_registry.registry.global_listeners.put(sh_id, app) catch |err| {
+                app_registry.registry.global_apps_lock.unlock();
                 return err;
             };
         }
         app.addListener(sh_id) catch |err| {
-            app_registry.global_apps_lock.unlock();
+            app_registry.registry.global_apps_lock.unlock();
             return err;
         };
     }
     state_tx.app_listener_projected = true;
     state_tx.global_listener_projected = true;
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     zig_api.registerIngressPort(port) catch |err| return err;
     state_tx.ingress_ref_added = true;
     // 数据面已就绪（registerIngressPort 内含 waitForDataPlaneReady），
@@ -278,14 +278,14 @@ pub fn closeAppListenerTransaction(app: *App, listener_id: u64, port: u16) !void
     else
         &[_]u64{listener_id};
 
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     for (shard_handles) |sh_id| {
-        if (app_registry.global_listeners.get(sh_id)) |owner| {
-            if (owner == app) _ = app_registry.global_listeners.remove(sh_id);
+        if (app_registry.registry.global_listeners.get(sh_id)) |owner| {
+            if (owner == app) _ = app_registry.registry.global_listeners.remove(sh_id);
         }
         app.removeListener(sh_id);
     }
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
 
     try zig_api.close(listener_id);
     try zig_api.unregisterIngressPort(port);
@@ -295,8 +295,7 @@ pub fn closeAppListenerTransaction(app: *App, listener_id: u64, port: u16) !void
 }
 
 pub fn isPortBoundByOtherApp(port: u16, current_fd: i32) bool {
-    const config_mod = @import("../../config.zig");
-    if (config_mod.global.so_reuseport) return false;
+    if (bootstrap.config().so_reuseport) return false;
 
     const manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
     const manager_owner = manager.getAppContextForPort(port);
@@ -305,7 +304,7 @@ pub fn isPortBoundByOtherApp(port: u16, current_fd: i32) bool {
         if (current_app == null or current_app.?.app_context != owner_ctx) return true;
     }
 
-    var it = app_registry.global_listeners.iterator();
+    var it = app_registry.registry.global_listeners.iterator();
     while (it.next()) |entry| {
         const lid = entry.key_ptr.*;
         const app = entry.value_ptr.*;
@@ -381,7 +380,6 @@ pub fn handleBindUdpPort(worker_id: u16, fd: i32, req: zabi.ipc.BindPortReq) !vo
     try io.writeIpcResponseToAppOrFd(app_opt, fd, .bind_udp_port, @ptrCast(&resp), @sizeOf(zabi.ipc.BindPortResp));
 }
 
-
 const EPHEMERAL_FIRST: u16 = 49152;
 const EPHEMERAL_COUNT: u32 = 16384;
 const EPHEMERAL_BIND_ATTEMPTS: usize = 128;
@@ -453,21 +451,21 @@ test "udp: automatic bind response releases the app reference" {
     app.uds_worker_id = 0;
     app.producer_refs = .init(0);
     app.stopping = .init(false);
-    app_registry.global_apps_lock.lock();
-    app_registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
-        app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    app_registry.registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        for (app_registry.global_apps.items, 0..) |entry, index| {
+        app_registry.registry.global_apps_lock.lock();
+        for (app_registry.registry.global_apps.items, 0..) |entry, index| {
             if (entry == &app) {
-                _ = app_registry.global_apps.swapRemove(index);
+                _ = app_registry.registry.global_apps.swapRemove(index);
                 break;
             }
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     }
     try handleBindUdpAuto(0, pair.server, .{ .version = 2 });
     const response = try fixture.receiveDaemonRecord(zabi.ipc.BindUdpAutoResp, pair.client, .bind_udp_auto);
@@ -495,21 +493,21 @@ test "udp: bind auto and port fail closed when ownership prepared but not activa
     app.udp_ownership_mapping = mapping;
     app.udp_ownership_active = .init(false);
 
-    app_registry.global_apps_lock.lock();
-    app_registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
-        app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    app_registry.registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        for (app_registry.global_apps.items, 0..) |entry, index| {
+        app_registry.registry.global_apps_lock.lock();
+        for (app_registry.registry.global_apps.items, 0..) |entry, index| {
             if (entry == &app) {
-                _ = app_registry.global_apps.swapRemove(index);
+                _ = app_registry.registry.global_apps.swapRemove(index);
                 break;
             }
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     try handleBindUdpAuto(0, pair.server, .{ .version = 1 });
@@ -601,11 +599,11 @@ fn bindUdpAppWithIngress(app: *App, port: u16, ingress: anytype, exclusive: bool
         errdefer {
             for (shard_handles) |sh_id| {
                 _ = app.removeRuntimeConn(sh_id);
-                app_registry.global_apps_lock.lock();
-                if (app_registry.global_listeners.get(sh_id)) |owner| {
-                    if (owner == app) _ = app_registry.global_listeners.remove(sh_id);
+                app_registry.registry.global_apps_lock.lock();
+                if (app_registry.registry.global_listeners.get(sh_id)) |owner| {
+                    if (owner == app) _ = app_registry.registry.global_listeners.remove(sh_id);
                 }
-                app_registry.global_apps_lock.unlock();
+                app_registry.registry.global_apps_lock.unlock();
                 app.removeListener(sh_id);
                 zig_api.close(sh_id) catch {
                     swallowed.note(.ipc_best_effort);
@@ -631,16 +629,16 @@ fn bindUdpAppWithIngress(app: *App, port: u16, ingress: anytype, exclusive: bool
             swallowed.note(.ipc_best_effort);
         };
 
-        app_registry.global_apps_lock.lock();
+        app_registry.registry.global_apps_lock.lock();
         for (shard_handles) |sh_id| {
-            _ = app_registry.global_listeners.put(sh_id, app) catch {
+            _ = app_registry.registry.global_listeners.put(sh_id, app) catch {
                 swallowed.note(.ipc_best_effort);
             };
             _ = app.addListener(sh_id) catch {
                 swallowed.note(.ipc_best_effort);
             };
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
 
         try ingress.register(port);
         errdefer ingress.unregister(port) catch {
@@ -673,8 +671,8 @@ test "bind: duplicate UDP binding acquires one ingress reference" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    @import("../../config.zig").global.app_shard_count = 3;
-    @import("../../config.zig").global.so_reuseport = false;
+    bootstrap.configMut().app_shard_count = 3;
+    bootstrap.configMut().so_reuseport = false;
     const registered = try probe.registerApp(1017);
     _ = try probe.bindPort(registered, 28930);
     var owner = App{
@@ -706,9 +704,9 @@ test "bind: duplicate UDP binding acquires one ingress reference" {
     const failed_handles = (try registered.context.stack_runtime.copyUdpShardHandles(28929, &failed_storage)) orelse return error.TestUnexpectedResult;
     for (failed_handles, 0..) |handle, index| {
         try std.testing.expect(registered.context.stack_runtime.app_shards[index].protocol.connIsClosed(handle));
-        app_registry.global_apps_lock.lock();
-        const published = app_registry.global_listeners.contains(handle);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        const published = app_registry.registry.global_listeners.contains(handle);
+        app_registry.registry.global_apps_lock.unlock();
         try std.testing.expect(!published);
     }
     try std.testing.expectEqual(@as(usize, 0), owner.listenerCount());
@@ -726,9 +724,9 @@ test "bind: duplicate UDP binding acquires one ingress reference" {
     const conflict_handles = (try registered.context.stack_runtime.copyUdpShardHandles(28931, &conflict_storage)) orelse return error.TestUnexpectedResult;
     for (conflict_handles, 0..) |handle, index| {
         try std.testing.expect(registered.context.stack_runtime.app_shards[index].protocol.connIsClosed(handle));
-        app_registry.global_apps_lock.lock();
-        const published = app_registry.global_listeners.contains(handle);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        const published = app_registry.registry.global_listeners.contains(handle);
+        app_registry.registry.global_apps_lock.unlock();
         try std.testing.expect(!published);
     }
     const BindWorker = struct {

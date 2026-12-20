@@ -267,11 +267,11 @@ test "cleanup: quarantine retains overflow and ignores duplicate entries" {
 }
 
 test "cleanup: refused pool lock retains the App ID outside active cleanup" {
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    defer app_registry.app_id_bitmap = saved_bitmap;
-    app_registry.app_id_bitmap.set(2);
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    defer app_registry.registry.app_id_bitmap = saved_bitmap;
+    app_registry.registry.app_id_bitmap.set(2);
     var app: App = undefined;
     app.app_id = 3;
     app.quarantine_next = null;
@@ -282,16 +282,16 @@ test "cleanup: refused pool lock retains the App ID outside active cleanup" {
     try std.testing.expectEqual(@as(?usize, null), store.retainIfSharedLockObserved(&app, false));
     try std.testing.expectEqual(@as(?usize, 1), store.retainIfSharedLockObserved(&app, true));
     try std.testing.expect(store.slots[0] == &app);
-    try std.testing.expect(app_registry.app_id_bitmap.isSet(2));
+    try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
 }
 
 test "cleanup: killed UDP borrower retains App and ID" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    defer app_registry.app_id_bitmap = saved_bitmap;
-    app_registry.app_id_bitmap.set(2);
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    defer app_registry.registry.app_id_bitmap = saved_bitmap;
+    app_registry.registry.app_id_bitmap.set(2);
 
     var app: App = undefined;
     app.app_id = 3;
@@ -339,16 +339,16 @@ test "cleanup: killed UDP borrower retains App and ID" {
     try std.testing.expect(std.os.linux.W.IFSIGNALED(status));
     try std.testing.expectEqual(@as(?usize, 1), store.retainIfUdpOwnershipObserved(&app));
     try std.testing.expect(store.slots[0] == &app);
-    try std.testing.expect(app_registry.app_id_bitmap.isSet(2));
+    try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
     try std.testing.expectError(error.Busy, cell.begin());
 }
 
 test "cleanup: outstanding UMEM lend retains App and ID" {
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.app_id_bitmap;
-    defer app_registry.app_id_bitmap = saved_bitmap;
-    app_registry.app_id_bitmap.set(2);
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    const saved_bitmap = app_registry.registry.app_id_bitmap;
+    defer app_registry.registry.app_id_bitmap = saved_bitmap;
+    app_registry.registry.app_id_bitmap.set(2);
 
     const header = try std.testing.allocator.create(zabi.shm_pool.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);
@@ -374,7 +374,7 @@ test "cleanup: outstanding UMEM lend retains App and ID" {
     header.lend_queues[0].free_count.store(3, .release);
     try std.testing.expectEqual(@as(?usize, 1), store.retainIfLendOutstanding(&app));
     try std.testing.expect(store.slots[0] == &app);
-    try std.testing.expect(app_registry.app_id_bitmap.isSet(2));
+    try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
 }
 
 test "cleanup: missing lend node with full counter retains App" {
@@ -480,23 +480,23 @@ fn revokeAppPublications(app: *App) void {
 
     var to_remove = std.ArrayList(u64).empty;
     defer to_remove.deinit(std.heap.c_allocator);
-    var it = app_registry.global_listeners.iterator();
+    var it = app_registry.registry.global_listeners.iterator();
     while (it.next()) |entry| {
         if (entry.value_ptr.* == app) to_remove.append(std.heap.c_allocator, entry.key_ptr.*) catch {
             swallowed.note(.ipc_best_effort);
         };
     }
     for (to_remove.items) |listener_id| {
-        _ = app_registry.global_listeners.remove(listener_id);
+        _ = app_registry.registry.global_listeners.remove(listener_id);
         app.removeListener(listener_id);
         closeTeardownListener(app, listener_id);
     }
 }
 
 fn detachAppByFd(fd: i32) ?*App {
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     var app_idx: ?usize = null;
-    for (app_registry.global_apps.items, 0..) |app, idx| {
+    for (app_registry.registry.global_apps.items, 0..) |app, idx| {
         if (app.socket_fd == fd) {
             app_idx = idx;
             break;
@@ -504,22 +504,22 @@ fn detachAppByFd(fd: i32) ?*App {
     }
 
     const idx = app_idx orelse {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return null;
     };
-    const app = app_registry.global_apps.swapRemove(idx);
+    const app = app_registry.registry.global_apps.swapRemove(idx);
     state.removeDrainApp(app);
     // 在持有全局列表锁时把 App 从发布中移除，然后在任何
     // 路由撤销、worker join、SessionTable 回收或 AppRuntime
     // 销毁之前释放锁。拆除可能触碰全局 listener/app 状态，
     // 绝不能在 global_apps_lock 下运行；否则 App A 的清理会阻塞
     // App B 的 UDS/控制路径（并且此前在 listener 移除时自死锁）。
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
 
     // 在把昂贵拆除交给 worker 之前，把 App 从 fd 发布中移除。
     // 这样复用的 fd 不会解析到旧 App。
     state.removeAppFromWorker(fd);
-    txd.tx_schedule_dirty = true;
+    txd.tables.tx_schedule_dirty = true;
     _ = app.beginStopping();
     // App 可能仍有被睡眠目标 QueueOwner 持有的 TX 描述符。
     // 在唤醒所有目标前发布 stop，使它们正常的
@@ -551,19 +551,19 @@ fn detachAppByFdOrDeadPeer(fd: i32) ?*App {
     const pid = util.peerPid(fd) orelse return null;
     if (util.processAlive(pid)) return null;
     const app = blk: {
-        app_registry.global_apps_lock.lock();
-        defer app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        defer app_registry.registry.global_apps_lock.unlock();
         var found: ?*App = null;
-        for (app_registry.global_apps.items) |app_item| {
+        for (app_registry.registry.global_apps.items) |app_item| {
             if (isSameKernelPeer(app_item, pid)) {
                 found = app_item;
                 break;
             }
         }
         const app_item = found orelse break :blk null;
-        for (app_registry.global_apps.items, 0..) |candidate, index| {
+        for (app_registry.registry.global_apps.items, 0..) |candidate, index| {
             if (candidate == app_item) {
-                _ = app_registry.global_apps.swapRemove(index);
+                _ = app_registry.registry.global_apps.swapRemove(index);
                 break;
             }
         }
@@ -572,7 +572,7 @@ fn detachAppByFdOrDeadPeer(fd: i32) ?*App {
     } orelse return null;
 
     state.removeAppFromWorker(app.socket_fd);
-    txd.tx_schedule_dirty = true;
+    txd.tables.tx_schedule_dirty = true;
     _ = app.beginStopping();
     state.wakeAllTxDispatch();
     std.log.warn("App peer exited on auxiliary fd={}, recovered app_id={} pid={} via SO_PEERCRED", .{ fd, app.app_id, pid });
@@ -704,9 +704,9 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
         }
         if (io.indexConnSlot(shard, local_id)) |slot| {
             // P0-fix: per-shard 锁保护 conn_apps 写入。
-            conn_state.conn_apps_locks[slot.shard].lock();
-            conn_state.conn_apps[slot.shard][slot.local_id] = null;
-            conn_state.conn_apps_locks[slot.shard].unlock();
+            conn_state.tables.conn_apps_locks[slot.shard].lock();
+            conn_state.tables.conn_apps[slot.shard][slot.local_id] = null;
+            conn_state.tables.conn_apps_locks[slot.shard].unlock();
         }
     }
 
@@ -725,9 +725,9 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
         }
         if (io.indexConnSlot(shard, local_id)) |slot| {
             // P0-fix: per-shard 锁保护 eventfds 读写。
-            conn_state.conn_apps_locks[slot.shard].lock();
-            const rx_efd = conn_state.conn_rx_eventfds[slot.shard][slot.local_id];
-            const tx_efd = conn_state.conn_tx_eventfds[slot.shard][slot.local_id];
+            conn_state.tables.conn_apps_locks[slot.shard].lock();
+            const rx_efd = conn_state.tables.conn_rx_eventfds[slot.shard][slot.local_id];
+            const tx_efd = conn_state.tables.conn_tx_eventfds[slot.shard][slot.local_id];
             const is_shared = (app.rx_efd == rx_efd and rx_efd >= 0);
 
             if (!is_shared) {
@@ -750,9 +750,9 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
                     if (tx_efd != -1) _ = std.os.linux.close(tx_efd);
                 }
             }
-            conn_state.conn_rx_eventfds[slot.shard][slot.local_id] = -1;
-            conn_state.conn_tx_eventfds[slot.shard][slot.local_id] = -1;
-            conn_state.conn_apps_locks[slot.shard].unlock();
+            conn_state.tables.conn_rx_eventfds[slot.shard][slot.local_id] = -1;
+            conn_state.tables.conn_tx_eventfds[slot.shard][slot.local_id] = -1;
+            conn_state.tables.conn_apps_locks[slot.shard].unlock();
         }
 
         if (is_crash) {
@@ -773,7 +773,7 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
     defer to_remove.deinit(std.heap.c_allocator);
 
     if (!publications_revoked) {
-        var it = app_registry.global_listeners.iterator();
+        var it = app_registry.registry.global_listeners.iterator();
         while (it.next()) |entry| {
             if (entry.value_ptr.* == app) {
                 to_remove.append(std.heap.c_allocator, entry.key_ptr.*) catch {
@@ -784,7 +784,7 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
     }
 
     for (to_remove.items) |lid| {
-        _ = app_registry.global_listeners.remove(lid);
+        _ = app_registry.registry.global_listeners.remove(lid);
         app.removeListener(lid);
         closeTeardownListener(app, lid);
     }
@@ -804,14 +804,14 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
         }
     }
     if (cleanup_failed) {
-        app_registry.global_apps_lock.lock();
-        app_registry.global_apps.append(std.heap.c_allocator, app) catch |err| {
+        app_registry.registry.global_apps_lock.lock();
+        app_registry.registry.global_apps.append(std.heap.c_allocator, app) catch |err| {
             std.log.err("App cleanup could not retain residual app_id={} err={any}", .{ app.app_id, err });
         };
         state.addDrainApp(app) catch |err| {
             std.log.err("App cleanup could not restore drain publication app_id={} err={any}", .{ app.app_id, err });
         };
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         state.addAppToWorker(app.socket_fd, app) catch |err| {
             std.log.err("App cleanup could not restore fd mapping app_id={} err={any}", .{ app.app_id, err });
         };
@@ -830,24 +830,24 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
     const reclaim_stats = CascadeReaper.reclaimApp(app, is_crash);
     _ = reclaim_stats;
     if (app.tx_efd >= 0) {
-        conn_state.app_tx_epoll_mutex.lock();
-        if (conn_state.app_tx_epoll_source_slots.fetchRemove(app.tx_efd)) |entry| {
+        conn_state.tables.app_tx_epoll_mutex.lock();
+        if (conn_state.tables.app_tx_epoll_source_slots.fetchRemove(app.tx_efd)) |entry| {
             const epoll_tx_fd = entry.value;
-            _ = conn_state.app_tx_epoll_fd_slots.remove(epoll_tx_fd);
-            conn_state.app_tx_epoll_mutex.unlock();
-            const w0_epoll = worker_tables.worker_epoll_fds[0];
+            _ = conn_state.tables.app_tx_epoll_fd_slots.remove(epoll_tx_fd);
+            conn_state.tables.app_tx_epoll_mutex.unlock();
+            const w0_epoll = worker_tables.tables.worker_epoll_fds[0];
             if (w0_epoll != -1) {
                 _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(w0_epoll), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
             }
             _ = std.os.linux.close(epoll_tx_fd);
         } else {
-            conn_state.app_tx_epoll_mutex.unlock();
+            conn_state.tables.app_tx_epoll_mutex.unlock();
         }
     }
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     state.clearAppTxSchedule(app);
     state.releaseAppId(app.app_id);
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     state.markTxEpollRegistryDirty();
     app.deinit();
     std.heap.c_allocator.destroy(app);

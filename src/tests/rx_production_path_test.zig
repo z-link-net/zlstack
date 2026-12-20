@@ -279,7 +279,7 @@ const LiveFixture = struct {
         cfg.rx_spsc = rx_spsc;
         cfg.typed_rx_zero_copy = typed_rx_zero_copy;
         const shard = try allocator.create(worker_mod.AppRuntimeWorker);
-        _ = shard.init(allocator, 7, 7) catch |err| {
+        _ = shard.init(allocator, 7, 7, &cfg) catch |err| {
             // AppRuntimeWorker.init 在外层存储创建后拥有所有内部分配；
             // 初始化失败时这些分配已被回滚，
             // 因此这里只剩稳定的 worker 存储。

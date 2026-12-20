@@ -4,8 +4,8 @@
 //! 收敛在此。调用方仍需持有 protocol lock，池本身不加锁。
 
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const zlink = @import("zlink");
-const config_mod = @import("../../config.zig");
 
 pub const Pool = struct {
     free_list: std.ArrayList(*zlink.buffer.PacketBuf) = .empty,
@@ -76,7 +76,7 @@ pub const Pool = struct {
     }
 
     pub fn release(self: *Pool, allocator: std.mem.Allocator, packet: *zlink.buffer.PacketBuf) void {
-        if (self.bytes + packet.buf_len <= @as(usize, config_mod.global.app_owned_packet_max_bytes)) {
+        if (self.bytes + packet.buf_len <= @as(usize, bootstrap.config().app_owned_packet_max_bytes)) {
             self.free_list.append(allocator, packet) catch {
                 allocator.free(packet.buf_addr[0..packet.buf_len]);
                 allocator.destroy(packet);

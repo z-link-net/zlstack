@@ -4,7 +4,7 @@
 //! 表操作复用 ingress_listener_table，runtime 校验复用 ingress_runtime_table。
 
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../core/bootstrap.zig");
 const ingress_cid = @import("ingress_cid.zig");
 const UdpPortReservation = ingress_cid.UdpPortReservation;
 const flow_table = @import("ingress_flow_table.zig");
@@ -29,7 +29,7 @@ pub fn bindListener(self: anytype, listener: ListenerKey, target: AppRuntimeHand
         for (entry.targets[0..entry.targets_count]) |t| {
             if (t.same(target)) return;
         }
-        if (!config_mod.global.so_reuseport) {
+        if (!(self.cfg orelse bootstrap.config()).so_reuseport) {
             return error.AddressInUse;
         }
         if (entry.targets_count >= MAX_REUSEPORT_TARGETS) {

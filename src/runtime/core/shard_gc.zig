@@ -16,7 +16,7 @@
 //! 三层不合并的原因：操作不同 SessionTable、不同调用频率、不同锁保护机制。
 
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("bootstrap.zig");
 const session_mod = @import("../../core/session.zig");
 const SessionTable = session_mod.SessionTable;
 
@@ -77,13 +77,13 @@ pub const ShardGc = struct {
     /// 在 Worker 主驱动循环中平摊执行增量回收
     /// budget: 单轮最大回收槽位数 (通常 <= 32)
     /// 返回实际回收的槽位数
-    pub fn runIncrementalGc(self: *ShardGc, session_table: *SessionTable, budget: u32, now_ns: u64) u32 {
+    pub fn runIncrementalGc(self: *ShardGc, session_table: *SessionTable, budget: u32, now_ns: u64, time_wait_reclaim_timeout_ms: u64) u32 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         var reclaimed: u32 = 0;
         // 短连接与基准测试场景：已标记为 closed 的连接或超时 time_wait 连接
-        const TIME_WAIT_TIMEOUT_NS: u64 = @as(u64, config_mod.global.time_wait_reclaim_timeout_ms) * std.time.ns_per_ms;
+        const TIME_WAIT_TIMEOUT_NS: u64 = time_wait_reclaim_timeout_ms * std.time.ns_per_ms;
 
         while (self.count > 0 and reclaimed < budget) {
             const slot = self.pending_slots[self.head];
@@ -138,12 +138,12 @@ test "ShardGc: FIFO queueing and incremental bounded reclamation" {
     try std.testing.expectEqual(@as(u32, 3), gc.count);
 
     // 增量回收：第一轮 budget = 2
-    const rec1 = gc.runIncrementalGc(&table, 2, 4000);
+    const rec1 = gc.runIncrementalGc(&table, 2, 4000, 1000);
     try std.testing.expectEqual(@as(u32, 2), rec1);
     try std.testing.expectEqual(@as(u32, 1), gc.count);
 
     // 增量回收：第二轮 budget = 2 (剩余 1 个)
-    const rec2 = gc.runIncrementalGc(&table, 2, 4000);
+    const rec2 = gc.runIncrementalGc(&table, 2, 4000, 1000);
     try std.testing.expectEqual(@as(u32, 1), rec2);
     try std.testing.expectEqual(@as(u32, 0), gc.count);
 }

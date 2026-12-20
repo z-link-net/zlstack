@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const runtime = @import("../runtime/core/init.zig");
 const stats_mod = @import("stats.zig");
 const config_mod = @import("../config.zig");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const os_compat = @import("../common/os_compat.zig");
 const writer_mod = @import("mgmt_writer.zig");
 const trace_mod = @import("trace.zig");
@@ -71,7 +72,7 @@ pub fn stop() void {
     t.join();
     // 绝不要仅为 unlink 一个 socket 路径而初始化运行时。若
     // 运行时从未启动，则回退到已加载的全局配置。
-    const path = if (runtime.getOrNull()) |rt| rt.config.mgmt_path else config_mod.global.mgmt_path;
+    const path = if (runtime.getOrNull()) |rt| rt.config.mgmt_path else bootstrap.config().mgmt_path;
     var path_buf: [256:0]u8 = undefined;
     if (path.len < path_buf.len) {
         @memcpy(path_buf[0..path.len], path);
@@ -83,7 +84,7 @@ pub fn stop() void {
 fn runServer() void {
     // 管理面在空闲模式下必须保持可用，因此读取
     // 已加载的全局配置，而不强制初始化运行时。
-    const cfg = config_mod.global;
+    const cfg = bootstrap.config();
 
     const sfd: i32 = os_compat.net.listenUnix(cfg.mgmt_path) catch |err| blk: {
         std.log.err("mgmt_api: failed to listen on {s}: {any}", .{ cfg.mgmt_path, err });
@@ -138,14 +139,14 @@ fn runServer() void {
         }
 
         if (pcount == 0) {
-            os_compat.time.sleepMs(config_mod.global.mgmt_idle_sleep_ms);
+            os_compat.time.sleepMs(bootstrap.config().mgmt_idle_sleep_ms);
             continue;
         }
 
-        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), @intCast(config_mod.global.mgmt_poll_timeout_ms));
+        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), @intCast(bootstrap.config().mgmt_poll_timeout_ms));
 
         const now = os_compat.time.milliTimestamp();
-        if (now - last_export_ms >= config_mod.global.mgmt_export_interval_ms) {
+        if (now - last_export_ms >= bootstrap.config().mgmt_export_interval_ms) {
             if (runtime.getOrNull()) |rt| updateProcFiles(rt);
             last_export_ms = now;
         }
@@ -653,7 +654,7 @@ fn routeShow(writer: anytype, it: anytype, mgmt_rt: ?*runtime.StackRuntime) void
             version_mod.MGMT_SCHEMA,
             std.mem.sliceTo(&uts.release, 0),
             std.os.linux.getpid(),
-            config_mod.global.zero_copy,
+            bootstrap.config().zero_copy,
         }) catch {
             swallowed.note(.mgmt_io);
         };
@@ -1155,9 +1156,9 @@ test "mgmt_server: stop without a management thread preserves an existing socket
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(created));
     _ = std.os.linux.close(@intCast(created));
     defer _ = std.os.linux.unlink(path.ptr);
-    const old_path = config_mod.global.mgmt_path;
-    config_mod.global.mgmt_path = path;
-    defer config_mod.global.mgmt_path = old_path;
+    const old_path = bootstrap.config().mgmt_path;
+    bootstrap.configMut().mgmt_path = path;
+    defer bootstrap.configMut().mgmt_path = old_path;
     stop();
     const reopened = std.os.linux.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(reopened));
@@ -1247,7 +1248,7 @@ test "mgmt_server: sysctl distinguishes runtime tuning from restart-required key
     defer {
         log_mod.setLevel(saved_level);
         config_mod.rtSetTcpMslMs(saved_msl);
-        config_mod.global.rt_max_tcp_conn.store(saved_conn, .release);
+        bootstrap.configMut().rt_max_tcp_conn.store(saved_conn, .release);
     }
 
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);

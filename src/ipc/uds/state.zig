@@ -27,6 +27,35 @@ pub const DELIVERY_ACK_CAPACITY = 8192;
 pub const DeliveryAck = delivery_ack.DeliveryAck;
 const DeliveryAckQueue = delivery_ack.Queue(DELIVERY_ACK_CAPACITY);
 
+/// UDS 全局状态结构体（2026-12-20 收敛：原 11 个模块级变量 → 单一结构体实例）。
+/// 字段保持原名称与类型；状态所有者经 `shared` 访问，外部模块经 `state.shared.<field>`。
+pub const UdsState = struct {
+    /// 固定容量的每 drain-shard App 发布表。TX drain 只需要
+    /// 分配给当前物理 shard 的 App；它不得扫描控制面
+    /// 注册表或在每次 poll 迭代中争用 app_registry.registry.global_apps_lock。
+    /// 条目在 shard 本地锁下发布/移除；消费者在取快照时保留生产者引用，然后在锁外排空。
+    drain_apps: [MAX_SHARDS][MAX_DRAIN_APPS]?*App = [_][MAX_DRAIN_APPS]?*App{[_]?*App{null} ** MAX_DRAIN_APPS} ** MAX_SHARDS,
+    drain_apps_locks: [MAX_SHARDS]app_mod.Mutex = [_]app_mod.Mutex{.{}} ** MAX_SHARDS,
+    delivery_acks: [MAX_SHARDS]DeliveryAckQueue = [_]DeliveryAckQueue{.{}} ** MAX_SHARDS,
+    /// 无 TX eventfd 通知部署的兼容模式。它默认有意关闭；正常 IPC 操作由 eventfd 驱动。
+    ipc_tx_poll_fallback: bool = build_options.ipc_tx_poll_fallback,
+    server_fd: i32 = -1,
+    uds_threads: [UDS_WORKER_COUNT]?std.Thread = [_]?std.Thread{null} ** UDS_WORKER_COUNT,
+    uds_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 每个 worker 一个 fd→app 映射。register_app 时添加，cleanupAppByFd 时移除。
+    /// IPC handler 通过此映射直接查找 app，无需获取 app_registry.registry.global_apps_lock。
+    worker_apps: [UDS_WORKER_COUNT]std.AutoHashMap(i32, *App) = undefined,
+    /// worker 本地的 App 发布表，用于交付/重试扫描。上面的规范 fd
+    /// 映射针对点查优化；这些固定槽避免在每次 UDS worker 唤醒时
+    /// 获取 app_registry.registry.global_apps_lock，同时在发布锁外处理前保留生产者引用。
+    worker_app_slots: [UDS_WORKER_COUNT][MAX_UDS_WORKER_APPS]?*App = [_][MAX_UDS_WORKER_APPS]?*App{[_]?*App{null} ** MAX_UDS_WORKER_APPS} ** UDS_WORKER_COUNT,
+    worker_app_slot_locks: [UDS_WORKER_COUNT]app_mod.Mutex = [_]app_mod.Mutex{.{}} ** UDS_WORKER_COUNT,
+    g_adaptive_poll_wake: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+/// UDS 全局状态唯一实例（原 11 个模块级变量收敛为单一结构体）。
+pub var shared: UdsState = .{};
+
 // ── 重试/唤醒状态组（实现见 retry_wake.zig）──
 pub const RetryTimerState = retry_wake.RetryTimerState;
 pub const initRetryTimers = retry_wake.initRetryTimers;
@@ -53,24 +82,11 @@ pub const TxSchedule = txd.TxSchedule;
 pub const allocateAppId = app_registry.allocateAppId;
 pub const releaseAppId = app_registry.releaseAppId;
 
-/// 固定容量的每 drain-shard App 发布表。TX drain 只需要
-/// 分配给当前物理 shard 的 App；它不得扫描控制面
-/// 注册表或在每次 poll 迭代中争用 app_registry.global_apps_lock。
-///
-/// 条目在 shard 本地锁下发布/移除。消费者在取快照时
-/// 保留生产者引用，然后在锁外排空。
-pub var drain_apps = [_][MAX_DRAIN_APPS]?*App{[_]?*App{null} ** MAX_DRAIN_APPS} ** MAX_SHARDS;
-pub var drain_apps_locks = [_]app_mod.Mutex{.{}} ** MAX_SHARDS;
-
 // ── 连接槽与 TX eventfd/epoll 表见 state_conn.zig（ConnSlot 随表迁移）──
 
-var delivery_acks = [_]DeliveryAckQueue{.{}} ** MAX_SHARDS;
 // ── TX 派发/调度逻辑见 tx_schedule.zig（入队/出队/唤醒）──
 pub const txScheduleLockFor = ts.txScheduleLockFor;
 /// 惰性 prune 标记见 tx_dispatch.zig 的 tx_schedule_dirty。
-/// 无 TX eventfd 通知部署的兼容模式。它
-/// 默认有意关闭；正常 IPC 操作由 eventfd 驱动。
-pub var ipc_tx_poll_fallback: bool = build_options.ipc_tx_poll_fallback;
 
 // ============================================================================
 // 交付路径 flush 统计（阶段二）
@@ -91,7 +107,7 @@ pub var ipc_tx_poll_fallback: bool = build_options.ipc_tx_poll_fallback;
 
 pub fn publishUdpArpDeadline(shard: u16, deadline: u64) void {
     if (shard >= MAX_SHARDS) return;
-    const value = &sched.udp_arp_retry_deadline[shard];
+    const value = &sched.flags.udp_arp_retry_deadline[shard];
     var previous = value.load(.acquire);
     while (deadline < previous) {
         if (value.cmpxchgWeak(previous, deadline, .acq_rel, .acquire)) |actual| {
@@ -102,7 +118,7 @@ pub fn publishUdpArpDeadline(shard: u16, deadline: u64) void {
 
 pub fn capUdpArpPollTimeout(shard: u16, timeout_ms: i32, now_ns: u64) i32 {
     if (timeout_ms <= 0 or shard >= MAX_SHARDS) return timeout_ms;
-    const deadline = sched.udp_arp_retry_deadline[shard].load(.acquire);
+    const deadline = sched.flags.udp_arp_retry_deadline[shard].load(.acquire);
     if (deadline == std.math.maxInt(u64)) return timeout_ms;
     if (deadline <= now_ns) return 0;
     const remaining = deadline - now_ns;
@@ -112,8 +128,8 @@ pub fn capUdpArpPollTimeout(shard: u16, timeout_ms: i32, now_ns: u64) i32 {
 
 pub fn setShardSleeping(shard_idx: usize, sleeping: bool) void {
     if (shard_idx >= MAX_SHARDS) return;
-    sched.shard_sleeping[shard_idx].store(sleeping, .seq_cst);
-    if (!sleeping) sched.shard_wake_pending[shard_idx].store(false, .release);
+    sched.flags.shard_sleeping[shard_idx].store(sleeping, .seq_cst);
+    if (!sleeping) sched.flags.shard_wake_pending[shard_idx].store(false, .release);
 }
 
 pub const wakeAllTxDispatch = ts.wakeAllTxDispatch;
@@ -123,7 +139,7 @@ pub const wakeShard = ts.wakeShard;
 
 // ── 锁竞争诊断统计 ──
 // 目的：区分"lock 很多"和"lock 竞争"——无竞争的 lock 开销极小（p50=0us 已证明）
-// app_registry.global_apps_lock 统计：在 drainTxTraffic 中采样测量
+// app_registry.registry.global_apps_lock 统计：在 drainTxTraffic 中采样测量
 // per-drain-shard publication lock 统计：同样只在采样轮测量
 // drainTxTraffic empty/nonempty 统计：区分"空调用"和"有效调用"
 
@@ -150,10 +166,6 @@ pub fn workerForClientFd(fd: i32) u16 {
     return 0;
 }
 
-pub var server_fd: i32 = -1;
-pub var uds_threads: [UDS_WORKER_COUNT]?std.Thread = [_]?std.Thread{null} ** UDS_WORKER_COUNT;
-pub var uds_running = std.atomic.Value(bool).init(false);
-
 // ── P1: UDS Worker 并行化（跨 worker 分片 IPC 消息处理）──
 // worker epoll / accept 唤醒 eventfd / 待处理客户端 fd 队列见 worker_tables.zig。
 
@@ -163,32 +175,20 @@ pub var uds_running = std.atomic.Value(bool).init(false);
 
 // ── P2: eventfd 池化见 eventfd_pool.zig（含 eventfd_pools 存储与单测）──
 
-// ── P2: fd→app 直接映射（替代 findAppByFd 的 O(n) 扫描 + app_registry.global_apps_lock）──
-/// 每个 worker 一个 fd→app 映射。register_app 时添加，cleanupAppByFd 时移除。
-/// IPC handler 通过此映射直接查找 app，无需获取 app_registry.global_apps_lock。
-pub var worker_apps: [UDS_WORKER_COUNT]std.AutoHashMap(i32, *App) = undefined;
-
-/// worker 本地的 App 发布表，用于交付/重试扫描。上面的规范 fd
-/// 映射针对点查优化；这些固定槽避免在每次 UDS worker 唤醒时
-/// 获取 app_registry.global_apps_lock，同时在发布锁外处理前
-/// 保留生产者引用。
-pub var worker_app_slots = [_][MAX_UDS_WORKER_APPS]?*App{
-    [_]?*App{null} ** MAX_UDS_WORKER_APPS,
-} ** UDS_WORKER_COUNT;
-pub var worker_app_slot_locks = [_]app_mod.Mutex{.{}} ** UDS_WORKER_COUNT;
+// ── P2: fd→app 直接映射（替代 findAppByFd 的 O(n) 扫描 + app_registry.registry.global_apps_lock）──
 
 /// 快速查找 fd 所属的 app（无锁，仅访问当前 worker 的映射）。
 pub fn findAppByFdOnWorker(worker_id: u16, fd: i32) ?*App {
     if (worker_id >= UDS_WORKER_COUNT) return null;
-    const entry = worker_apps[worker_id].get(fd) orelse return null;
+    const entry = shared.worker_apps[worker_id].get(fd) orelse return null;
     return entry;
 }
 
 /// 保护“查找→保留”窗口，防止异步 App 移除。
 pub fn retainAppByFdOnWorker(worker_id: u16, fd: i32) ?*App {
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    for (app_registry.global_apps.items) |app| {
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.socket_fd != fd or app.uds_worker_id != worker_id) continue;
         if (!app.retainProducer()) return null;
         return app;
@@ -196,25 +196,25 @@ pub fn retainAppByFdOnWorker(worker_id: u16, fd: i32) ?*App {
     return null;
 }
 
-/// 注册 app 到对应 worker 的 fd→app 映射。调用方需持有 app_registry.global_apps_lock。
+/// 注册 app 到对应 worker 的 fd→app 映射。调用方需持有 app_registry.registry.global_apps_lock。
 pub fn addAppToWorker(fd: i32, app: *App) !void {
     const worker_id = workerForClientFd(fd);
     if (worker_id >= UDS_WORKER_COUNT) return error.InvalidWorker;
-    if (worker_apps[worker_id].get(fd)) |existing| {
+    if (shared.worker_apps[worker_id].get(fd)) |existing| {
         if (existing != app) return error.FdAlreadyRegistered;
         return;
     }
-    try worker_apps[worker_id].put(fd, app);
-    worker_app_slot_locks[worker_id].lock();
+    try shared.worker_apps[worker_id].put(fd, app);
+    shared.worker_app_slot_locks[worker_id].lock();
     var published = false;
-    for (worker_app_slots[worker_id]) |entry| {
+    for (shared.worker_app_slots[worker_id]) |entry| {
         if (entry == app) {
             published = true;
             break;
         }
     }
     if (!published) {
-        for (&worker_app_slots[worker_id]) |*entry| {
+        for (&shared.worker_app_slots[worker_id]) |*entry| {
             if (entry.* == null) {
                 entry.* = app;
                 published = true;
@@ -222,28 +222,28 @@ pub fn addAppToWorker(fd: i32, app: *App) !void {
             }
         }
     }
-    worker_app_slot_locks[worker_id].unlock();
+    shared.worker_app_slot_locks[worker_id].unlock();
     if (!published) {
-        _ = worker_apps[worker_id].remove(fd);
+        _ = shared.worker_apps[worker_id].remove(fd);
         return error.WorkerAppCapacityExceeded;
     }
 }
 
-/// 从对应 worker 的 fd→app 映射中移除。调用方需持有 app_registry.global_apps_lock。
+/// 从对应 worker 的 fd→app 映射中移除。调用方需持有 app_registry.registry.global_apps_lock。
 pub fn removeAppFromWorker(fd: i32) void {
     const worker_id = workerForClientFd(fd);
     if (worker_id >= UDS_WORKER_COUNT) return;
-    const app = worker_apps[worker_id].get(fd);
-    _ = worker_apps[worker_id].remove(fd);
+    const app = shared.worker_apps[worker_id].get(fd);
+    _ = shared.worker_apps[worker_id].remove(fd);
     if (app) |target| {
-        worker_app_slot_locks[worker_id].lock();
-        for (&worker_app_slots[worker_id]) |*entry| {
+        shared.worker_app_slot_locks[worker_id].lock();
+        for (&shared.worker_app_slots[worker_id]) |*entry| {
             if (entry.* == target) {
                 entry.* = null;
                 break;
             }
         }
-        worker_app_slot_locks[worker_id].unlock();
+        shared.worker_app_slot_locks[worker_id].unlock();
     }
 }
 
@@ -251,10 +251,10 @@ pub fn removeAppFromWorker(fd: i32) void {
 /// 返回的生产者引用必须由调用方释放。
 pub fn retainWorkerApps(worker_id: u16, out: []*App) usize {
     if (worker_id >= UDS_WORKER_COUNT) return 0;
-    worker_app_slot_locks[worker_id].lock();
-    defer worker_app_slot_locks[worker_id].unlock();
+    shared.worker_app_slot_locks[worker_id].lock();
+    defer shared.worker_app_slot_locks[worker_id].unlock();
     var count: usize = 0;
-    for (worker_app_slots[worker_id]) |entry| {
+    for (shared.worker_app_slots[worker_id]) |entry| {
         if (count >= out.len) break;
         const app = entry orelse continue;
         if (app.retainProducer()) {
@@ -287,7 +287,7 @@ fn addReadyFdToEpoll(epoll_fd: i32, fd: i32) !void {
 
 pub fn initTxDispatches() !void {
     errdefer deinitTxDispatches();
-    for (&txd.tx_dispatches) |*dispatch| {
+    for (&txd.tables.tx_dispatches) |*dispatch| {
         if (dispatch.ready_efd != -1) continue;
         dispatch.* = .{};
         dispatch.ready_efd = try createEventFd();
@@ -300,66 +300,66 @@ pub fn initTxDispatches() !void {
 }
 
 pub fn deinitTxDispatches() void {
-    for (&txd.tx_dispatches) |*dispatch| {
+    for (&txd.tables.tx_dispatches) |*dispatch| {
         if (dispatch.ready_epoll_fd != -1) _ = std.os.linux.close(dispatch.ready_epoll_fd);
         if (dispatch.ready_efd != -1) _ = std.os.linux.close(dispatch.ready_efd);
         if (dispatch.space_efd != -1) _ = std.os.linux.close(dispatch.space_efd);
         dispatch.* = .{};
     }
     for (0..MAX_APPS) |i| {
-        txd.tx_schedule_locks[i].lock();
-        txd.tx_schedule_locks[i].unlock();
+        txd.tables.tx_schedule_locks[i].lock();
+        txd.tables.tx_schedule_locks[i].unlock();
     }
-    txd.tx_schedules = [_]TxSchedule{.{}} ** MAX_APPS;
-    state_obs.tx_fallback_poll_drains.store(0, .release);
-    state_obs.terminal_tx_drop.store(0, .release);
-    state_obs.tx_dispatch_descriptors.store(0, .release);
-    state_obs.eventfd_write_count.store(0, .release);
-    state_obs.queue_full_count.store(0, .release);
-    for (&state_obs.tx_dispatch_per_shard) |*c| c.store(0, .release);
-    for (&state_obs.wake_per_shard) |*c| c.store(0, .release);
-    state_obs.tx_flush_calls.store(0, .release);
-    state_obs.tx_flush_dispatched.store(0, .release);
-    state_obs.drain_apps_lock_calls.store(0, .release);
-    state_obs.drain_apps_lock_wait_ns.store(0, .release);
-    for (&state_obs.drain_tx_per_shard) |*c| c.store(0, .release);
-    for (&sched.tx_work_pending) |*f| f.store(false, .release);
-    for (&sched.udp_arp_retry_deadline) |*f| f.store(std.math.maxInt(u64), .release);
-    for (&sched.tx_dispatch_has_work) |*f| f.store(false, .release);
-    for (&sched.shard_sleeping) |*f| f.store(false, .release);
-    for (&sched.shard_wake_pending) |*f| f.store(false, .release);
+    txd.tables.tx_schedules = [_]TxSchedule{.{}} ** MAX_APPS;
+    state_obs.counters.tx_fallback_poll_drains.store(0, .release);
+    state_obs.counters.terminal_tx_drop.store(0, .release);
+    state_obs.counters.tx_dispatch_descriptors.store(0, .release);
+    state_obs.counters.eventfd_write_count.store(0, .release);
+    state_obs.counters.queue_full_count.store(0, .release);
+    for (&state_obs.counters.tx_dispatch_per_shard) |*c| c.store(0, .release);
+    for (&state_obs.counters.wake_per_shard) |*c| c.store(0, .release);
+    state_obs.counters.tx_flush_calls.store(0, .release);
+    state_obs.counters.tx_flush_dispatched.store(0, .release);
+    state_obs.counters.drain_apps_lock_calls.store(0, .release);
+    state_obs.counters.drain_apps_lock_wait_ns.store(0, .release);
+    for (&state_obs.counters.drain_tx_per_shard) |*c| c.store(0, .release);
+    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.udp_arp_retry_deadline) |*f| f.store(std.math.maxInt(u64), .release);
+    for (&sched.flags.tx_dispatch_has_work) |*f| f.store(false, .release);
+    for (&sched.flags.shard_sleeping) |*f| f.store(false, .release);
+    for (&sched.flags.shard_wake_pending) |*f| f.store(false, .release);
     for (0..UDS_WORKER_COUNT) |i| {
-        if (retry_wake.delivery_wake_fds[i] != -1) {
-            _ = std.os.linux.close(retry_wake.delivery_wake_fds[i]);
-            retry_wake.delivery_wake_fds[i] = -1;
+        if (retry_wake.shared.delivery_wake_fds[i] != -1) {
+            _ = std.os.linux.close(retry_wake.shared.delivery_wake_fds[i]);
+            retry_wake.shared.delivery_wake_fds[i] = -1;
         }
-        retry_wake.delivery_wake_pending[i].store(false, .release);
+        retry_wake.shared.delivery_wake_pending[i].store(false, .release);
     }
-    retry_wake.global_retry_wake_pending.store(false, .release);
-    state_obs.retry_delivery_queue_full.store(0, .release);
-    state_obs.retry_delivery_alloc_fail.store(0, .release);
-    state_obs.retry_delivery_no_pending.store(0, .release);
-    state_obs.retry_delivery_stale_conn.store(0, .release);
-    state_obs.retry_delivery_ok.store(0, .release);
-    state_obs.retry_delivery_stale_no_app.store(0, .release);
-    state_obs.retry_delivery_stale_stopping.store(0, .release);
-    state_obs.retry_delivery_stale_retain.store(0, .release);
-    state_obs.retry_delivery_stale_efd.store(0, .release);
-    state_obs.retry_delivery_stale_removed.store(0, .release);
-    state_obs.route_fallback_count.store(0, .release);
-    state_obs.tx_dispatch_wouldblock.store(0, .release);
-    state_obs.tx_dispatch_sent_zero.store(0, .release);
-    state_obs.tx_dispatch_partial_send.store(0, .release);
-    state_obs.direct_delivery_attempt.store(0, .release);
-    state_obs.direct_delivery_success.store(0, .release);
-    state_obs.direct_delivery_fallback_ring_full.store(0, .release);
-    state_obs.direct_delivery_fallback_dead_efd.store(0, .release);
-    state_obs.control_delivery_connected.store(0, .release);
-    state_obs.control_delivery_send_ready.store(0, .release);
-    state_obs.control_delivery_terminal.store(0, .release);
-    state_obs.tx_dispatch_requeue_full.store(0, .release);
-    ipc_tx_poll_fallback = build_options.ipc_tx_poll_fallback;
-    delivery_acks = [_]DeliveryAckQueue{.{}} ** MAX_SHARDS;
+    retry_wake.shared.global_retry_wake_pending.store(false, .release);
+    state_obs.counters.retry_delivery_queue_full.store(0, .release);
+    state_obs.counters.retry_delivery_alloc_fail.store(0, .release);
+    state_obs.counters.retry_delivery_no_pending.store(0, .release);
+    state_obs.counters.retry_delivery_stale_conn.store(0, .release);
+    state_obs.counters.retry_delivery_ok.store(0, .release);
+    state_obs.counters.retry_delivery_stale_no_app.store(0, .release);
+    state_obs.counters.retry_delivery_stale_stopping.store(0, .release);
+    state_obs.counters.retry_delivery_stale_retain.store(0, .release);
+    state_obs.counters.retry_delivery_stale_efd.store(0, .release);
+    state_obs.counters.retry_delivery_stale_removed.store(0, .release);
+    state_obs.counters.route_fallback_count.store(0, .release);
+    state_obs.counters.tx_dispatch_wouldblock.store(0, .release);
+    state_obs.counters.tx_dispatch_sent_zero.store(0, .release);
+    state_obs.counters.tx_dispatch_partial_send.store(0, .release);
+    state_obs.counters.direct_delivery_attempt.store(0, .release);
+    state_obs.counters.direct_delivery_success.store(0, .release);
+    state_obs.counters.direct_delivery_fallback_ring_full.store(0, .release);
+    state_obs.counters.direct_delivery_fallback_dead_efd.store(0, .release);
+    state_obs.counters.control_delivery_connected.store(0, .release);
+    state_obs.counters.control_delivery_send_ready.store(0, .release);
+    state_obs.counters.control_delivery_terminal.store(0, .release);
+    state_obs.counters.tx_dispatch_requeue_full.store(0, .release);
+    shared.ipc_tx_poll_fallback = build_options.ipc_tx_poll_fallback;
+    shared.delivery_acks = [_]DeliveryAckQueue{.{}} ** MAX_SHARDS;
 }
 
 /// B0：push 失败分类计数——lock_contended 与 ring_full 分离。
@@ -367,36 +367,36 @@ pub fn deinitTxDispatches() void {
 /// 无法区分 push_lock 争用（CPU 自旋烧）与环满（背压）。UDS 冲刷与 IO worker 直写共用此分类。
 pub fn recordDeliveryPushFailure(is_lock_contended: bool) void {
     if (is_lock_contended) {
-        _ = state_obs.delivery_flush_lock_contended.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.delivery_flush_lock_contended.fetchAdd(1, .monotonic);
     } else {
-        _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
     }
 }
 
 test "state: recordDeliveryPushFailure separates lock_contended from ring_full (B0)" {
-    state_obs.delivery_flush_lock_contended.store(0, .release);
-    state_obs.delivery_flush_shm_full.store(0, .release);
+    state_obs.counters.delivery_flush_lock_contended.store(0, .release);
+    state_obs.counters.delivery_flush_shm_full.store(0, .release);
     recordDeliveryPushFailure(true);
-    try std.testing.expectEqual(@as(u64, 1), state_obs.delivery_flush_lock_contended.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 0), state_obs.delivery_flush_shm_full.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), state_obs.counters.delivery_flush_lock_contended.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), state_obs.counters.delivery_flush_shm_full.load(.monotonic));
     recordDeliveryPushFailure(false);
-    try std.testing.expectEqual(@as(u64, 1), state_obs.delivery_flush_lock_contended.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), state_obs.delivery_flush_shm_full.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), state_obs.counters.delivery_flush_lock_contended.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), state_obs.counters.delivery_flush_shm_full.load(.monotonic));
     recordDeliveryPushFailure(false);
-    try std.testing.expectEqual(@as(u64, 1), state_obs.delivery_flush_lock_contended.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 2), state_obs.delivery_flush_shm_full.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), state_obs.counters.delivery_flush_lock_contended.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 2), state_obs.counters.delivery_flush_shm_full.load(.monotonic));
 }
 
 pub fn addDrainApp(app: *App) !void {
     const shard = app.drain_shard;
     if (shard >= MAX_SHARDS) return error.InvalidDrainShard;
-    const lock = &drain_apps_locks[shard];
+    const lock = &shared.drain_apps_locks[shard];
     lock.lock();
     defer lock.unlock();
-    for (drain_apps[shard]) |entry| {
+    for (shared.drain_apps[shard]) |entry| {
         if (entry == app) return;
     }
-    for (&drain_apps[shard]) |*entry| {
+    for (&shared.drain_apps[shard]) |*entry| {
         if (entry.* == null) {
             entry.* = app;
             return;
@@ -408,10 +408,10 @@ pub fn addDrainApp(app: *App) !void {
 pub fn removeDrainApp(app: *App) void {
     const shard = app.drain_shard;
     if (shard >= MAX_SHARDS) return;
-    const lock = &drain_apps_locks[shard];
+    const lock = &shared.drain_apps_locks[shard];
     lock.lock();
     defer lock.unlock();
-    for (&drain_apps[shard]) |*entry| {
+    for (&shared.drain_apps[shard]) |*entry| {
         if (entry.* == app) {
             entry.* = null;
             return;
@@ -419,15 +419,15 @@ pub fn removeDrainApp(app: *App) void {
     }
 }
 
-/// 为一个 TX drain shard 保留活跃 App，且不触碰 app_registry.global_apps_lock。
+/// 为一个 TX drain shard 保留活跃 App，且不触碰 app_registry.registry.global_apps_lock。
 /// 调用方为每个返回条目持有一个生产者引用。
 pub fn retainDrainApps(shard: u16, out: []*App) usize {
     if (shard >= MAX_SHARDS) return 0;
-    const lock = &drain_apps_locks[shard];
+    const lock = &shared.drain_apps_locks[shard];
     lock.lock();
     defer lock.unlock();
     var count: usize = 0;
-    for (drain_apps[shard]) |entry| {
+    for (shared.drain_apps[shard]) |entry| {
         if (count >= out.len) break;
         const app = entry orelse continue;
         if (app.retainProducer()) {
@@ -440,9 +440,9 @@ pub fn retainDrainApps(shard: u16, out: []*App) usize {
 
 pub fn clearDrainApps() void {
     for (0..MAX_SHARDS) |shard| {
-        drain_apps_locks[shard].lock();
-        drain_apps[shard] = [_]?*App{null} ** MAX_DRAIN_APPS;
-        drain_apps_locks[shard].unlock();
+        shared.drain_apps_locks[shard].lock();
+        shared.drain_apps[shard] = [_]?*App{null} ** MAX_DRAIN_APPS;
+        shared.drain_apps_locks[shard].unlock();
     }
 }
 
@@ -485,18 +485,18 @@ test "state: per-shard drain App registry snapshots and removes without global r
 /// 发布/唤醒结果返回给连接所属 shard。
 pub fn tryEnqueueDeliveryAck(shard_idx: u16, ack: DeliveryAck) bool {
     if (shard_idx >= MAX_SHARDS) return false;
-    return delivery_acks[shard_idx].tryPush(ack);
+    return shared.delivery_acks[shard_idx].tryPush(ack);
 }
 
 pub fn dequeueDeliveryAck(shard_idx: u16) ?DeliveryAck {
     if (shard_idx >= MAX_SHARDS) return null;
-    return delivery_acks[shard_idx].pop();
+    return shared.delivery_acks[shard_idx].pop();
 }
 
 pub fn hasDeliveryAcks(shard_idx: u16) bool {
     if (shard_idx >= MAX_SHARDS) return false;
     // 快路径的无锁 count 读取：过期的 0 可以接受（下一轮迭代重试）
-    return @atomicLoad(usize, &delivery_acks[shard_idx].count, .acquire) > 0;
+    return @atomicLoad(usize, &shared.delivery_acks[shard_idx].count, .acquire) > 0;
 }
 
 /// 拆除在生产停止后排他地拥有已停止的 App。已入队的数据描述符
@@ -521,14 +521,14 @@ pub fn releaseUndeliveredAppEvents(app: *App) void {
 }
 
 pub fn closeTxEpollDuplicates() void {
-    for (&conn.conn_tx_epoll_fds, 0..) |*fds, shard_idx| {
+    for (&conn.tables.conn_tx_epoll_fds, 0..) |*fds, shard_idx| {
         for (fds, 0..) |*fd, local_id| {
             if (fd.* != -1) _ = std.os.linux.close(fd.*);
             fd.* = -1;
-            conn.conn_tx_epoll_registered[shard_idx][local_id] = false;
+            conn.tables.conn_tx_epoll_registered[shard_idx][local_id] = false;
         }
     }
-    var app_it = conn.app_tx_epoll_fd_slots.iterator();
+    var app_it = conn.tables.app_tx_epoll_fd_slots.iterator();
     while (app_it.next()) |entry| {
         _ = std.os.linux.close(entry.key_ptr.*);
     }
@@ -536,22 +536,22 @@ pub fn closeTxEpollDuplicates() void {
     // 守护进程单次 start/stop 时二者等价；库嵌入/进程内反复重启场景下，
     // 保留容量会在每次 stop 后残留 peak-capacity 的分配。deinit 后紧跟 init
     // 使 map 保持“空但有效”，后续 start() 无需重新初始化即可安全使用。
-    conn.app_tx_epoll_fd_slots.deinit();
-    conn.app_tx_epoll_fd_slots = @TypeOf(conn.app_tx_epoll_fd_slots).init(std.heap.c_allocator);
-    conn.app_tx_epoll_source_slots.deinit();
-    conn.app_tx_epoll_source_slots = @TypeOf(conn.app_tx_epoll_source_slots).init(std.heap.c_allocator);
-    conn.tx_epoll_fd_slots.deinit();
-    conn.tx_epoll_fd_slots = @TypeOf(conn.tx_epoll_fd_slots).init(std.heap.c_allocator);
-    conn.tx_epoll_registry_dirty.store(false, .release);
+    conn.tables.app_tx_epoll_fd_slots.deinit();
+    conn.tables.app_tx_epoll_fd_slots = @TypeOf(conn.tables.app_tx_epoll_fd_slots).init(std.heap.c_allocator);
+    conn.tables.app_tx_epoll_source_slots.deinit();
+    conn.tables.app_tx_epoll_source_slots = @TypeOf(conn.tables.app_tx_epoll_source_slots).init(std.heap.c_allocator);
+    conn.tables.tx_epoll_fd_slots.deinit();
+    conn.tables.tx_epoll_fd_slots = @TypeOf(conn.tables.tx_epoll_fd_slots).init(std.heap.c_allocator);
+    conn.tables.tx_epoll_registry_dirty.store(false, .release);
 }
 
 pub fn markTxEpollRegistryDirty() void {
-    conn.tx_epoll_registry_dirty.store(true, .release);
-    retry_wake.signalEventFd(retry_wake.retry_wake_fd, "tx_epoll dirty wake");
+    conn.tables.tx_epoll_registry_dirty.store(true, .release);
+    retry_wake.signalEventFd(retry_wake.shared.retry_wake_fd, "tx_epoll dirty wake");
 }
 
 pub fn takeTxEpollRegistryDirty() bool {
-    return conn.tx_epoll_registry_dirty.swap(false, .acq_rel);
+    return conn.tables.tx_epoll_registry_dirty.swap(false, .acq_rel);
 }
 
 // writeEventFd / drainEventFd 见 tx_schedule.zig。
@@ -573,13 +573,11 @@ pub fn writeRxEfd(item: app_mod.DeliveryItem) RxEfdWriteResult {
     }
 }
 
-pub var g_adaptive_poll_wake: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-
 pub fn initAdaptivePollWake() void {
     if (std.c.getenv("ZLSTACK_ADAPTIVE_POLL_WAKE")) |val| {
         const span = std.mem.span(val);
         if (std.mem.eql(u8, span, "1") or std.mem.eql(u8, span, "true")) {
-            g_adaptive_poll_wake.store(true, .release);
+            shared.g_adaptive_poll_wake.store(true, .release);
             std.log.info("[IPC] Adaptive poll wake enabled (0-syscall eventfd skip active)", .{});
         }
     }
@@ -593,7 +591,7 @@ pub fn initAdaptivePollWake() void {
 /// 多 worker 共享 pool 时计数语义保证：只要有任意 worker 睡眠（计数>0），
 /// 严格写 eventfd 唤醒，绝不遗漏。
 pub fn appIsAwake(app: *App) bool {
-    if (!g_adaptive_poll_wake.load(.acquire)) return false;
+    if (!shared.g_adaptive_poll_wake.load(.acquire)) return false;
     return app.shm_pool.header.app_sleeping_count.load(.acquire) == 0;
 }
 
@@ -615,14 +613,14 @@ pub const setAppTxScheduled = ts.setAppTxScheduled;
 /// 在控制面清理后调用。对活跃 app 列表做指针比较即使
 /// App 已释放也安全；不会解引用过期指针。
 pub fn pruneStoppedTxSchedules() void {
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    for (0..MAX_APPS) |i| txd.tx_schedule_locks[i].lock();
-    defer for (0..MAX_APPS) |i| txd.tx_schedule_locks[i].unlock();
-    for (&txd.tx_schedules) |*schedule| {
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    for (0..MAX_APPS) |i| txd.tables.tx_schedule_locks[i].lock();
+    defer for (0..MAX_APPS) |i| txd.tables.tx_schedule_locks[i].unlock();
+    for (&txd.tables.tx_schedules) |*schedule| {
         const app = schedule.app orelse continue;
         var is_live = false;
-        for (app_registry.global_apps.items) |live_app| {
+        for (app_registry.registry.global_apps.items) |live_app| {
             if (live_app == app) {
                 is_live = true;
                 break;
@@ -647,7 +645,7 @@ test "state: TX schedule slots are isolated across concurrent app IDs and reusab
             for (0..1000) |_| {
                 const lock = txScheduleLockFor(app);
                 lock.lock();
-                const schedule = scheduleForLocked(app, true) orelse unreachable; // unreachable-proof: app_id 1..MAX_APPS are consecutive, so each test thread maps to a distinct txd.tx_schedules slot
+                const schedule = scheduleForLocked(app, true) orelse unreachable; // unreachable-proof: app_id 1..MAX_APPS are consecutive, so each test thread maps to a distinct txd.tables.tx_schedules slot
                 schedule.scheduled = true;
                 lock.unlock();
             }
@@ -695,26 +693,26 @@ test "state: noteAppTxReady wakes only the app drain shard" {
         app.delivery_queue.deinit(std.testing.allocator);
         app.listeners.deinit();
     }
-    defer deinitTxDispatches(); // 复位 txd.tx_schedules / sched.tx_work_pending / counters
+    defer deinitTxDispatches(); // 复位 txd.tables.tx_schedules / sched.flags.tx_work_pending / counters
 
-    for (&sched.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
     noteAppTxReady(&app);
     // 只设置 app.drain_shard 的唤醒标志，其他 shard 不被污染
-    try std.testing.expect(sched.tx_work_pending[2].load(.acquire));
-    try std.testing.expect(!sched.tx_work_pending[0].load(.acquire));
-    try std.testing.expect(!sched.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
+    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
+    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
     // 合并语义：重复通知保持 flag 与 scheduled 状态
     noteAppTxReady(&app);
-    try std.testing.expect(sched.tx_work_pending[2].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
 
     // 消费者在扫描前取走旧通知。扫描期间的新生产者
     // 通知必须同时保留调度与位就绪。
-    try std.testing.expect(sched.tx_work_pending[2].swap(false, .acq_rel));
+    try std.testing.expect(sched.flags.tx_work_pending[2].swap(false, .acq_rel));
     try std.testing.expect(takeTxSchedule(&app, false) != null);
     noteAppTxReady(&app);
-    try std.testing.expect(sched.tx_work_pending[2].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
 }
 
@@ -738,16 +736,16 @@ test "state: setAppTxScheduled routes wake to the app drain shard" {
     }
     defer deinitTxDispatches();
 
-    for (&sched.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
     // 生产路径先经 noteAppTxReady 创建 schedule 条目
     noteAppTxReady(&app);
-    for (&sched.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
     setAppTxScheduled(&app, true);
-    try std.testing.expect(sched.tx_work_pending[3].load(.acquire));
-    try std.testing.expect(!sched.tx_work_pending[0].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[3].load(.acquire));
+    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
     // pending_head 恢复路径同样路由到 drain shard
     setAppPendingTxHead(&app, .{ .app = &app, .desc = .{ .conn_id = 0, .buf_index = 1, .offset = 0, .len = 0, .flags = 0 } });
-    try std.testing.expect(sched.tx_work_pending[3].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[3].load(.acquire));
     try std.testing.expect(appPendingTxHead(&app) != null);
 }
 
@@ -757,21 +755,21 @@ test "state: retained app lookup respects owner and stopping barrier" {
     app.uds_worker_id = 2;
     app.producer_refs = std.atomic.Value(u32).init(0);
     app.stopping = std.atomic.Value(bool).init(false);
-    app_registry.global_apps_lock.lock();
-    app_registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
-        app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    app_registry.registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
-        app_registry.global_apps_lock.lock();
-        for (app_registry.global_apps.items, 0..) |entry, index| {
+        app_registry.registry.global_apps_lock.lock();
+        for (app_registry.registry.global_apps.items, 0..) |entry, index| {
             if (entry == &app) {
-                _ = app_registry.global_apps.swapRemove(index);
+                _ = app_registry.registry.global_apps.swapRemove(index);
                 break;
             }
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     }
     try std.testing.expect(retainAppByFdOnWorker(1, app.socket_fd) == null);
     const retained = retainAppByFdOnWorker(2, app.socket_fd) orelse return error.TestUnexpectedResult;

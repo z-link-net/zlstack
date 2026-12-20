@@ -10,6 +10,7 @@
 // 这些函数接收 *AppRuntimeWorker 参数（与 physical_rx_reclaim.zig 相同模式），
 // app_runtime_worker.zig 的同名方法变为薄委托。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const builtin = @import("builtin");
 const zlink = @import("zlink");
 const config = @import("../../config.zig");
@@ -593,7 +594,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
 ///
 /// 回调从 TX completion 触发，没有 `TxEgress` 实例可读 `self.cfg`；因此在
 /// 安装回调时快照进程静态的 AF_XDP queue 基址/数量，避免热路径直接读
-/// `config.global`。基址与数量在配置冻结后不再变化；用原子读写以消除
+/// `bootstrap.config()`。基址与数量在配置冻结后不再变化；用原子读写以消除
 /// 多 worker 写入与 completion 线程读取之间的数据竞争。
 var lend_queue_base = std.atomic.Value(u32).init(0);
 var lend_queue_count = std.atomic.Value(u32).init(0);

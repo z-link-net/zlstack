@@ -4,10 +4,10 @@
 //! 由 zig_api.zig re-export 以保持 ABI 表面不变。
 
 const std = @import("std");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const runtime = @import("../runtime/core/init.zig");
 const pipeline = @import("../observability/pipeline_counters.zig");
 const zlink = @import("../adapter/zlink_types.zig");
-const config_mod = @import("../config.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const swallowed = @import("../common/swallowed.zig");
 const zig_api_socket = @import("zig_api_socket.zig");
@@ -199,7 +199,7 @@ test "zig_api: lent batch context retains and releases direct ingress ownership"
     const context_mod = @import("../runtime/app/app_context.zig");
     const app_runtime = @import("../runtime/app/app_runtime.zig");
     const identity = @import("../runtime/app/app_handle.zig");
-    var cfg = config_mod.global;
+    var cfg = bootstrap.config().*;
     cfg.backend = .tap;
     const handle = try identity.AppRuntimeHandle.init(context_mod.AppStackManager.RUNTIME_ID_BASE + 25, 1);
     const stack = try app_runtime.AppRuntime.createWithHandle(std.testing.allocator, 725, handle, cfg);

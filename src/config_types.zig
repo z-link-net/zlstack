@@ -99,8 +99,6 @@ pub const Config = struct {
     pcap: bool = false,
     /// 使用的网络后端。
     backend: BackendKind = if (builtin.is_test) .tap else .af_xdp,
-    /// AF_XDP 模拟或指定绑定使用的本地端口。
-    af_xdp_port: ?u16 = null,
     /// 诊断输出文件路径。
     diag_path: ?[]const u8 = obs_config.DEFAULT_DIAG_PATH,
     /// AF_XDP 启动失败原因落盘路径；null 时回退环境变量/内置默认。
@@ -181,12 +179,6 @@ pub const Config = struct {
     typed_tx_descriptor: bool = true,
     /// 处理工作线程总数（第 2 层），0 表示自动。
     processing_workers: u16 = 0,
-    /// 自适应阈值：低负载 QPS（低于此值直接处理）。
-    adaptive_low_load_qps: u32 = 10000,
-    /// 自适应阈值：高负载 QPS（高于此值启用分发）。
-    adaptive_high_load_qps: u32 = 50000,
-    /// 自适应采样间隔（毫秒）。
-    adaptive_sample_interval_ms: u32 = 100,
     /// 显式启用新流的压力感知放置。即使启用，
     /// 能力/健康门禁仍然强制生效。
     /// 已有流永不迁移。
@@ -244,7 +236,6 @@ pub const Config = struct {
     explicit_iface_mac: bool = false,
     explicit_iface_mtu: bool = false,
     explicit_iface_gateway: bool = false,
-    explicit_iface_ipv6: bool = false,
     /// zlink 引擎中的乱序报文处理模式。
     ooo_mode: @import("zlink").config.OooMode = .list,
 
@@ -276,10 +267,7 @@ pub const Config = struct {
     /// AF_XDP：TX 触发批量阈值（默认 32）。
     af_xdp_tx_kick_threshold: u32 = 32,
     af_xdp_fake_xsk: bool = false,
-    af_xdp_try_xsk: bool = false,
-    af_xdp_bind_try: bool = false,
     af_xdp_pin_cores: bool = true,
-    af_xdp_poll_fd: bool = true,
     /// AF_XDP：在 BPF 文件系统中固定 XSKMAP 的路径。
     af_xdp_xskmap_pin: ?[]const u8 = null,
     /// AF_XDP：在 BPF 文件系统中固定 ports map 的路径。
@@ -291,8 +279,6 @@ pub const Config = struct {
     /// AF_XDP：启用 AF_XDP 逻辑（总开关）。
     enable_af_xdp: bool = true,
     af_xdp_software_rss: bool = true,
-    /// AF_XDP：加载器模式（"plugin" 或 "standalone"）。
-    af_xdp_mode: ?[]const u8 = null,
     /// AF_XDP 零拷贝策略：require、prefer、allow_copy。
     /// - require：必须使用 XDP_ZEROCOPY 绑定。若内核返回 EBUSY/EOPNOTSUPP，拒绝回退到 XDP_COPY 并以 fail-closed 退出。
     /// - prefer：优先尝试 XDP_ZEROCOPY，不支持/繁忙时回退到 XDP_COPY（记录警告日志）。
@@ -611,9 +597,6 @@ pub const Config = struct {
             .worker_idle_sleep_min_us = self.worker_idle_sleep_min_us,
             .worker_idle_sleep_med_us = self.worker_idle_sleep_med_us,
             .worker_idle_sleep_max_ms = self.worker_idle_sleep_max_ms,
-            .adaptive_low_load_qps = self.adaptive_low_load_qps,
-            .adaptive_high_load_qps = self.adaptive_high_load_qps,
-            .adaptive_sample_interval_ms = self.adaptive_sample_interval_ms,
             .pressure_aware_rebalance = self.pressure_aware_rebalance,
             .pressure_aware_production_enable = self.pressure_aware_production_enable,
             .pressure_aware_health_window_ms = self.pressure_aware_health_window_ms,

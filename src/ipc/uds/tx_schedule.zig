@@ -20,7 +20,7 @@ const MAX_APPS = limits.MAX_APPS;
 
 fn writeEventFd(fd: i32) void {
     if (fd == -1) return;
-    _ = state_obs.eventfd_write_count.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.eventfd_write_count.fetchAdd(1, .monotonic);
     const one: u64 = 1;
     const rc = std.os.linux.write(fd, @ptrCast(&one), @sizeOf(u64));
     const err = std.os.linux.errno(rc);
@@ -40,7 +40,7 @@ fn drainEventFd(fd: i32) void {
 }
 
 pub fn txScheduleLockFor(app: *const App) *app_mod.Mutex {
-    return &txd.tx_schedule_locks[app.app_id & (MAX_APPS - 1)];
+    return &txd.tables.tx_schedule_locks[app.app_id & (MAX_APPS - 1)];
 }
 
 /// 目标 shard 有工作时写入其 ready_efd 唤醒阻塞 poll，杜绝漏唤醒延迟。
@@ -48,7 +48,7 @@ pub fn txScheduleLockFor(app: *const App) *app_mod.Mutex {
 fn wakeSleepingShard(target_shard: u16, dispatch: *const txd.TxDispatch) void {
     if (target_shard >= MAX_SHARDS) return;
     if (dispatch.ready_efd == -1) return;
-    if (!sched.shard_sleeping[target_shard].load(.seq_cst)) return;
+    if (!sched.flags.shard_sleeping[target_shard].load(.seq_cst)) return;
     writeEventFd(dispatch.ready_efd);
 }
 
@@ -57,9 +57,9 @@ fn wakeSleepingShard(target_shard: u16, dispatch: *const txd.TxDispatch) void {
 /// 撤销 App 不得让该队列继续睡眠，而拆除线程
 /// 等待拥有者侧释放。
 pub fn wakeAllTxDispatch() void {
-    for (&sched.tx_dispatch_has_work, 0..) |*pending, shard_idx| {
+    for (&sched.flags.tx_dispatch_has_work, 0..) |*pending, shard_idx| {
         pending.store(true, .release);
-        const dispatch = &txd.tx_dispatches[shard_idx];
+        const dispatch = &txd.tables.tx_dispatches[shard_idx];
         if (dispatch.ready_efd != -1) {
             writeEventFd(dispatch.ready_efd);
         }
@@ -69,12 +69,12 @@ pub fn wakeAllTxDispatch() void {
 /// 唤醒指定 target_shard 的 IO worker
 pub fn wakeShard(target_shard: u16) void {
     if (target_shard >= MAX_SHARDS) return;
-    sched.tx_dispatch_has_work[target_shard].store(true, .release);
-    wakeSleepingShard(target_shard, &txd.tx_dispatches[target_shard]);
+    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
+    wakeSleepingShard(target_shard, &txd.tables.tx_dispatches[target_shard]);
 }
 
 pub fn scheduleForLocked(app: *App, create: bool) ?*TxSchedule {
-    const schedule = &txd.tx_schedules[app.app_id & (MAX_APPS - 1)];
+    const schedule = &txd.tables.tx_schedules[app.app_id & (MAX_APPS - 1)];
     if (schedule.app == app) return schedule;
     if (!create or schedule.app != null) return null;
     schedule.* = .{ .app = app, .app_id = app.app_id };
@@ -86,7 +86,7 @@ pub fn clearAppTxSchedule(app: *App) void {
     const lock = txScheduleLockFor(app);
     lock.lock();
     defer lock.unlock();
-    const schedule = &txd.tx_schedules[app.app_id & (MAX_APPS - 1)];
+    const schedule = &txd.tables.tx_schedules[app.app_id & (MAX_APPS - 1)];
     if (schedule.app == app) schedule.* = .{};
 }
 
@@ -108,8 +108,8 @@ pub fn noteAppTxReady(app: *App) void {
     }
     // 先发布调度再发布工作位：取走该位的消费者
     // 必须能在其随后扫描中观察到调度。
-    sched.tx_work_pending[drain_shard].store(true, .release);
-    wakeSleepingShard(drain_shard, &txd.tx_dispatches[drain_shard]);
+    sched.flags.tx_work_pending[drain_shard].store(true, .release);
+    wakeSleepingShard(drain_shard, &txd.tables.tx_dispatches[drain_shard]);
 }
 
 pub fn appTxScheduled(app: *App) bool {
@@ -168,7 +168,7 @@ pub fn setAppPendingTxHead(app: *App, entry: TxDispatchEntry) void {
     schedule.pending_head = entry;
     schedule.scheduled = true;
     if (app.drain_shard < MAX_SHARDS) {
-        sched.tx_work_pending[app.drain_shard].store(true, .release);
+        sched.flags.tx_work_pending[app.drain_shard].store(true, .release);
     }
 }
 
@@ -187,24 +187,24 @@ pub fn setAppTxScheduled(app: *App, scheduled: bool) void {
     const schedule = scheduleForLocked(app, false) orelse return;
     schedule.scheduled = scheduled;
     if (scheduled and app.drain_shard < MAX_SHARDS) {
-        sched.tx_work_pending[app.drain_shard].store(true, .release);
+        sched.flags.tx_work_pending[app.drain_shard].store(true, .release);
     }
 }
 
 pub fn tryEnqueueTx(target_shard: u16, entry: TxDispatchEntry) bool {
     if (target_shard >= MAX_SHARDS) return false;
-    const dispatch = &txd.tx_dispatches[target_shard];
+    const dispatch = &txd.tables.tx_dispatches[target_shard];
     if (dispatch.ready_efd == -1) return false;
     const app = entry.app orelse return false;
     if (!app.retainProducer()) return false;
     if (!dispatch.queue.tryPush(entry)) {
         app.releaseProducer();
-        _ = state_obs.queue_full_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.queue_full_count.fetchAdd(1, .monotonic);
         return false;
     }
-    _ = state_obs.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
-    _ = state_obs.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
-    sched.tx_dispatch_has_work[target_shard].store(true, .release);
+    _ = state_obs.counters.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
+    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
     writeEventFd(dispatch.ready_efd);
     return true;
 }
@@ -214,18 +214,18 @@ pub fn tryEnqueueTx(target_shard: u16, entry: TxDispatchEntry) bool {
 /// 对应的位，并在稍后调用 flushTxWakes()。
 pub fn tryEnqueueTxNoWake(target_shard: u16, entry: TxDispatchEntry) bool {
     if (target_shard >= MAX_SHARDS) return false;
-    const dispatch = &txd.tx_dispatches[target_shard];
+    const dispatch = &txd.tables.tx_dispatches[target_shard];
     if (dispatch.ready_efd == -1) return false;
     const app = entry.app orelse return false;
     if (!app.retainProducer()) return false;
     if (!dispatch.queue.tryPush(entry)) {
         app.releaseProducer();
-        _ = state_obs.queue_full_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.queue_full_count.fetchAdd(1, .monotonic);
         return false;
     }
-    _ = state_obs.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
-    _ = state_obs.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
-    sched.tx_dispatch_has_work[target_shard].store(true, .release);
+    _ = state_obs.counters.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
+    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
     return true;
 }
 
@@ -238,10 +238,10 @@ pub fn flushTxWakes(wake_mask: u64) void {
         const bit = @ctz(mask);
         const shard_idx: usize = @intCast(bit);
         if (shard_idx < MAX_SHARDS) {
-            const dispatch = &txd.tx_dispatches[shard_idx];
+            const dispatch = &txd.tables.tx_dispatches[shard_idx];
             if (dispatch.ready_efd != -1) {
                 wakeSleepingShard(@intCast(shard_idx), dispatch);
-                _ = state_obs.wake_per_shard[shard_idx].fetchAdd(1, .monotonic);
+                _ = state_obs.counters.wake_per_shard[shard_idx].fetchAdd(1, .monotonic);
             }
         }
         mask &= mask - 1;
@@ -250,7 +250,7 @@ pub fn flushTxWakes(wake_mask: u64) void {
 
 pub fn dequeueTx(target_shard: u16) ?TxDispatchEntry {
     if (target_shard >= MAX_SHARDS) return null;
-    const dispatch = &txd.tx_dispatches[target_shard];
+    const dispatch = &txd.tables.tx_dispatches[target_shard];
     // shard zero 在每次转发遍历中重试应用的待处理头，
     // 因此每次出队的空间事件只会多一次 eventfd 系统调用。
     return dispatch.queue.pop();
@@ -260,7 +260,7 @@ pub fn dequeueTx(target_shard: u16) ?TxDispatchEntry {
 /// 有意不要求新的 eventfd 转换才能取得进展。
 pub fn targetTxReady(target_shard: u16) bool {
     if (target_shard >= MAX_SHARDS) return false;
-    const dispatch = &txd.tx_dispatches[target_shard];
+    const dispatch = &txd.tables.tx_dispatches[target_shard];
     if (dispatch.ready_epoll_fd == -1) return false;
     var event: std.os.linux.epoll_event = undefined;
     const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_wait, @intCast(dispatch.ready_epoll_fd), @intFromPtr(&event), 1, 0);
@@ -271,5 +271,5 @@ pub fn targetTxReady(target_shard: u16) bool {
 
 pub fn txQueueDepth(target_shard: u16) usize {
     if (target_shard >= MAX_SHARDS) return 0;
-    return txd.tx_dispatches[target_shard].queue.depth();
+    return txd.tables.tx_dispatches[target_shard].queue.depth();
 }

@@ -3,7 +3,7 @@
 //! 以及 xdp_config map 的运行期写入。这些函数只依赖 bpf/config/port_registry，
 //! 不触碰 poll/UMEM 热路径状态，因此可独立成模块。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const bpf = @import("bpf.zig");
 const port_registry = @import("port_registry.zig");
 const pin_paths = @import("pin_paths.zig");
@@ -139,7 +139,7 @@ pub fn updateXdpConfig(port: u16, queue_count: u32, base_queue: u32) bool {
     };
 
     key = 3;
-    const software_rss: u32 = if (config_mod.global.af_xdp_software_rss) 1 else 0;
+    const software_rss: u32 = if (bootstrap.config().af_xdp_software_rss) 1 else 0;
     value = software_rss;
     bpf.bpfMapUpdateElem(fd, &key, &value, 0) catch {
         swallowed.note(.backend_best_effort);

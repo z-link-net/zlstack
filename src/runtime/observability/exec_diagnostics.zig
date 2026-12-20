@@ -174,65 +174,65 @@ pub fn emitConnControlPlaneDiagnostics() void {
 /// 均仅读 uds_state 全局原子计数 + 日志，1s 低频调用，无 rt 依赖。
 pub fn emitDeliveryRetryDiagnostics() void {
     {
-        const dq_full = state_obs.retry_delivery_queue_full.load(.monotonic);
-        const dq_alloc = state_obs.retry_delivery_alloc_fail.load(.monotonic);
-        const dq_no_pending = state_obs.retry_delivery_no_pending.load(.monotonic);
-        const dq_stale = state_obs.retry_delivery_stale_conn.load(.monotonic);
-        const dq_ok = state_obs.retry_delivery_ok.load(.monotonic);
+        const dq_full = state_obs.counters.retry_delivery_queue_full.load(.monotonic);
+        const dq_alloc = state_obs.counters.retry_delivery_alloc_fail.load(.monotonic);
+        const dq_no_pending = state_obs.counters.retry_delivery_no_pending.load(.monotonic);
+        const dq_stale = state_obs.counters.retry_delivery_stale_conn.load(.monotonic);
+        const dq_ok = state_obs.counters.retry_delivery_ok.load(.monotonic);
         const dq_total = dq_full + dq_alloc + dq_no_pending + dq_stale + dq_ok;
         const dq_full_pct: u64 = if (dq_total > 0) (dq_full * 100) / dq_total else 0;
         const dq_alloc_pct: u64 = if (dq_total > 0) (dq_alloc * 100) / dq_total else 0;
         const dq_nopending_pct: u64 = if (dq_total > 0) (dq_no_pending * 100) / dq_total else 0;
         const dq_stale_pct: u64 = if (dq_total > 0) (dq_stale * 100) / dq_total else 0;
 
-        const tx_wb = state_obs.tx_dispatch_wouldblock.load(.monotonic);
-        const tx_s0 = state_obs.tx_dispatch_sent_zero.load(.monotonic);
-        const tx_ps = state_obs.tx_dispatch_partial_send.load(.monotonic);
-        const tx_rq = state_obs.tx_dispatch_requeue_full.load(.monotonic);
+        const tx_wb = state_obs.counters.tx_dispatch_wouldblock.load(.monotonic);
+        const tx_s0 = state_obs.counters.tx_dispatch_sent_zero.load(.monotonic);
+        const tx_ps = state_obs.counters.tx_dispatch_partial_send.load(.monotonic);
+        const tx_rq = state_obs.counters.tx_dispatch_requeue_full.load(.monotonic);
         const tx_retry_total = tx_wb + tx_s0 + tx_ps + tx_rq;
         const tx_wb_pct: u64 = if (tx_retry_total > 0) (tx_wb * 100) / tx_retry_total else 0;
         const tx_s0_pct: u64 = if (tx_retry_total > 0) (tx_s0 * 100) / tx_retry_total else 0;
         const tx_ps_pct: u64 = if (tx_retry_total > 0) (tx_ps * 100) / tx_retry_total else 0;
 
-        const dd_attempt = state_obs.direct_delivery_attempt.load(.monotonic);
-        const dd_success = state_obs.direct_delivery_success.load(.monotonic);
-        const dd_ring_full = state_obs.direct_delivery_fallback_ring_full.load(.monotonic);
-        const dd_dead_efd = state_obs.direct_delivery_fallback_dead_efd.load(.monotonic);
+        const dd_attempt = state_obs.counters.direct_delivery_attempt.load(.monotonic);
+        const dd_success = state_obs.counters.direct_delivery_success.load(.monotonic);
+        const dd_ring_full = state_obs.counters.direct_delivery_fallback_ring_full.load(.monotonic);
+        const dd_dead_efd = state_obs.counters.direct_delivery_fallback_dead_efd.load(.monotonic);
         const dd_success_pct: u64 = if (dd_attempt > 0) (dd_success * 100) / dd_attempt else 100;
-        const cd_connected = state_obs.control_delivery_connected.load(.monotonic);
-        const cd_send_ready = state_obs.control_delivery_send_ready.load(.monotonic);
-        const cd_terminal = state_obs.control_delivery_terminal.load(.monotonic);
+        const cd_connected = state_obs.counters.control_delivery_connected.load(.monotonic);
+        const cd_send_ready = state_obs.counters.control_delivery_send_ready.load(.monotonic);
+        const cd_terminal = state_obs.counters.control_delivery_terminal.load(.monotonic);
 
         std.log.warn("RETRY_REASON: delivery[total={d} ok={d} queue_full={d}({d}%) alloc_fail={d}({d}%) no_pending={d}({d}%) stale_conn={d}({d}%)] | STALE_DETAIL[no_app={d} stopping={d} retain={d} efd={d} removed={d}] | tx_dispatch[total={d} wouldblock={d}({d}%) sent_zero={d}({d}%) partial_send={d}({d}%) requeue_full={d}] | terminal_tx_drop={d} | DIRECT[attempt={d} success={d}({d}%) ring_full={d} dead_efd={d}] | CONTROL[connected={d} send_ready={d} terminal={d}]", .{
-            dq_total,                                                dq_ok,
-            dq_full,                                                 dq_full_pct,
-            dq_alloc,                                                dq_alloc_pct,
-            dq_no_pending,                                           dq_nopending_pct,
-            dq_stale,                                                dq_stale_pct,
-            state_obs.retry_delivery_stale_no_app.load(.monotonic),  state_obs.retry_delivery_stale_stopping.load(.monotonic),
-            state_obs.retry_delivery_stale_retain.load(.monotonic),  state_obs.retry_delivery_stale_efd.load(.monotonic),
-            state_obs.retry_delivery_stale_removed.load(.monotonic), tx_retry_total,
-            tx_wb,                                                   tx_wb_pct,
-            tx_s0,                                                   tx_s0_pct,
-            tx_ps,                                                   tx_ps_pct,
-            tx_rq,                                                   state_obs.terminal_tx_drop.load(.monotonic),
-            dd_attempt,                                              dd_success,
-            dd_success_pct,                                          dd_ring_full,
-            dd_dead_efd,                                             cd_connected,
-            cd_send_ready,                                           cd_terminal,
+            dq_total,                                                         dq_ok,
+            dq_full,                                                          dq_full_pct,
+            dq_alloc,                                                         dq_alloc_pct,
+            dq_no_pending,                                                    dq_nopending_pct,
+            dq_stale,                                                         dq_stale_pct,
+            state_obs.counters.retry_delivery_stale_no_app.load(.monotonic),  state_obs.counters.retry_delivery_stale_stopping.load(.monotonic),
+            state_obs.counters.retry_delivery_stale_retain.load(.monotonic),  state_obs.counters.retry_delivery_stale_efd.load(.monotonic),
+            state_obs.counters.retry_delivery_stale_removed.load(.monotonic), tx_retry_total,
+            tx_wb,                                                            tx_wb_pct,
+            tx_s0,                                                            tx_s0_pct,
+            tx_ps,                                                            tx_ps_pct,
+            tx_rq,                                                            state_obs.counters.terminal_tx_drop.load(.monotonic),
+            dd_attempt,                                                       dd_success,
+            dd_success_pct,                                                   dd_ring_full,
+            dd_dead_efd,                                                      cd_connected,
+            cd_send_ready,                                                    cd_terminal,
         });
     }
 
     {
-        const dq_sum = state_obs.delivery_queue_depth_sum.load(.monotonic);
-        const dq_samples = state_obs.delivery_queue_depth_samples.load(.monotonic);
-        const dq_max = state_obs.delivery_queue_depth_max.load(.monotonic);
+        const dq_sum = state_obs.counters.delivery_queue_depth_sum.load(.monotonic);
+        const dq_samples = state_obs.counters.delivery_queue_depth_samples.load(.monotonic);
+        const dq_max = state_obs.counters.delivery_queue_depth_max.load(.monotonic);
         const dq_avg: u64 = if (dq_samples > 0) dq_sum / dq_samples else 0;
 
-        const fi = state_obs.tx_flush_items.load(.monotonic);
-        const fd = state_obs.tx_flush_dispatched.load(.monotonic);
+        const fi = state_obs.counters.tx_flush_items.load(.monotonic);
+        const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
         const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
-        const fc = state_obs.tx_flush_calls.load(.monotonic);
+        const fc = state_obs.counters.tx_flush_calls.load(.monotonic);
         const flush_empty_ratio: u64 = if (fc > 0) ((fc - fd) * 100) / fc else 0;
 
         std.log.warn("DELIVERY_QUEUE_DEPTH: avg={d} max={d} samples={d} | FLUSH_BATCH: items={d} dispatched_calls={d} total_calls={d} avg_batch={d} empty_ratio={d}%", .{
@@ -242,18 +242,18 @@ pub fn emitDeliveryRetryDiagnostics() void {
         });
 
         // 阶段二：交付路径 flush 原因分解
-        const dfc = state_obs.delivery_flush_calls.load(.monotonic);
-        const dfe = state_obs.delivery_flush_empty.load(.monotonic);
-        const dfs = state_obs.delivery_flush_shm_full.load(.monotonic);
-        const dfe2 = state_obs.delivery_flush_efd_retry.load(.monotonic);
-        const dfa = state_obs.delivery_flush_ack_full.load(.monotonic);
+        const dfc = state_obs.counters.delivery_flush_calls.load(.monotonic);
+        const dfe = state_obs.counters.delivery_flush_empty.load(.monotonic);
+        const dfs = state_obs.counters.delivery_flush_shm_full.load(.monotonic);
+        const dfe2 = state_obs.counters.delivery_flush_efd_retry.load(.monotonic);
+        const dfa = state_obs.counters.delivery_flush_ack_full.load(.monotonic);
         // B0：lock_contended / 部分成功 / retry 最大排队年龄（独立于混计 shm_full）
-        const dflc = state_obs.delivery_flush_lock_contended.load(.monotonic);
-        const dfp = state_obs.delivery_flush_partial.load(.monotonic);
-        const drage_ns = state_obs.delivery_retry_age_max_ns.load(.monotonic);
+        const dflc = state_obs.counters.delivery_flush_lock_contended.load(.monotonic);
+        const dfp = state_obs.counters.delivery_flush_partial.load(.monotonic);
+        const drage_ns = state_obs.counters.delivery_retry_age_max_ns.load(.monotonic);
         const df_total = dfc + dfe + dfs + dfe2 + dfa;
         if (df_total > 0) {
-            const bh = &state_obs.delivery_flush_batch_hist;
+            const bh = &state_obs.counters.delivery_flush_batch_hist;
             std.log.warn("DELIVERY_FLUSH: calls={d} empty={d}({d}%) shm_full={d}({d}%) efd_retry={d}({d}%) ack_full={d}({d}%) | batch_hist=[{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}]", .{
                 dfc,
                 dfe,
@@ -282,8 +282,8 @@ pub fn emitDeliveryRetryDiagnostics() void {
             dflc, dfp, drage_ns / std.time.ns_per_ms,
         });
         // B1：连续同 Sub-Ring 可批量占比（容量侧测量；顺序危害致保留逐项路径，见 findings.md B1）。
-        const dfri = state_obs.delivery_flush_ring_items.load(.monotonic);
-        const dfra = state_obs.delivery_flush_ring_adjacent.load(.monotonic);
+        const dfri = state_obs.counters.delivery_flush_ring_items.load(.monotonic);
+        const dfra = state_obs.counters.delivery_flush_ring_adjacent.load(.monotonic);
         std.log.warn("DELIVERY_FLUSH_B1: ring_items={d} ring_adjacent={d} batchable_pct={d}", .{
             dfri, dfra, if (dfri > 0) dfra * 100 / dfri else 0,
         });
@@ -393,17 +393,17 @@ pub fn emitContractSamplerDiagnostics(rt: *runtime.StackRuntime) void {
 /// 依赖 rt（shard 遍历）与 uds_state 全局原子（此处用文件级 uds_state_mod）。
 pub fn emitLockAndDrainDiagnostics(rt: *runtime.StackRuntime) void {
     {
-        const lock_calls = state_obs.g_apps_lock_calls.load(.monotonic);
-        const lock_wait_ns = state_obs.g_apps_lock_wait_ns.load(.monotonic);
+        const lock_calls = state_obs.counters.g_apps_lock_calls.load(.monotonic);
+        const lock_wait_ns = state_obs.counters.g_apps_lock_wait_ns.load(.monotonic);
         const lock_wait_avg_ns: u64 = if (lock_calls > 0) lock_wait_ns / lock_calls else 0;
-        const lock_spin = state_obs.g_apps_lock_spin_count.load(.monotonic);
-        const drain_lock_calls = state_obs.drain_apps_lock_calls.load(.monotonic);
-        const drain_lock_wait_ns = state_obs.drain_apps_lock_wait_ns.load(.monotonic);
+        const lock_spin = state_obs.counters.g_apps_lock_spin_count.load(.monotonic);
+        const drain_lock_calls = state_obs.counters.drain_apps_lock_calls.load(.monotonic);
+        const drain_lock_wait_ns = state_obs.counters.drain_apps_lock_wait_ns.load(.monotonic);
         const drain_lock_wait_avg_ns: u64 = if (drain_lock_calls > 0) drain_lock_wait_ns / drain_lock_calls else 0;
 
-        const drain_total = state_obs.drain_tx_total.load(.monotonic);
-        const drain_empty = state_obs.drain_tx_empty.load(.monotonic);
-        const drain_nonempty = state_obs.drain_tx_nonempty.load(.monotonic);
+        const drain_total = state_obs.counters.drain_tx_total.load(.monotonic);
+        const drain_empty = state_obs.counters.drain_tx_empty.load(.monotonic);
+        const drain_nonempty = state_obs.counters.drain_tx_nonempty.load(.monotonic);
         const empty_ratio: u64 = if (drain_total > 0) (drain_empty * 100) / drain_total else 0;
 
         std.log.warn("LOCK_DIAGNOSTICS: global_apps_lock[calls={d} wait_avg={d}ns spin={d}] | drain_apps_lock[calls={d} wait_avg={d}ns] | drain_tx[total={d} empty={d} nonempty={d} empty_ratio={d}%]", .{
@@ -423,7 +423,7 @@ pub fn emitLockAndDrainDiagnostics(rt: *runtime.StackRuntime) void {
             swallowed.note(.observability_best_effort);
         };
         var drain_first = true;
-        for (&state_obs.drain_tx_per_shard, 0..) |*c, i| {
+        for (&state_obs.counters.drain_tx_per_shard, 0..) |*c, i| {
             const cnt = c.load(.monotonic);
             if (cnt > 0) {
                 if (!drain_first) drain_writer.print(",", .{}) catch {
@@ -439,7 +439,7 @@ pub fn emitLockAndDrainDiagnostics(rt: *runtime.StackRuntime) void {
             swallowed.note(.observability_best_effort);
         };
 
-        const apps = app_registry.global_apps.items.len;
+        const apps = app_registry.registry.global_apps.items.len;
         std.log.warn("TX_DRAIN_DIST: apps={d} shards={d}{s}", .{ apps, rt.shards.len, drain_fbs.getWritten() });
     }
 

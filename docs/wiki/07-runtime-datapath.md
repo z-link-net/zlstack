@@ -1,6 +1,6 @@
 # 07 运行时与数据路径
 
-> 本页聚焦 `src/runtime/`（89 文件、28,857 行，全仓最大子系统）与 `src/io/`、`src/core/`、`src/dispatch/`、`src/shared/` 的协作：worker 线程模型、AppShard、IO lane、SPSC 通道与描述符生命周期。
+> 本页聚焦 `src/runtime/`（124 文件、35,255 行，全仓最大子系统）与 `src/io/`、`src/core/`、`src/dispatch/`、`src/shared/` 的协作：worker 线程模型、AppShard、IO lane、SPSC 通道与描述符生命周期。
 
 ## 1. runtime 目录分层
 
@@ -8,9 +8,9 @@
 
 | 子目录 | 内容 |
 |--------|------|
-| `core/` | 生命周期与调度：`init`、`bootstrap`、`topology`、`runtime`、`runtime_context`、`runtime_pool`、`runtime_registry`、`io_manager`、`io_plane`、`lifecycle`、`stage_scheduler`、`protocol_engine_factory`、`shard_gc`、`shard_lookup`、`cascade_reaper`、`adaptive_monitor`、`adaptive_batch`、`arp_fast_path`/`arp_preload`、`binding_snapshot`、`object_identity` 等（31 文件） |
-| `app/` | App Runtime：`app_runtime`、`app_shard`、`app_runtime_shard`、`app_context`、`app_protocol_runtime`、`app_io_lane`、`app_runtime_lanes`、`app_runtime_accept`、`app_runtime_send`、`app_runtime_rx_drain`、`app_runtime_worker`、`app_runtime_registry`、`app_runtime_lifecycle`、`app_runtime_query`、`app_runtime_spsc`、`app_handle`、`app_stack_manager`、`app_context_drain`（18 文件） |
-| `datapath/` | Queue-local 数据面：`ingress_router`/`ingress_parser`/`ingress_scheduler`、`lane_*`（binding/callback_bridge/dispatch/lease_manager/lease_table/rx_handoff/rx_stream/tx_stream/detached_tx）、`output_sink`（+compat）、`rx_batch`、`physical_rx_reclaim`、`protocol_reclaim`、`protocol_command_lane`、`detached_reclaim_directory`、`lent_tx_queue`（27 文件） |
+| `core/` | 生命周期与调度：`init`、`bootstrap`、`topology`、`runtime`、`runtime_context`、`runtime_pool`、`runtime_registry`、`io_manager`、`io_plane`、`lifecycle`、`stage_scheduler`、`protocol_engine_factory`、`shard_gc`、`shard_lookup`、`cascade_reaper`、`adaptive_monitor`、`adaptive_batch`、`arp_fast_path`/`arp_preload`、`binding_snapshot`、`object_identity`、`server_context`（ServerContext 唯一实例类型）等（35 文件） |
+| `app/` | App Runtime：`app_runtime`、`app_shard`、`app_runtime_shard`、`app_context`、`app_protocol_runtime`、`app_io_lane`、`app_runtime_lanes`、`app_runtime_accept`、`app_runtime_send`、`app_runtime_rx_drain`、`app_runtime_worker`、`app_runtime_registry`、`app_runtime_lifecycle`、`app_runtime_query`、`app_runtime_spsc`、`app_handle`、`app_stack_manager`、`app_context_drain`（29 文件） |
+| `datapath/` | Queue-local 数据面：`ingress_router`/`ingress_parser`/`ingress_scheduler`、`lane_*`（binding/callback_bridge/dispatch/lease_manager/lease_table/rx_handoff/rx_stream/tx_stream/detached_tx）、`output_sink`（+compat）、`rx_batch`、`physical_rx_reclaim`、`protocol_reclaim`、`protocol_command_lane`、`detached_reclaim_directory`、`lent_tx_queue`（41 文件） |
 | `worker/` | worker 驱动：`worker`、`worker_loop`、`worker_pool`、`worker_completion`、`worker_event_dispatch`、`worker_ipc_forward`、`worker_physical_rx`、`worker_sched`、`worker_stage`、`worker_telemetry`、`worker_util`（11 文件） |
 | `observability/` | runtime 侧观测：`observability.zig` 等 |
 

@@ -3,6 +3,7 @@
 //! 本类型有意不拥有任何物理 Queue、AppIoLane、XSK、UMEM、后端上下文或环。
 //! 物理 TX 通过后续的 TxEnvelope sink 消费；协议状态保持在本 AppRuntime 本地。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const config = @import("../../config.zig");
 const util = @import("../../common/util.zig");
 const completion = @import("../../core/completion.zig");
@@ -202,7 +203,7 @@ threadlocal var protocol_lock_acquired_caller: ?lock_metrics.Caller = null;
 pub const AppProtocolRuntime = struct {
     app: AppRuntimeHandle,
     /// 创建时的配置快照。绑定到本实例，使运行时及其拆出的 I/O 模块
-    /// 永不直接读取 `config.global`。
+    /// 永不直接读取 `bootstrap.config()`。
     cfg: config.Config,
     /// AppRuntime 内的 AppShard 索引。并入不透明 ABI 对象绑定，
     /// 使每分片会话/连接槽永不碰撞。

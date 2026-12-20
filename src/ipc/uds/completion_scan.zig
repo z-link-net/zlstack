@@ -2,7 +2,7 @@
 //! 从 server.zig 拆分：AppRuntime 数据/完成事件扫描与消费、路径诊断、
 //! 数据包载荷边界校验。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
 const route_mod = @import("delivery_route.zig");
@@ -88,7 +88,7 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
     // 1024。高并发下，有界的 runtime-data 队列因此
     // 即使 SHM/TX 健康也达到了 4096 条上限。保持
     // 队列有界，但消费与完成事件路径相当的批次。
-    var budget: usize = @max(@as(usize, config_mod.global.completion_scan_budget), 1);
+    var budget: usize = @max(@as(usize, bootstrap.config().completion_scan_budget), 1);
     while (budget > 0) : (budget -= 1) {
         const item = ctx.popRuntimeData() orelse break;
         _ = ctx.path_runtime_data_polled.fetchAdd(1, .monotonic);
@@ -203,7 +203,7 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
         ctx.stack_runtime.protocol.identity(),
         app.drain_shard,
     ) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return .consumed;
     };
     var kind: app_mod.DeliveryKind = .recv_ready;
@@ -289,7 +289,7 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
     return .consumed;
 }
 pub fn drainAppRuntimeCompletions(app: *App, ctx: *@import("../../runtime/app/app_context.zig").AppContext) void {
-    var budget: usize = @max(@as(usize, config_mod.global.completion_scan_budget), 1);
+    var budget: usize = @max(@as(usize, bootstrap.config().completion_scan_budget), 1);
     // 暂时无法物化的事件不得阻止主队列的扫描。
     // 在本轮有界遍历中把阻塞事件保留在本地，然后
     // 按原始遇到顺序追加到延迟 FIFO。

@@ -9,9 +9,26 @@ const obs_stats = @import("../../observability/stats.zig");
 const sampler_mod = @import("../../observability/sampler.zig");
 const control_plane_io_group_mod = @import("../../controlplane/control_plane_io_group.zig");
 
-/// daemon 级控制面 Io.Group。承载采样周期任务与控制面低频维护
-/// 任务（Stale Runtime 检测/恢复），取代专用线程 + nanosleep 忙等。
-var g_control_plane_io_group: ?control_plane_io_group_mod.ControlPlaneIoGroup = null;
+/// daemon 级 ServerContext 唯一实例：收敛原本分散的 g_runtime / g_runtime_ready /
+/// init_lock / g_control_plane_io_group 四个模块级全局（2026-12-20，4→1）。
+const server_context_mod = @import("server_context.zig");
+var g_server_context: server_context_mod.ServerContext = .{};
+
+/// 进程级 ServerContext 访问入口：非 core 层模块经此读取上下文状态，
+/// 不再直读 config.global。未注入配置时 config() 回退到 config.global。
+pub fn serverContext() *server_context_mod.ServerContext {
+    return &g_server_context;
+}
+
+/// 读取生效配置快照（等价 serverContext().config()，便于调用点简洁）。
+pub fn config() *const config_mod.Config {
+    return g_server_context.config();
+}
+
+/// 可变配置指针（仅测试/临时探测路径使用）。
+pub fn configMut() *config_mod.Config {
+    return g_server_context.configMut();
+}
 const mgmt_api = @import("../../observability/mgmt_api.zig");
 const trace_mod = @import("../../observability/trace.zig");
 const common_log = @import("../../common/log.zig");
@@ -38,13 +55,6 @@ const ingress_router_mod = @import("../datapath/ingress_router.zig");
 const detached_tx_ledger = @import("../../io/detached_tx_ledger.zig");
 const detached_reclaim = @import("../datapath/detached_reclaim_directory.zig");
 const swallowed = @import("../../common/swallowed.zig");
-
-var g_runtime: ?runtime.StackRuntime = null;
-/// `g_runtime` 的发布门闸。结构体会在此标志释放之前复制到全局，
-/// 因此任何观察到 `true` 的线程都能看到
-/// 已完整发布的值（不会出现可选项的撕裂或迟到读取）。
-var g_runtime_ready = std.atomic.Value(bool).init(false);
-var init_lock = std.atomic.Value(bool).init(false);
 
 fn toBackendKind(kind: config_mod.BackendKind) backend_trait.BackendKind {
     return switch (kind) {
@@ -77,12 +87,12 @@ fn startRuntimeServices(rt: *const runtime.StackRuntime, cfg: config_mod.Config)
         std.log.info("app_descriptor_output enabled for process-local consumers; retaining SHM compatibility path", .{});
     }
     logRuntimeSummary("init", rt);
-    g_runtime = rt.*;
-    g_runtime.?.tx_output_context.backend = &g_runtime.?.backend;
-    g_runtime.?.tx_output_sink = output_sink_compat.TxOutputSink.default(&g_runtime.?.tx_output_context);
-    observability.emitDiagLine(&g_runtime.?);
-    g_runtime_ready.store(true, .release);
-    std.log.info("getOrInit: g_runtime published", .{});
+    g_server_context.runtime = rt.*;
+    g_server_context.runtime.?.tx_output_context.backend = &g_server_context.runtime.?.backend;
+    g_server_context.runtime.?.tx_output_sink = output_sink_compat.TxOutputSink.default(&g_server_context.runtime.?.tx_output_context);
+    observability.emitDiagLine(&g_server_context.runtime.?);
+    g_server_context.runtime_ready.store(true, .release);
+    std.log.info("getOrInit: ServerContext.runtime published", .{});
 
     // 单元/集成运行时在演练数据面生命周期时，不得绑定或删除
     // 实际守护进程已配置的管理套接字。
@@ -99,10 +109,10 @@ fn startRuntimeServices(rt: *const runtime.StackRuntime, cfg: config_mod.Config)
     {
         // 控制面 Io.Group 承载采样与低频维护任务，废除专用采样
         // 线程 + 10ms nanosleep 忙等。worker 池常驻 2 线程，deinit 统一取消。
-        g_control_plane_io_group = control_plane_io_group_mod.ControlPlaneIoGroup.init(std.heap.page_allocator);
+        g_server_context.control_plane_io_group = control_plane_io_group_mod.ControlPlaneIoGroup.init(std.heap.page_allocator);
         const sampler = sampler_mod.getSampler();
-        sampler.setCallback(&g_runtime.?, observability.statsCallback);
-        sampler.startOnIoGroup(&g_control_plane_io_group.?, cfg.control_plane_tick_us) catch |err| {
+        sampler.setCallback(&g_server_context.runtime.?, observability.statsCallback);
+        sampler.startOnIoGroup(&g_server_context.control_plane_io_group.?, cfg.control_plane_tick_us) catch |err| {
             std.log.warn("sampler Io.Group periodic task failed to start: {any}", .{err});
         };
         // 控制面低频维护任务：Stale Runtime 检测/恢复。恢复引擎在测试/空闲
@@ -111,9 +121,9 @@ fn startRuntimeServices(rt: *const runtime.StackRuntime, cfg: config_mod.Config)
         if (std.c.getenv("ZLSTACK_STALE_RUNTIME_RECOVERY")) |value| {
             const on = std.mem.eql(u8, std.mem.span(value), "1") or std.ascii.eqlIgnoreCase(std.mem.span(value), "true");
             if (on) {
-                g_control_plane_io_group.?.spawnPeriodic(
+                g_server_context.control_plane_io_group.?.spawnPeriodic(
                     std.time.us_per_s,
-                    &g_runtime.?,
+                    &g_server_context.runtime.?,
                     controlPlaneStaleRuntimeTick,
                 ) catch |err| {
                     std.log.warn("control plane stale-runtime tick failed to start: {any}", .{err});
@@ -131,8 +141,8 @@ pub inline fn get() *runtime.StackRuntime {
 }
 
 pub inline fn getOrNull() ?*runtime.StackRuntime {
-    if (!g_runtime_ready.load(.acquire)) return null;
-    return &g_runtime.?;
+    if (!g_server_context.runtime_ready.load(.acquire)) return null;
+    return &g_server_context.runtime.?;
 }
 
 // ============================================================================
@@ -216,6 +226,7 @@ fn bootInitQueueShards(
             context,
             detached_registry,
             detached_reclaim_directory,
+            &cfg,
         ) catch |err| {
             std.log.err("getOrInit: failed to initialize shard {d}: {}", .{ i, err });
             std.process.exit(1);
@@ -442,11 +453,11 @@ pub fn getOrInit() *runtime.StackRuntime {
     if (getOrNull()) |rt| return rt;
 
     std.log.info("getOrInit: waiting for lock...", .{});
-    while (init_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+    while (g_server_context.init_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 1 * 1000 * 1000 }, null);
         if (getOrNull()) |rt| return rt;
     }
-    defer init_lock.store(false, .release);
+    defer g_server_context.init_lock.store(false, .release);
 
     if (getOrNull()) |rt| return rt;
     std.log.info("getOrInit: starting initialization...", .{});
@@ -456,6 +467,8 @@ pub fn getOrInit() *runtime.StackRuntime {
     {
         const alloc = std.heap.c_allocator;
         var cfg = config_mod.load(alloc);
+        // 阶段 2：ServerContext 持有生效配置快照指针，bootstrap 域经 context 读取配置。
+        g_server_context.installConfig(&config_mod.global);
         if (cfg.workers == 0) cfg.workers = 1;
         common_log.init();
         common_log.setLevel(if (cfg.debug) .debug else .info);
@@ -543,6 +556,7 @@ pub fn getOrInit() *runtime.StackRuntime {
             std.log.err("getOrInit: failed to initialize IngressRouter: {}", .{err});
             std.process.exit(1);
         };
+        ingress_router.cfg = &cfg;
 
         const rt = runtime.StackRuntime{
             .config = cfg,
@@ -602,7 +616,7 @@ pub fn getOrInit() *runtime.StackRuntime {
         std.log.info("getOrInit: global config frozen (hot-path fields locked)", .{});
     }
 
-    return getOrNull() orelse unreachable; // unreachable-proof: the init branch above published g_runtime before returning
+    return getOrNull() orelse unreachable; // unreachable-proof: the init branch above published ServerContext.runtime before returning
 }
 
 fn crashSignalHandler(sig: std.os.linux.SIG) callconv(.c) void {
@@ -620,7 +634,7 @@ fn controlPlaneStaleRuntimeTick(ctx: *anyopaque) void {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-    const timeout_ns: u64 = @as(u64, config_mod.global.stale_runtime_timeout_ms) * std.time.ns_per_ms;
+    const timeout_ns: u64 = @as(u64, g_server_context.config().stale_runtime_timeout_ms) * std.time.ns_per_ms;
     _ = rt.recoverStaleRuntimes(now_ns, timeout_ns) catch {
         swallowed.note(.runtime_best_effort);
     };
@@ -646,9 +660,9 @@ pub fn shutdown() void {
         trace_mod.stop();
         sampler_mod.stopSampling();
         // 取消控制面 Io.Group 全部周期任务并回收 worker 池。
-        if (g_control_plane_io_group) |*group| {
+        if (g_server_context.control_plane_io_group) |*group| {
             group.deinit();
-            g_control_plane_io_group = null;
+            g_server_context.control_plane_io_group = null;
         }
         mgmt_api.stop();
         rt.state = .shutting_down;
@@ -666,7 +680,7 @@ pub fn shutdown() void {
         while (shutdown_round < 16) : (shutdown_round += 1) {
             for (rt.shards) |*shard| {
                 shard.processPendingFreePackets();
-                _ = shard.drainTxOwnerCommands(config_mod.global.worker_budget) catch |err| blk: {
+                _ = shard.drainTxOwnerCommands(g_server_context.config().worker_budget) catch |err| blk: {
                     std.log.warn("detached TX owner drain before purge failed queue={} err={}", .{ shard.queue_id, err });
                     break :blk 0;
                 };
@@ -675,7 +689,7 @@ pub fn shutdown() void {
             _ = rt.claimAllDetachedFallbacks();
             for (rt.shards) |*shard| {
                 shard.processPendingFreePackets();
-                _ = shard.drainTxOwnerCommands(config_mod.global.worker_budget) catch |err| blk: {
+                _ = shard.drainTxOwnerCommands(g_server_context.config().worker_budget) catch |err| blk: {
                     std.log.warn("detached TX owner drain after purge failed queue={} err={}", .{ shard.queue_id, err });
                     break :blk 0;
                 };
@@ -767,6 +781,6 @@ pub fn shutdown() void {
     }
     // 先清除发布门闸再清理存储，使并发读者绝不会
     // 观察到 `ready == true` 却得到空值或部分值。
-    g_runtime_ready.store(false, .release);
-    g_runtime = null;
+    g_server_context.runtime_ready.store(false, .release);
+    g_server_context.runtime = null;
 }

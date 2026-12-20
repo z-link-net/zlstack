@@ -4,6 +4,7 @@
 //! 数据结构与锁内/无锁访问，不承担 RX/TX 编排。
 
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const route_types = @import("ingress_route_types.zig");
 const FlowKey = route_types.FlowKey;
 const ListenerKey = route_types.ListenerKey;
@@ -12,7 +13,6 @@ const AppRuntimeHandle = route_types.AppRuntimeHandle;
 const Mutex = @import("../../ipc/uds/app.zig").Mutex;
 const rx_batch_mod = @import("rx_batch.zig");
 const execution_paths = @import("../../observability/execution_path_counters.zig");
-const config_mod = @import("../../config.zig");
 const flow_hash = @import("ingress_flow_hash.zig");
 const zeroFlowKey = flow_hash.zeroFlowKey;
 const flowHash = flow_hash.flowHash;
@@ -84,6 +84,7 @@ pub const FlowShard = struct {
 
     pub fn publishFlowLocked(self: *FlowShard, router: anytype, key: FlowKey, target: AppRuntimeHandle, now_ns: u64) !void {
         if (self.flow_entries.len == 0) return error.FlowTableFull;
+        const cfg = router.cfg orelse bootstrap.config();
         var index = flowHash(key) % self.flow_entries.len;
         var probes: usize = 0;
         var first_tombstone: ?usize = null;
@@ -105,8 +106,8 @@ pub const FlowShard = struct {
                     if (self.flow_count >= self.flow_entries.len) {
                         const freed = self.expireIdleLocked(
                             now_ns,
-                            @as(u64, config_mod.global.ingress_pressure_idle_ms) * std.time.ns_per_ms,
-                            config_mod.global.ingress_pressure_expire_budget,
+                            @as(u64, cfg.ingress_pressure_idle_ms) * std.time.ns_per_ms,
+                            cfg.ingress_pressure_expire_budget,
                         );
                         if (freed > 0 and self.flow_entries[destination].state.load(.monotonic) == SLOT_USED) {
                             destination = self.findFirstTombstoneLocked() orelse return error.FlowTableFull;
@@ -127,8 +128,8 @@ pub const FlowShard = struct {
         if (first_tombstone == null and self.flow_count >= self.flow_entries.len) {
             _ = self.expireIdleLocked(
                 now_ns,
-                @as(u64, config_mod.global.ingress_pressure_idle_ms) * std.time.ns_per_ms,
-                config_mod.global.ingress_pressure_expire_budget,
+                @as(u64, cfg.ingress_pressure_idle_ms) * std.time.ns_per_ms,
+                cfg.ingress_pressure_expire_budget,
             );
             first_tombstone = self.findFirstTombstoneLocked();
         }

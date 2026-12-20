@@ -151,7 +151,7 @@ pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trai
         self.probe_update_tick +%= 1;
         __worker_telemetry.sampleWorkerTelemetry(self, engine);
         // P3.2: Per-Worker 分片独立 GC 增量平摊回收（单轮最多 32 个，耗时 < 1.5µs）
-        _ = self.shard_gc.runIncrementalGc(self.sessionTable(), 32, now_ns);
+        _ = self.shard_gc.runIncrementalGc(self.sessionTable(), 32, now_ns, self.cfg.time_wait_reclaim_timeout_ms);
     } else {
         self.probe_update_tick +%= 1;
     }

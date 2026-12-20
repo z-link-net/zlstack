@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const config_mod = @import("../config.zig");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const swallowed = @import("../common/swallowed.zig");
 
 const SysctlMutability = enum {
@@ -76,7 +77,7 @@ fn findSysctlSpec(name: []const u8) ?SysctlSpec {
 
 fn writeSysctlEntry(writer: anytype, spec: SysctlSpec) void {
     const log_mod = @import("../common/log.zig");
-    const cfg = config_mod.global;
+    const cfg = bootstrap.config();
     const tag = spec.mutability.label();
     const res = switch (spec.key) {
         .log_level => writer.print("{s} = {s} [{s}]\n", .{ spec.name, @tagName(log_mod.getLevel()), tag }),

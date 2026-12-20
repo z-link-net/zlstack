@@ -1,5 +1,6 @@
 //! UDS 连接关闭处理：批量 close_conn 与连接槽回收。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const cfg_injection = @import("cfg_injection.zig");
 const zig_api = @import("../../abi/zig_api.zig");
@@ -39,9 +40,9 @@ pub fn processConnCloseInternal(worker_id: u16, fd: i32, conn_id: u64, app_opt_c
 fn ownsPhysicalConnection(app: *App, conn_id: u64) bool {
     if (Handle.decodeType(conn_id) != .conn) return false;
     const slot = io.indexConnSlot(Handle.decodeShard(conn_id), Handle.decodeLocalId(conn_id)) orelse return false;
-    conn_state.conn_apps_locks[slot.shard].lock();
-    defer conn_state.conn_apps_locks[slot.shard].unlock();
-    return conn_state.conn_apps[slot.shard][slot.local_id] == app;
+    conn_state.tables.conn_apps_locks[slot.shard].lock();
+    defer conn_state.tables.conn_apps_locks[slot.shard].unlock();
+    return conn_state.tables.conn_apps[slot.shard][slot.local_id] == app;
 }
 
 fn processConnCloseAuthorized(worker_id: u16, fd: i32, conn_id: u64, app_opt_close: ?*App, do_drain: bool, drained: *bool) i32 {
@@ -117,19 +118,19 @@ fn processConnCloseAuthorized(worker_id: u16, fd: i32, conn_id: u64, app_opt_clo
             status = @intFromEnum(zabi.Error.INVALID);
         } else {
             conn_id_to_close = Handle.encode(.conn, slot.local_id, slot.shard);
-            conn_state.conn_apps_locks[slot.shard].lock();
+            conn_state.tables.conn_apps_locks[slot.shard].lock();
             // 认领槽时重新检查：锁释放后所有权可能变化。
             // 重复/外部 close 不能释放该对。
-            if (conn_state.conn_apps[slot.shard][slot.local_id] != caller) {
-                conn_state.conn_apps_locks[slot.shard].unlock();
+            if (conn_state.tables.conn_apps[slot.shard][slot.local_id] != caller) {
+                conn_state.tables.conn_apps_locks[slot.shard].unlock();
                 return @intFromEnum(zabi.Error.INVALID);
             }
-            conn_state.conn_apps[slot.shard][slot.local_id] = null;
-            rx_efd = conn_state.conn_rx_eventfds[slot.shard][slot.local_id];
-            tx_efd = conn_state.conn_tx_eventfds[slot.shard][slot.local_id];
-            conn_state.conn_rx_eventfds[slot.shard][slot.local_id] = -1;
-            conn_state.conn_tx_eventfds[slot.shard][slot.local_id] = -1;
-            conn_state.conn_apps_locks[slot.shard].unlock();
+            conn_state.tables.conn_apps[slot.shard][slot.local_id] = null;
+            rx_efd = conn_state.tables.conn_rx_eventfds[slot.shard][slot.local_id];
+            tx_efd = conn_state.tables.conn_tx_eventfds[slot.shard][slot.local_id];
+            conn_state.tables.conn_rx_eventfds[slot.shard][slot.local_id] = -1;
+            conn_state.tables.conn_tx_eventfds[slot.shard][slot.local_id] = -1;
+            conn_state.tables.conn_apps_locks[slot.shard].unlock();
         }
     }
 
@@ -263,11 +264,11 @@ fn processConnCloseAuthorized(worker_id: u16, fd: i32, conn_id: u64, app_opt_clo
 
 fn removeUdpShardRegistration(caller: *App, shard_handle: u64) void {
     _ = caller.removeRuntimeConn(shard_handle);
-    app_registry.global_apps_lock.lock();
-    if (app_registry.global_listeners.get(shard_handle)) |owner| {
-        if (owner == caller) _ = app_registry.global_listeners.remove(shard_handle);
+    app_registry.registry.global_apps_lock.lock();
+    if (app_registry.registry.global_listeners.get(shard_handle)) |owner| {
+        if (owner == caller) _ = app_registry.registry.global_listeners.remove(shard_handle);
     }
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     caller.removeListener(shard_handle);
 }
 
@@ -340,11 +341,11 @@ test "close_conn: UDS close rejects foreign physical owner without detaching its
     defer deinitCloseTestApp(&attacker);
     const handle = Handle.encode(.conn, 31, 0);
     owner.addConn(handle);
-    conn_state.conn_apps[0][31] = &owner;
-    defer conn_state.conn_apps[0][31] = null;
+    conn_state.tables.conn_apps[0][31] = &owner;
+    defer conn_state.tables.conn_apps[0][31] = null;
     const result = processConnCloseInternal(state.UDS_WORKER_COUNT, -1, handle, &attacker, false);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), result);
-    try std.testing.expect(conn_state.conn_apps[0][31] == &owner);
+    try std.testing.expect(conn_state.tables.conn_apps[0][31] == &owner);
     try std.testing.expect(owner.conn_indices.contains(handle));
 }
 
@@ -353,11 +354,11 @@ test "close_conn: UDS close rejects unregistered caller before touching physical
     defer deinitCloseTestApp(&owner);
     const handle = Handle.encode(.conn, 32, 0);
     owner.addConn(handle);
-    conn_state.conn_apps[0][32] = &owner;
-    defer conn_state.conn_apps[0][32] = null;
+    conn_state.tables.conn_apps[0][32] = &owner;
+    defer conn_state.tables.conn_apps[0][32] = null;
     const result = processConnCloseInternal(state.UDS_WORKER_COUNT, -1, handle, null, false);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), result);
-    try std.testing.expect(conn_state.conn_apps[0][32] == &owner);
+    try std.testing.expect(conn_state.tables.conn_apps[0][32] == &owner);
 }
 
 test "close_conn: UDS close permits owner once and preserves shared App eventfds" {
@@ -374,12 +375,12 @@ test "close_conn: UDS close permits owner once and preserves shared App eventfds
     const local = Handle.decodeLocalId(handle);
     @import("conn_install.zig").installConnAppState(&owner, handle, efd, efd);
     defer {
-        conn_state.conn_apps[shard][local] = null;
-        conn_state.conn_rx_eventfds[shard][local] = -1;
-        conn_state.conn_tx_eventfds[shard][local] = -1;
+        conn_state.tables.conn_apps[shard][local] = null;
+        conn_state.tables.conn_rx_eventfds[shard][local] = -1;
+        conn_state.tables.conn_tx_eventfds[shard][local] = -1;
     }
     try std.testing.expectEqual(@intFromEnum(zabi.Error.SUCCESS), processConnCloseInternal(state.UDS_WORKER_COUNT, -1, handle, &owner, false));
-    try std.testing.expect(conn_state.conn_apps[shard][local] == null);
+    try std.testing.expect(conn_state.tables.conn_apps[shard][local] == null);
     try std.testing.expect(!owner.conn_indices.contains(handle));
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), processConnCloseInternal(state.UDS_WORKER_COUNT, -1, handle, &owner, false));
     var value: u64 = 1;
@@ -420,19 +421,19 @@ test "close_conn: UDS close batch rejects foreign items and keeps partial succes
     const handle = try zig_api.udpOpen(28917);
     @import("conn_install.zig").installConnAppState(&owner, handle, -1, -1);
     const other = Handle.encode(.conn, 33, 0);
-    conn_state.conn_apps[0][33] = &foreign;
-    defer conn_state.conn_apps[0][33] = null;
+    conn_state.tables.conn_apps[0][33] = &foreign;
+    defer conn_state.tables.conn_apps[0][33] = null;
     var req: CloseBatchReq = std.mem.zeroes(CloseBatchReq);
     req.count = 3;
     req.conn_ids[0] = other;
     req.conn_ids[1] = handle;
     req.conn_ids[2] = handle;
-    const before = state_obs.tx_flush_calls.load(.monotonic);
+    const before = state_obs.counters.tx_flush_calls.load(.monotonic);
     const response = processCloseBatch(state.UDS_WORKER_COUNT, -1, req, &owner);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), response.status);
     try std.testing.expectEqual(@as(u32, 1), response.closed_count);
-    try std.testing.expect(conn_state.conn_apps[0][33] == &foreign);
-    try std.testing.expectEqual(before + 1, state_obs.tx_flush_calls.load(.monotonic));
+    try std.testing.expect(conn_state.tables.conn_apps[0][33] == &foreign);
+    try std.testing.expectEqual(before + 1, state_obs.counters.tx_flush_calls.load(.monotonic));
     const unregistered = processCloseBatch(state.UDS_WORKER_COUNT, -1, req, null);
     try std.testing.expectEqual(@as(u32, 0), unregistered.closed_count);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), unregistered.status);
@@ -465,7 +466,7 @@ test "close_conn: UDP owner close reclaims every shard and permits rebind" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    @import("../../config.zig").global.app_shard_count = 3;
+    bootstrap.configMut().app_shard_count = 3;
     const registered = try probe.registerApp(1012);
     var owner = closeTestApp(1012);
     defer deinitCloseTestApp(&owner);
@@ -491,7 +492,7 @@ test "close_conn: UDP secondary close failure retains primary for retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    @import("../../config.zig").global.app_shard_count = 3;
+    bootstrap.configMut().app_shard_count = 3;
     const registered = try probe.registerApp(1013);
     _ = try probe.bindPort(registered, 28924);
     const router = probe.router orelse return error.TestUnexpectedResult;
@@ -576,7 +577,7 @@ test "close_conn: UDP primary close failure permits route cleanup retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    @import("../../config.zig").global.app_shard_count = 3;
+    bootstrap.configMut().app_shard_count = 3;
     const registered = try probe.registerApp(1014);
     _ = try probe.bindPort(registered, 28926);
     const router = probe.router orelse return error.TestUnexpectedResult;
@@ -611,7 +612,7 @@ test "close_conn: UDP foreign route failure preserves primary for retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    @import("../../config.zig").global.app_shard_count = 2;
+    bootstrap.configMut().app_shard_count = 2;
     const registered = try probe.registerApp(1015);
     const other = try probe.registerApp(1016);
     _ = try probe.bindPort(registered, 28928);

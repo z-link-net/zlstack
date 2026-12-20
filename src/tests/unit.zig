@@ -328,7 +328,7 @@ fn deinitAndDestroyTestWorker(source: *worker.AppRuntimeWorker) void {
 
 test "unit: queue local shard can push and pop from queue runtime ingress" {
     const source = try std.testing.allocator.create(worker.AppRuntimeWorker);
-    _ = source.init(std.testing.allocator, 0, 0) catch |err| {
+    _ = source.init(std.testing.allocator, 0, 0, &config_mod.global) catch |err| {
         std.testing.allocator.destroy(source);
         return err;
     };

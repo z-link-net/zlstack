@@ -19,8 +19,8 @@ const TargetListener = struct {
 };
 
 fn findAppAndHandleForListener(listener_id: u64) ?TargetListener {
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
 
     if (Handle.decodeType(listener_id) == .listener) {
         const sid = Handle.decodeShard(listener_id);
@@ -29,7 +29,7 @@ fn findAppAndHandleForListener(listener_id: u64) ?TargetListener {
         if (sid < rt.shards.len) {
             if (rt.shards[sid].sessionTable().getListener(lid)) |l| {
                 const port = l.port;
-                for (app_registry.global_apps.items) |app| {
+                for (app_registry.registry.global_apps.items) |app| {
                     if (app.app_context) |ctx| {
                         if (ctx.stack_runtime.ownsListenerPort(port)) {
                             if (ctx.stack_runtime.getListenerShardHandles(port)) |handles| {
@@ -43,11 +43,11 @@ fn findAppAndHandleForListener(listener_id: u64) ?TargetListener {
         }
     }
 
-    if (app_registry.global_listeners.get(listener_id)) |app| {
+    if (app_registry.registry.global_listeners.get(listener_id)) |app| {
         return .{ .app = app, .handle = listener_id };
     }
 
-    for (app_registry.global_apps.items) |app| {
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.hasListener(listener_id)) {
             return .{ .app = app, .handle = listener_id };
         }
@@ -79,12 +79,12 @@ fn processControlReapedTrafficEvent(shard_idx: u16, ev: anytype) void {
         if (ev.listener_id) |listener_id| {
             const local_id = Handle.decodeLocalId(conn_id);
             // P0-fix: conn_apps 使用 per-shard 锁，global_listeners 仍用 global_apps_lock。
-            conn_state.conn_apps_locks[shard_idx].lock();
+            conn_state.tables.conn_apps_locks[shard_idx].lock();
             const app_for_conn = if (shard_idx < state.MAX_SHARDS and local_id < state.MAX_CONNS_PER_SHARD)
-                conn_state.conn_apps[shard_idx][local_id]
+                conn_state.tables.conn_apps[shard_idx][local_id]
             else
                 null;
-            conn_state.conn_apps_locks[shard_idx].unlock();
+            conn_state.tables.conn_apps_locks[shard_idx].unlock();
 
             if (app_for_conn == null) {
                 if (findAppAndHandleForListener(listener_id)) |target| {

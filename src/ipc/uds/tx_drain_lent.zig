@@ -1,6 +1,7 @@
 //! UDS App TX LENT（UMEM 借出）排空辅助。
 //! 从 tx_drain.zig 拆分：借出描述符校验、LENT 批量组装与冲刷。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
@@ -58,13 +59,12 @@ test "tx_drain: lent payload stays within App partition and one chunk" {
 /// 无论成败，本函数拥有该 chunk 的所有权并负责归还（成功时归还在途所有权
 /// 转移到 owner completion 路径；失败时立即归还借出栈）。
 fn dispatchLentDescriptor(app: *App, desc: ShmDescriptor) void {
-    const config_mod = @import("../../config.zig");
-    if (config_mod.global.backend != .af_xdp) return;
+    if (bootstrap.config().backend != .af_xdp) return;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const queue_count = @max(config_mod.global.af_xdp_queue_count, 1);
+    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
     const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(desc.conn_id)) |b| b.shard_index else 0;
     const lend_queue = @as(u32, shard_idx) % queue_count;
-    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(config_mod.global.af_xdp_queue, queue_count, lend_queue) orelse {
+    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, queue_count, lend_queue) orelse {
         app.recordUnreclaimedLent(1);
         return;
     };
@@ -99,7 +99,7 @@ fn dispatchLentDescriptor(app: *App, desc: ShmDescriptor) void {
         if (err != error.AlreadyClaimed) {
             _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, chunk_idx, generation);
         }
-        _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
         return;
     };
     if (!res.transferred_ownership) {
@@ -113,26 +113,25 @@ fn dispatchLentDescriptor(app: *App, desc: ShmDescriptor) void {
             } else {
                 _ = app.tx_retry_exhausted.fetchAdd(1, .monotonic);
                 _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, chunk_idx, generation);
-                _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
             }
         } else {
             _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, chunk_idx, generation);
         }
     }
     std.log.debug("FLAG_LENT dispatch ok conn_id={} chunk={} payload_len={} frame_len={}", .{ desc.conn_id, chunk_idx, desc.len, res.bytes });
-    _ = state_obs.tx_flush_lent_ok.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.tx_flush_lent_ok.fetchAdd(1, .monotonic);
 }
 
 pub const AppSendLentBatchItem = @import("../../runtime/app/app_protocol_runtime.zig").SendLentBatchItem;
 
 pub fn prepareLentItem(app: *App, desc: ShmDescriptor) ?AppSendLentBatchItem {
-    const config_mod = @import("../../config.zig");
-    if (config_mod.global.backend != .af_xdp) return null;
+    if (bootstrap.config().backend != .af_xdp) return null;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const queue_count = @max(config_mod.global.af_xdp_queue_count, 1);
+    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
     const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(desc.conn_id)) |b| b.shard_index else 0;
     const lend_queue = @as(u32, shard_idx) % queue_count;
-    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(config_mod.global.af_xdp_queue, queue_count, lend_queue) orelse {
+    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, queue_count, lend_queue) orelse {
         app.recordUnreclaimedLent(1);
         return null;
     };
@@ -178,8 +177,7 @@ fn sendAppLentBatchProduction(app: *App, items: []AppSendLentBatchItem) anyerror
 
 fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool, send_batch: SendAppLentBatchFn) bool {
     if (items.len == 0) return false;
-    const config_mod = @import("../../config.zig");
-    const queue_count = @max(config_mod.global.af_xdp_queue_count, 1);
+    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
 
     var batch_error: ?anyerror = null;
     send_batch(app, items) catch |err| {
@@ -196,7 +194,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
         if (item.result_done) {
             if (item.result_error) |err| {
                 if (err == error.AlreadyClaimed) {
-                    _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+                    _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
                     continue;
                 }
                 if (isRetryableAppSendError(err)) {
@@ -206,7 +204,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
                 } else {
                     std.log.warn("AppRuntime TX lent send failed conn_id={} chunk={} err={any}", .{ desc.conn_id, desc.buf_index, err });
                     _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, desc.buf_index, generation);
-                    _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+                    _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
                 }
                 continue;
             }
@@ -225,7 +223,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
                     _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, desc.buf_index, generation);
                 }
             }
-            _ = state_obs.tx_flush_lent_ok.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.tx_flush_lent_ok.fetchAdd(1, .monotonic);
             if (did_dispatch) |dd| dd.* = true;
         } else {
             if (batch_error == null or isRetryableAppSendError(batch_error.?)) {
@@ -234,7 +232,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
                 retry_count += 1;
             } else {
                 _ = app.shm_pool.lendReturnChunkForQueueWithGen(lend_queue, desc.buf_index, generation);
-                _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
             }
         }
     }
@@ -256,7 +254,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
             // 所有权可能已消失，UMEM 索引可能重叠。
             app.recordUnreclaimedLent(1);
             _ = app.tx_retry_exhausted.fetchAdd(1, .monotonic);
-            _ = state_obs.tx_flush_lent_failed.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
         }
     }
     return retry_pending;
@@ -412,10 +410,10 @@ test "tx_drain: lent TX retry exhaustion accounts failed and unreclaimed descrip
         .{ .conn_id = 1, .buf_index = t0.chunk_idx, .offset = 0, .len = 40, .flags = ShmDescriptor.packLendFlags(t0.generation) },
     };
 
-    const before_failed = state_obs.tx_flush_lent_failed.load(.monotonic);
+    const before_failed = state_obs.counters.tx_flush_lent_failed.load(.monotonic);
     const retry_pending = flushAppLentBatchWith(&app, &entries, &items, false, null, MockWouldBlock.mockSend);
     try std.testing.expect(retry_pending);
     try std.testing.expectEqual(@as(u64, 1), app.tx_retry_exhausted.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 1), app.tx_retry_lent_unreclaimed.load(.monotonic));
-    try std.testing.expectEqual(before_failed + 1, state_obs.tx_flush_lent_failed.load(.monotonic));
+    try std.testing.expectEqual(before_failed + 1, state_obs.counters.tx_flush_lent_failed.load(.monotonic));
 }

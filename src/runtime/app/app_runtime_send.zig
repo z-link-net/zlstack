@@ -1,5 +1,6 @@
 //! 从 app_runtime.zig 拆分（纯搬移，行为逐字节一致）：App 发送族（send/sendTo/sendLent/批量 dispatch）及其 handle→shard 解析辅助。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const app_handle = @import("app_handle.zig");
 const app_protocol = @import("app_protocol_runtime.zig");
 const FlowKey = @import("../datapath/ingress_router.zig").FlowKey;
@@ -55,7 +56,7 @@ pub fn resolveUdpProtocolForFlow(self: *AppRuntime, handle_or_port: u64, dst_ip:
 }
 
 test "app_runtime_send: IPv4 UDP reply uses the ingress shard" {
-    var cfg = @import("../../config.zig").global;
+    var cfg = bootstrap.config().*;
     cfg.backend = .tap;
     cfg.app_shard_count = 4;
     const runtime = try AppRuntime.create(std.testing.allocator, 804, 1003, cfg);

@@ -1,5 +1,6 @@
 //! UDS 连接接受（accept）路径：处理 accept_conn 请求、分配 eventfd 并安装连接状态。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const session_mod = @import("../../core/session.zig");
@@ -78,9 +79,9 @@ pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !v
         // 回退到 listener 映射查找 app，否则 conn 无法关联 app，
         // 后续数据交付 no_app 失败（recv_ready=0、curl 超时）。
         if (app_opt == null) {
-            app_registry.global_apps_lock.lock();
-            app_opt = app_registry.global_listeners.get(req.listener_id);
-            app_registry.global_apps_lock.unlock();
+            app_registry.registry.global_apps_lock.lock();
+            app_opt = app_registry.registry.global_listeners.get(req.listener_id);
+            app_registry.registry.global_apps_lock.unlock();
         }
         var pending_sessions: ?*session_mod.SessionTable = null;
         if (app_opt) |app| {
@@ -206,9 +207,9 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
     // 发起 IPC 的 fd；若该 fd 未登记，回退到 listener 映射。
     var app_opt = state.findAppByFdOnWorker(worker_id, fd);
     if (app_opt == null) {
-        app_registry.global_apps_lock.lock();
-        app_opt = app_registry.global_listeners.get(req.listener_id);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        app_opt = app_registry.registry.global_listeners.get(req.listener_id);
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     const use_shared_efd = if (app_opt) |app| (app.rx_efd >= 0 and app.tx_efd >= 0) else false;
@@ -343,8 +344,7 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
         // 把局部 conn_ids 拷入响应载荷（否则 resp.conn_ids 全为 0，
         // app 端 setOwner(0, ...) legacy 分支下溢崩溃）。
         @memcpy(resp.conn_ids[0..accepted], conn_ids[0..accepted]);
-        const config_mod = @import("../../config.zig");
-        const queue_count = @max(config_mod.global.af_xdp_queue_count, 1);
+        const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
         for (0..accepted) |i| {
             const cid = conn_ids[i];
             const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(cid)) |b| b.shard_index else 0;

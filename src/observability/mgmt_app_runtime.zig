@@ -274,7 +274,7 @@ fn snapshotAppResourceLocked(apps: []*uds_app.App, pid: i32) ?AppResourceSnapsho
             .connections = connections,
             .drain_shard = app.drain_shard,
             .tx_scheduled = uds_state.appTxScheduled(app),
-            .tx_work_pending = if (app.drain_shard < uds_state.MAX_SHARDS) sched.tx_work_pending[app.drain_shard].load(.acquire) else false,
+            .tx_work_pending = if (app.drain_shard < uds_state.MAX_SHARDS) sched.flags.tx_work_pending[app.drain_shard].load(.acquire) else false,
             .tx_write_index = app.shm_pool.header.tx_write_index.load(.acquire),
             .tx_read_index = app.shm_pool.header.tx_read_index.load(.acquire),
             .rx_subrings = rx_subrings,
@@ -338,6 +338,6 @@ pub fn writeAppResourceJson(writer: anytype, it: anytype) void {
         return;
     }
 
-    const snapshot = snapshotAppResourceByPid(&app_registry.global_apps, &app_registry.global_apps_lock, pid);
+    const snapshot = snapshotAppResourceByPid(&app_registry.registry.global_apps, &app_registry.registry.global_apps_lock, pid);
     writeAppResourceSnapshot(writer, pid, snapshot);
 }

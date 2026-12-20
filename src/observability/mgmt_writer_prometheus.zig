@@ -1,7 +1,7 @@
 //! Prometheus 文本导出（mgmt_writer_prometheus）
 //! 从 mgmt_writer.zig 拆分：/metrics 指标文本。
-const config_mod = @import("../config.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const stats_mod = @import("stats.zig");
 const lock_metrics = @import("../runtime/core/protocol_lock_metrics.zig");
 const swallowed = @import("../common/swallowed.zig");
@@ -19,7 +19,7 @@ pub fn writePrometheusText(writer: anytype) void {
     const prev_caller = lock_metrics.enterCaller(.metrics);
     defer lock_metrics.exitCaller(prev_caller);
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(config_mod.global.af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
     const drop_diag = mgmt_writer_mod.runtimeDropDiag();
     const drop_total = af_xdp.debugDropCount() + af_xdp.debugRxDropped() + af_xdp.debugTxInvalid() + s.errors;
     const b = stats_mod.globalBatchStats().snapshot();
@@ -130,12 +130,12 @@ pub fn writePrometheusText(writer: anytype) void {
 
     // ── SHM delivery queue / flush batch 观测 ──
     {
-        const dq_sum = state_obs.delivery_queue_depth_sum.load(.monotonic);
-        const dq_samples = state_obs.delivery_queue_depth_samples.load(.monotonic);
-        const dq_max = state_obs.delivery_queue_depth_max.load(.monotonic);
+        const dq_sum = state_obs.counters.delivery_queue_depth_sum.load(.monotonic);
+        const dq_samples = state_obs.counters.delivery_queue_depth_samples.load(.monotonic);
+        const dq_max = state_obs.counters.delivery_queue_depth_max.load(.monotonic);
         const dq_avg: u64 = if (dq_samples > 0) dq_sum / dq_samples else 0;
-        const fi = state_obs.tx_flush_items.load(.monotonic);
-        const fd = state_obs.tx_flush_dispatched.load(.monotonic);
+        const fi = state_obs.counters.tx_flush_items.load(.monotonic);
+        const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
         const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
         writer.writeAll("# TYPE zlstack_delivery_queue_depth_avg gauge\n") catch {
             swallowed.note(.mgmt_io);
@@ -220,7 +220,7 @@ pub fn writePrometheusText(writer: anytype) void {
         }
         var source_is_queue = true;
         if (sampled_queues == 0 and total_lend == 0) {
-            total_lend = config_mod.global.af_xdp_lend_chunks;
+            total_lend = bootstrap.config().af_xdp_lend_chunks;
             free_lend = total_lend;
             source_is_queue = false;
         }

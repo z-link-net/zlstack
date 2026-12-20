@@ -319,9 +319,9 @@ fn emitAfXdpPipelineDiagnostics(rt: *runtime.StackRuntime) void {
 /// 从 statsCallback 抽取：TX_DISPATCH_COUNTERS + TX_DISPATCH_SUB。
 /// 仅读 uds_state 全局原子（此处用文件级 uds_state_mod）与 pipeline 全局，无 rt。
 pub fn emitTxDispatchCounters() void {
-    const desc = state_obs.tx_dispatch_descriptors.load(.monotonic);
-    const efd = state_obs.eventfd_write_count.load(.monotonic);
-    const qfull = state_obs.queue_full_count.load(.monotonic);
+    const desc = state_obs.counters.tx_dispatch_descriptors.load(.monotonic);
+    const efd = state_obs.counters.eventfd_write_count.load(.monotonic);
+    const qfull = state_obs.counters.queue_full_count.load(.monotonic);
     const ratio: u64 = if (desc > 0) (efd * 100) / desc else 0;
 
     var shard_buf: [512]u8 = undefined;
@@ -331,7 +331,7 @@ pub fn emitTxDispatchCounters() void {
         swallowed.note(.observability_best_effort);
     };
     var first = true;
-    for (&state_obs.tx_dispatch_per_shard, 0..) |*c, i| {
+    for (&state_obs.counters.tx_dispatch_per_shard, 0..) |*c, i| {
         const cnt = c.load(.monotonic);
         if (cnt > 0) {
             if (!first) shard_writer.print(",", .{}) catch {
@@ -354,7 +354,7 @@ pub fn emitTxDispatchCounters() void {
         swallowed.note(.observability_best_effort);
     };
     var wake_first = true;
-    for (&state_obs.wake_per_shard, 0..) |*c, i| {
+    for (&state_obs.counters.wake_per_shard, 0..) |*c, i| {
         const cnt = c.load(.monotonic);
         if (cnt > 0) {
             if (!wake_first) wake_writer.print(",", .{}) catch {
@@ -371,8 +371,8 @@ pub fn emitTxDispatchCounters() void {
     };
 
     std.log.warn("TX_DISPATCH_COUNTERS: descriptors={d} eventfd_write={d} ratio={d}% queue_full={d} flush_calls={d} flush_dispatched={d} avg_batch={d} {s} {s}", .{
-        desc,                                      efd,                                            ratio,                                                                                                                qfull,
-        state_obs.tx_flush_calls.load(.monotonic), state_obs.tx_flush_dispatched.load(.monotonic), if (state_obs.tx_flush_dispatched.load(.monotonic) > 0) desc / state_obs.tx_flush_dispatched.load(.monotonic) else 0, shard_fbs.getWritten(),
+        desc,                                               efd,                                                     ratio,                                                                                                                                  qfull,
+        state_obs.counters.tx_flush_calls.load(.monotonic), state_obs.counters.tx_flush_dispatched.load(.monotonic), if (state_obs.counters.tx_flush_dispatched.load(.monotonic) > 0) desc / state_obs.counters.tx_flush_dispatched.load(.monotonic) else 0, shard_fbs.getWritten(),
         wake_fbs.getWritten(),
     });
 
@@ -566,7 +566,7 @@ pub fn emitPipelineRateAndWatchdog(rt: *runtime.StackRuntime, shard_stats: *cons
                 si, shard.worker_id, shard.queue_id, shard.is_io_worker, sd, sc, s_conn, s_init, s_closing, s_closed, lc,
             });
         }
-        const tx_dispatch_wouldblock = state_obs.tx_dispatch_wouldblock.load(.monotonic);
+        const tx_dispatch_wouldblock = state_obs.counters.tx_dispatch_wouldblock.load(.monotonic);
         std.log.warn("PIPELINE_GAUGE: completion_depth={} sockets={} connected={} listeners={} tx_dispatch_depth={} send_wouldblock={}", .{
             total_comp_depth, total_sock_count, total_connected, total_listener_count, total_tx_dispatch_depth, tx_dispatch_wouldblock,
         });

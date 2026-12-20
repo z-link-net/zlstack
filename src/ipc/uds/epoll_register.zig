@@ -2,6 +2,7 @@
 //! 从 server.zig 拆分：epoll fd 增删、TX eventfd 注册、listener 重试定时器、
 //! 待处理 accept 重试。跨组调用 completion_scan 的 AppRuntime 排空。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const state = @import("state.zig");
 const conn_state = @import("state_conn.zig");
 const app_registry = @import("app_registry.zig");
@@ -20,7 +21,6 @@ const zig_api = @import("../../abi/zig_api.zig");
 const conn_install = @import("conn_install.zig");
 const shm_forward = @import("shm_forward.zig");
 const app_handle = @import("../../runtime/app/app_handle.zig");
-const config_mod = @import("../../config.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const util = @import("util.zig");
 const swallowed = @import("../../common/swallowed.zig");
@@ -35,7 +35,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
     }
 
     var pushed_count: usize = 0;
-    const queue_count = @max(config_mod.global.af_xdp_queue_count, 1);
+    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
     var done = false;
     var conn_batch: [64]u64 = undefined;
     var entry_batch: [64]zabi.shm_control.AppAcceptEntry = undefined;
@@ -134,26 +134,26 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
     // MAX_SHARDS × MAX_CONNS_PER_SHARD（16384×5=81920 槽）。
     // 全扫描在高压下每轮消耗 worker 0 全部 CPU，导致 accept_conn/close_conn
     // IPC 处理延迟、close_backlog 积压（c200 劣化根因）。
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
-    for (app_registry.global_apps.items) |app| {
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.stopping.load(.acquire)) continue;
         // P0-PERF: 若 app 拥有共享 tx_efd，只需注册该单一 fd 到 epoll，完全跳过逐连接遍历与 dup
         if (app.tx_efd >= 0) {
-            conn_state.app_tx_epoll_mutex.lock();
-            const existing_epoll_fd = conn_state.app_tx_epoll_source_slots.get(app.tx_efd);
+            conn_state.tables.app_tx_epoll_mutex.lock();
+            const existing_epoll_fd = conn_state.tables.app_tx_epoll_source_slots.get(app.tx_efd);
             var is_registered_for_this_app = false;
             if (existing_epoll_fd) |efd| {
-                if (conn_state.app_tx_epoll_fd_slots.get(efd) == app) {
+                if (conn_state.tables.app_tx_epoll_fd_slots.get(efd) == app) {
                     is_registered_for_this_app = true;
                 } else {
-                    _ = conn_state.app_tx_epoll_source_slots.remove(app.tx_efd);
-                    _ = conn_state.app_tx_epoll_fd_slots.remove(efd);
+                    _ = conn_state.tables.app_tx_epoll_source_slots.remove(app.tx_efd);
+                    _ = conn_state.tables.app_tx_epoll_fd_slots.remove(efd);
                     _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(efd), 0);
                     _ = std.os.linux.close(efd);
                 }
             }
-            conn_state.app_tx_epoll_mutex.unlock();
+            conn_state.tables.app_tx_epoll_mutex.unlock();
             if (!is_registered_for_this_app) {
                 const dup_raw = std.os.linux.syscall1(std.os.linux.SYS.dup, @intCast(app.tx_efd));
                 if (std.os.linux.errno(dup_raw) == .SUCCESS) {
@@ -161,21 +161,21 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
                     var event = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = epoll_tx_fd } };
                     const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_ADD, @intCast(epoll_tx_fd), @intFromPtr(&event));
                     if (std.os.linux.errno(rc) == .SUCCESS) {
-                        conn_state.app_tx_epoll_mutex.lock();
-                        conn_state.app_tx_epoll_source_slots.put(app.tx_efd, epoll_tx_fd) catch {
-                            conn_state.app_tx_epoll_mutex.unlock();
+                        conn_state.tables.app_tx_epoll_mutex.lock();
+                        conn_state.tables.app_tx_epoll_source_slots.put(app.tx_efd, epoll_tx_fd) catch {
+                            conn_state.tables.app_tx_epoll_mutex.unlock();
                             _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                             _ = std.os.linux.close(epoll_tx_fd);
                             continue;
                         };
-                        conn_state.app_tx_epoll_fd_slots.put(epoll_tx_fd, app) catch {
-                            _ = conn_state.app_tx_epoll_source_slots.remove(app.tx_efd);
-                            conn_state.app_tx_epoll_mutex.unlock();
+                        conn_state.tables.app_tx_epoll_fd_slots.put(epoll_tx_fd, app) catch {
+                            _ = conn_state.tables.app_tx_epoll_source_slots.remove(app.tx_efd);
+                            conn_state.tables.app_tx_epoll_mutex.unlock();
                             _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                             _ = std.os.linux.close(epoll_tx_fd);
                             continue;
                         };
-                        conn_state.app_tx_epoll_mutex.unlock();
+                        conn_state.tables.app_tx_epoll_mutex.unlock();
                     } else {
                         _ = std.os.linux.close(epoll_tx_fd);
                     }
@@ -203,9 +203,9 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
             while (app_it.next()) |entry| {
                 const tx_fd = entry.value_ptr.*;
                 if (tx_fd == -1) continue;
-                conn_state.app_tx_epoll_mutex.lock();
-                const already_has = conn_state.app_tx_epoll_source_slots.contains(tx_fd);
-                conn_state.app_tx_epoll_mutex.unlock();
+                conn_state.tables.app_tx_epoll_mutex.lock();
+                const already_has = conn_state.tables.app_tx_epoll_source_slots.contains(tx_fd);
+                conn_state.tables.app_tx_epoll_mutex.unlock();
                 if (already_has) continue;
                 const dup_raw = std.os.linux.syscall1(std.os.linux.SYS.dup, @intCast(tx_fd));
                 if (std.os.linux.errno(dup_raw) != .SUCCESS) continue;
@@ -227,21 +227,21 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
                 var event = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = epoll_tx_fd } };
                 const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_ADD, @intCast(epoll_tx_fd), @intFromPtr(&event));
                 if (std.os.linux.errno(rc) == .SUCCESS) {
-                    conn_state.app_tx_epoll_mutex.lock();
-                    conn_state.app_tx_epoll_source_slots.put(duplicate.source_fd, epoll_tx_fd) catch {
-                        conn_state.app_tx_epoll_mutex.unlock();
+                    conn_state.tables.app_tx_epoll_mutex.lock();
+                    conn_state.tables.app_tx_epoll_source_slots.put(duplicate.source_fd, epoll_tx_fd) catch {
+                        conn_state.tables.app_tx_epoll_mutex.unlock();
                         _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                         _ = std.os.linux.close(epoll_tx_fd);
                         continue;
                     };
-                    conn_state.app_tx_epoll_fd_slots.put(epoll_tx_fd, app) catch {
-                        _ = conn_state.app_tx_epoll_source_slots.remove(duplicate.source_fd);
-                        conn_state.app_tx_epoll_mutex.unlock();
+                    conn_state.tables.app_tx_epoll_fd_slots.put(epoll_tx_fd, app) catch {
+                        _ = conn_state.tables.app_tx_epoll_source_slots.remove(duplicate.source_fd);
+                        conn_state.tables.app_tx_epoll_mutex.unlock();
                         _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                         _ = std.os.linux.close(epoll_tx_fd);
                         continue;
                     };
-                    conn_state.app_tx_epoll_mutex.unlock();
+                    conn_state.tables.app_tx_epoll_mutex.unlock();
                 } else {
                     _ = std.os.linux.close(epoll_tx_fd);
                 }
@@ -263,29 +263,29 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
             const local_id = zabi.Handle.decodeLocalId(conn_id);
             if (shard_idx >= state.MAX_SHARDS or local_id >= state.MAX_CONNS_PER_SHARD) continue;
             var epoll_tx_fd: i32 = -1;
-            conn_state.conn_apps_locks[shard_idx].lock();
-            const tx_fd = conn_state.conn_tx_eventfds[shard_idx][local_id];
-            const already = conn_state.conn_tx_epoll_registered[shard_idx][local_id];
+            conn_state.tables.conn_apps_locks[shard_idx].lock();
+            const tx_fd = conn_state.tables.conn_tx_eventfds[shard_idx][local_id];
+            const already = conn_state.tables.conn_tx_epoll_registered[shard_idx][local_id];
             if (tx_fd != -1 and !already) {
                 const dup_raw = std.os.linux.syscall1(std.os.linux.SYS.dup, @intCast(tx_fd));
                 if (std.os.linux.errno(dup_raw) == .SUCCESS) epoll_tx_fd = @intCast(dup_raw);
             }
-            conn_state.conn_apps_locks[shard_idx].unlock();
+            conn_state.tables.conn_apps_locks[shard_idx].unlock();
             if (epoll_tx_fd == -1) continue;
             var event = std.os.linux.epoll_event{ .events = std.os.linux.EPOLL.IN, .data = .{ .fd = epoll_tx_fd } };
             const rc = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_ADD, @intCast(epoll_tx_fd), @intFromPtr(&event));
             if (std.os.linux.errno(rc) == .SUCCESS) {
-                conn_state.conn_apps_locks[shard_idx].lock();
-                conn_state.conn_tx_epoll_fds[shard_idx][local_id] = epoll_tx_fd;
-                conn_state.conn_tx_epoll_registered[shard_idx][local_id] = true;
-                conn_state.conn_apps_locks[shard_idx].unlock();
-                conn_state.tx_epoll_fd_slots.put(epoll_tx_fd, .{ .shard = shard_idx, .local_id = local_id }) catch {
+                conn_state.tables.conn_apps_locks[shard_idx].lock();
+                conn_state.tables.conn_tx_epoll_fds[shard_idx][local_id] = epoll_tx_fd;
+                conn_state.tables.conn_tx_epoll_registered[shard_idx][local_id] = true;
+                conn_state.tables.conn_apps_locks[shard_idx].unlock();
+                conn_state.tables.tx_epoll_fd_slots.put(epoll_tx_fd, .{ .shard = shard_idx, .local_id = local_id }) catch {
                     _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                     _ = std.os.linux.close(epoll_tx_fd);
-                    conn_state.conn_apps_locks[shard_idx].lock();
-                    conn_state.conn_tx_epoll_fds[shard_idx][local_id] = -1;
-                    conn_state.conn_tx_epoll_registered[shard_idx][local_id] = false;
-                    conn_state.conn_apps_locks[shard_idx].unlock();
+                    conn_state.tables.conn_apps_locks[shard_idx].lock();
+                    conn_state.tables.conn_tx_epoll_fds[shard_idx][local_id] = -1;
+                    conn_state.tables.conn_tx_epoll_registered[shard_idx][local_id] = false;
+                    conn_state.tables.conn_apps_locks[shard_idx].unlock();
                 };
             } else {
                 _ = std.os.linux.close(epoll_tx_fd);
@@ -295,22 +295,22 @@ pub fn registerTxEventFds(epoll_fd: i32) void {
 }
 pub fn unregisterMissingTxEventFds(epoll_fd: i32) void {
     // P0-FIX 2026-08-04: 只遍历活跃连接（app.conns），不再全扫描。
-    app_registry.global_apps_lock.lock();
-    defer app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
 
     // 清理已断开 App 的共享 TX eventfd
-    conn_state.app_tx_epoll_mutex.lock();
+    conn_state.tables.app_tx_epoll_mutex.lock();
     var stale_source_fds: [64]struct { src: i32, epoll: i32 } = undefined;
     var stale_count: usize = 0;
-    var it_app = conn_state.app_tx_epoll_source_slots.iterator();
+    var it_app = conn_state.tables.app_tx_epoll_source_slots.iterator();
     while (it_app.next()) |entry| {
         const src_fd = entry.key_ptr.*;
         const epoll_tx_fd = entry.value_ptr.*;
-        const app_opt = conn_state.app_tx_epoll_fd_slots.get(epoll_tx_fd);
+        const app_opt = conn_state.tables.app_tx_epoll_fd_slots.get(epoll_tx_fd);
         var still_alive = false;
         if (app_opt) |a| {
             if (!a.stopping.load(.acquire)) {
-                for (app_registry.global_apps.items) |pub_app| {
+                for (app_registry.registry.global_apps.items) |pub_app| {
                     if (pub_app == a and a.tx_efd == src_fd) {
                         still_alive = true;
                         break;
@@ -324,14 +324,14 @@ pub fn unregisterMissingTxEventFds(epoll_fd: i32) void {
         }
     }
     for (stale_source_fds[0..stale_count]) |stale| {
-        _ = conn_state.app_tx_epoll_source_slots.remove(stale.src);
-        _ = conn_state.app_tx_epoll_fd_slots.remove(stale.epoll);
+        _ = conn_state.tables.app_tx_epoll_source_slots.remove(stale.src);
+        _ = conn_state.tables.app_tx_epoll_fd_slots.remove(stale.epoll);
         _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(stale.epoll), 0);
         _ = std.os.linux.close(stale.epoll);
     }
-    conn_state.app_tx_epoll_mutex.unlock();
+    conn_state.tables.app_tx_epoll_mutex.unlock();
 
-    for (app_registry.global_apps.items) |app| {
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.stopping.load(.acquire)) continue;
         app.conns_lock.lock();
         const conns = app.conns.items;
@@ -341,25 +341,25 @@ pub fn unregisterMissingTxEventFds(epoll_fd: i32) void {
             const shard_idx = zabi.Handle.decodeShard(conn_id);
             const local_id = zabi.Handle.decodeLocalId(conn_id);
             if (shard_idx >= state.MAX_SHARDS or local_id >= state.MAX_CONNS_PER_SHARD) continue;
-            conn_state.conn_apps_locks[shard_idx].lock();
-            if (!conn_state.conn_tx_epoll_registered[shard_idx][local_id]) {
-                conn_state.conn_apps_locks[shard_idx].unlock();
+            conn_state.tables.conn_apps_locks[shard_idx].lock();
+            if (!conn_state.tables.conn_tx_epoll_registered[shard_idx][local_id]) {
+                conn_state.tables.conn_apps_locks[shard_idx].unlock();
                 continue;
             }
-            const still_valid = conn_state.conn_tx_eventfds[shard_idx][local_id] != -1 and conn_state.conn_apps[shard_idx][local_id] != null;
-            const epoll_tx_fd = conn_state.conn_tx_epoll_fds[shard_idx][local_id];
+            const still_valid = conn_state.tables.conn_tx_eventfds[shard_idx][local_id] != -1 and conn_state.tables.conn_apps[shard_idx][local_id] != null;
+            const epoll_tx_fd = conn_state.tables.conn_tx_epoll_fds[shard_idx][local_id];
             if (!still_valid) {
                 if (epoll_tx_fd != -1) {
-                    conn_state.conn_apps_locks[shard_idx].unlock();
+                    conn_state.tables.conn_apps_locks[shard_idx].unlock();
                     _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(epoll_tx_fd), 0);
                     _ = std.os.linux.close(epoll_tx_fd);
-                    _ = conn_state.tx_epoll_fd_slots.remove(epoll_tx_fd);
-                    conn_state.conn_apps_locks[shard_idx].lock();
+                    _ = conn_state.tables.tx_epoll_fd_slots.remove(epoll_tx_fd);
+                    conn_state.tables.conn_apps_locks[shard_idx].lock();
                 }
-                conn_state.conn_tx_epoll_fds[shard_idx][local_id] = -1;
-                conn_state.conn_tx_epoll_registered[shard_idx][local_id] = false;
+                conn_state.tables.conn_tx_epoll_fds[shard_idx][local_id] = -1;
+                conn_state.tables.conn_tx_epoll_registered[shard_idx][local_id] = false;
             }
-            conn_state.conn_apps_locks[shard_idx].unlock();
+            conn_state.tables.conn_apps_locks[shard_idx].unlock();
         }
     }
 }
@@ -372,7 +372,7 @@ pub fn noteTxFdReady(fd: i32) bool {
         dt.tick +%= 1;
         if (dt.tick % 512 == 1) {
             std.log.warn("NOTE_TX_DIAG fd={d} app_slots={d} legacy_slots={d}", .{
-                fd, conn_state.app_tx_epoll_fd_slots.count(), conn_state.tx_epoll_fd_slots.count(),
+                fd, conn_state.tables.app_tx_epoll_fd_slots.count(), conn_state.tables.tx_epoll_fd_slots.count(),
             });
         }
     }
@@ -380,9 +380,9 @@ pub fn noteTxFdReady(fd: i32) bool {
     // conn_apps/conn_tx_epoll_fds 也只由 UDS 线程写入，处理 worker 读。
     // 指针读在 x86-64 上是原子的；app.stopping 提供拆卸期间的保护。
     // P1-opt: 来自已关闭连接的过期事件是良性的 —— 静默返回。
-    conn_state.app_tx_epoll_mutex.lock();
-    const app_opt = conn_state.app_tx_epoll_fd_slots.get(fd);
-    conn_state.app_tx_epoll_mutex.unlock();
+    conn_state.tables.app_tx_epoll_mutex.lock();
+    const app_opt = conn_state.tables.app_tx_epoll_fd_slots.get(fd);
+    conn_state.tables.app_tx_epoll_mutex.unlock();
     if (app_opt) |app| {
         if (app.stopping.load(.acquire)) return false;
         // 在发布工作前消费事件。否则 drain
@@ -392,9 +392,9 @@ pub fn noteTxFdReady(fd: i32) bool {
         state.noteAppTxReady(app);
         return true;
     }
-    const slot = conn_state.tx_epoll_fd_slots.get(fd) orelse return false;
-    if (conn_state.conn_tx_epoll_fds[slot.shard][slot.local_id] != fd) return false;
-    const app = conn_state.conn_apps[slot.shard][slot.local_id] orelse return false;
+    const slot = conn_state.tables.tx_epoll_fd_slots.get(fd) orelse return false;
+    if (conn_state.tables.conn_tx_epoll_fds[slot.shard][slot.local_id] != fd) return false;
+    const app = conn_state.tables.conn_apps[slot.shard][slot.local_id] orelse return false;
     if (app.stopping.load(.acquire)) return false;
     drainEventFd(fd);
     state.noteAppTxReady(app);
@@ -404,17 +404,17 @@ pub fn noteTxFdReady(fd: i32) bool {
 pub fn setClientInterestForApp(app: *App, wants_write: bool) void {
     const worker_id = app.client_worker_id;
     if (worker_id >= state.UDS_WORKER_COUNT) return;
-    const epoll_fd = worker_tables.worker_epoll_fds[worker_id];
+    const epoll_fd = worker_tables.tables.worker_epoll_fds[worker_id];
     if (epoll_fd == -1) return;
     setClientInterest(epoll_fd, app.socket_fd, wants_write);
 }
 pub fn armListenerRetryTimer(worker_id: u16, armed: bool) void {
     _ = armed;
     if (worker_id >= state.UDS_WORKER_COUNT) return;
-    const fd = retry_wake.per_worker_retry_timer_fds[worker_id];
+    const fd = retry_wake.shared.per_worker_retry_timer_fds[worker_id];
     if (fd == -1) return;
     // P0-FIX: 保持常驻 20ms 心跳扫描，防止系统进入空闲后，异步推入的 completion 丢失唤醒陷入死锁。
-    const interval_ns: i64 = @intCast(@as(u64, config_mod.global.uds_retry_timer_interval_ms) * std.time.ns_per_ms);
+    const interval_ns: i64 = @intCast(@as(u64, bootstrap.config().uds_retry_timer_interval_ms) * std.time.ns_per_ms);
     const spec = std.os.linux.itimerspec{
         .it_interval = .{ .sec = 0, .nsec = interval_ns },
         .it_value = .{ .sec = 0, .nsec = interval_ns },

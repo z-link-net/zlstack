@@ -13,17 +13,27 @@ const App = app_mod.App;
 
 pub const MAX_APPS = limits.MAX_APPS;
 
-pub var global_apps = std.ArrayList(*App).empty;
-pub var global_apps_lock = app_mod.Mutex{};
-pub var global_listeners = std.AutoHashMap(u64, *App).init(std.heap.c_allocator);
-pub var app_id_bitmap: std.bit_set.IntegerBitSet(MAX_APPS) = std.bit_set.IntegerBitSet(MAX_APPS).initEmpty();
+pub const AppRegistryState = struct {
+    global_apps: std.ArrayList(*App),
+    global_apps_lock: app_mod.Mutex,
+    global_listeners: std.AutoHashMap(u64, *App),
+    app_id_bitmap: std.bit_set.IntegerBitSet(MAX_APPS),
+};
+
+/// 控制面 App/listener 注册表唯一实例（原 4 个模块级变量收敛为单一结构体）。
+pub var registry: AppRegistryState = .{
+    .global_apps = std.ArrayList(*App).empty,
+    .global_apps_lock = app_mod.Mutex{},
+    .global_listeners = std.AutoHashMap(u64, *App).init(std.heap.c_allocator),
+    .app_id_bitmap = std.bit_set.IntegerBitSet(MAX_APPS).initEmpty(),
+};
 
 /// 从位图中分配空闲的 app_id (1 .. MAX_APPS)；若超过 MAX_APPS 个活跃 App 则返回 null (fail-closed)
 pub fn allocateAppId() ?u32 {
     var i: usize = 0;
     while (i < MAX_APPS) : (i += 1) {
-        if (!app_id_bitmap.isSet(i)) {
-            app_id_bitmap.set(i);
+        if (!registry.app_id_bitmap.isSet(i)) {
+            registry.app_id_bitmap.set(i);
             return @intCast(i + 1);
         }
     }
@@ -33,6 +43,6 @@ pub fn allocateAppId() ?u32 {
 /// 释放 app_id 归还给位图
 pub fn releaseAppId(app_id: u32) void {
     if (app_id >= 1 and app_id <= MAX_APPS) {
-        app_id_bitmap.unset(app_id - 1);
+        registry.app_id_bitmap.unset(app_id - 1);
     }
 }

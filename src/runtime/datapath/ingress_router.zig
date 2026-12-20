@@ -76,6 +76,8 @@ const UdpReservationEntry = ingress_cid.UdpReservationEntry;
 
 pub const IngressRouter = struct {
     allocator: std.mem.Allocator,
+    /// 生效配置快照指针（阶段 4：由 bootstrap 在生产创建点注入；测试为 null 时回退 bootstrap.config()）。
+    cfg: ?*const config_mod.Config = null,
     shards: []FlowShard,
     cid_shards: []CidShard,
     listener_entries: []ListenerEntry,

@@ -114,7 +114,7 @@ pub const AppProbe = struct {
         const handle = try self.manager.allocateRuntimeHandle(1);
         errdefer self.manager.releaseRuntimeHandle(handle);
 
-        const context = try self.manager.createAppContextWithHandle(app_id, handle);
+        const context = try self.manager.createAppContextWithHandle(app_id, handle, &config_mod.global);
         errdefer {
             if (self.manager.unregisterAppStack(app_id)) |removed| removed.deinit();
         }

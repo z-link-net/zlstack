@@ -2,7 +2,7 @@
 //! 从 server.zig 拆分：交付 ack/重试入队、已通知 efd 去重、
 //! flushAppDelivery/AppDeliveries、丢弃条目的缓冲区释放与 SHM 环回收。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -26,7 +26,7 @@ fn drainCloseRingForApp(worker_id: u16, app: *App) void {
         for (close_entries[0..count]) |entry| {
             const status = close_conn.processConnClose(worker_id, -1, entry.conn_id, app);
             if (status != 0) log.warnRateLimited(&close_warn_limiter, "SHM close failed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
-            if (@import("../../config.zig").global.debug) std.log.warn("SHM close observed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
+            if (bootstrap.config().debug) std.log.warn("SHM close observed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
         }
     }
     var conn_ids: [zabi.ipc.CLOSE_BATCH_MAX]u64 = undefined;
@@ -85,7 +85,7 @@ fn pushBackRemaining(app: *App, batch: []const app_mod.DeliveryItem, from: usize
         // 条目并释放其 buffer，以防 daemon 崩溃。
         if (!pushRetry(app, batch[j])) {
             releaseDroppedItemBuffer(app, batch[j]);
-            _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
         }
     }
 }
@@ -115,7 +115,7 @@ fn notifiedEfdMark(efds: *[NOTIFIED_EFD_SLOTS]i32, efd: i32) void {
 }
 fn flushAppDelivery(app: *App) void {
     if (app.stopping.load(.acquire)) return;
-    _ = state_obs.delivery_flush_calls.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.delivery_flush_calls.fetchAdd(1, .monotonic);
 
     if (app.delivery_ack_pending) |item| {
         if (!enqueueDeliveryAck(app, item)) return;
@@ -140,7 +140,7 @@ fn flushAppDelivery(app: *App) void {
                     app.delivery_ack_pending = item;
                     if (!enqueueDeliveryAck(app, item)) return;
                 }
-                _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             },
         }
     }
@@ -154,7 +154,7 @@ fn flushAppDelivery(app: *App) void {
         app.delivery_retry_count == 0 and
         app.delivery_queue.len() == 0)
     {
-        _ = state_obs.delivery_flush_empty.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.delivery_flush_empty.fetchAdd(1, .monotonic);
         return;
     }
 
@@ -185,7 +185,7 @@ fn flushAppDelivery(app: *App) void {
     if (batch_count < BATCH_SIZE)
         batch_count += app.delivery_queue.popBatch(batch[batch_count..]);
     if (batch_count == 0) {
-        _ = state_obs.delivery_flush_empty.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.delivery_flush_empty.fetchAdd(1, .monotonic);
         return;
     }
 
@@ -213,11 +213,11 @@ fn flushAppDelivery(app: *App) void {
         if (sub_ring == prev_sub_ring) ring_adjacent += 1;
         prev_sub_ring = sub_ring;
     }
-    _ = state_obs.delivery_flush_ring_items.fetchAdd(batch_count, .monotonic);
-    _ = state_obs.delivery_flush_ring_adjacent.fetchAdd(ring_adjacent, .monotonic);
+    _ = state_obs.counters.delivery_flush_ring_items.fetchAdd(batch_count, .monotonic);
+    _ = state_obs.counters.delivery_flush_ring_adjacent.fetchAdd(ring_adjacent, .monotonic);
     // B0：导出 retry backlog 最大排队年龄（此前仅 >100ms warn 日志，非计数）。
     if (oldest_age > 0) {
-        _ = state_obs.delivery_retry_age_max_ns.fetchMax(oldest_age, .monotonic);
+        _ = state_obs.counters.delivery_retry_age_max_ns.fetchMax(oldest_age, .monotonic);
     }
     if (oldest_age > 100 * std.time.ns_per_ms) {
         const t_now_ms = monotonicNowNs() / std.time.ns_per_ms;
@@ -260,7 +260,7 @@ fn flushAppDelivery(app: *App) void {
             committed_count += 1;
         } else {
             if (committed_count != 0) {
-                _ = state_obs.delivery_flush_partial.fetchAdd(1, .monotonic); // B0：批次部分成功（已发布前缀后遇失败）
+                _ = state_obs.counters.delivery_flush_partial.fetchAdd(1, .monotonic); // B0：批次部分成功（已发布前缀后遇失败）
             }
             // B0：区分 push_lock 争用与环满（此前一律混计 delivery_flush_shm_full）
             state.recordDeliveryPushFailure(push_res == .lock_contended);
@@ -282,7 +282,7 @@ fn flushAppDelivery(app: *App) void {
             // 注意：ring 非空不能作为跳过条件：Worker 可能在还有积压时已入睡眠。
             const skip_write = state.appIsAwake(app);
             if (skip_write) {
-                _ = state_obs.delivery_efd_skipped.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.delivery_efd_skipped.fetchAdd(1, .monotonic);
                 notifiedEfdMark(&notified_efds, item.rx_efd);
             } else {
                 switch (state.writeRxEfd(item)) {
@@ -293,7 +293,7 @@ fn flushAppDelivery(app: *App) void {
                     },
                     .retry => {
                         _ = app.app_context.?.path_eventfd_retry.fetchAdd(1, .monotonic);
-                        _ = state_obs.delivery_flush_efd_retry.fetchAdd(1, .monotonic);
+                        _ = state_obs.counters.delivery_flush_efd_retry.fetchAdd(1, .monotonic);
                         // 描述符已提交。只保留通知
                         // 令牌，下一轮重试写入。
                         app.delivery_wake_pending = item;
@@ -305,7 +305,7 @@ fn flushAppDelivery(app: *App) void {
                         _ = app.app_context.?.path_eventfd_dropped.fetchAdd(1, .monotonic);
                         // 即使旧 eventfd 已消失，描述符仍在 RX ring 中可见；
                         // 拆除会排空已提交的 buffer。
-                        _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+                        _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
                     },
                 }
             }
@@ -318,7 +318,7 @@ fn flushAppDelivery(app: *App) void {
         if (item.ack_required) {
             app.delivery_ack_pending = item;
             if (!enqueueDeliveryAck(app, item)) {
-                _ = state_obs.delivery_flush_ack_full.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.delivery_flush_ack_full.fetchAdd(1, .monotonic);
                 pushBackRemaining(app, batch[0..batch_count], i + 1);
                 exited_early = true;
                 break;
@@ -330,7 +330,7 @@ fn flushAppDelivery(app: *App) void {
     if (exited_early) return;
     // 批次直方图
     const bucket: usize = if (batch_count >= 1024) 10 else if (batch_count >= 512) 9 else if (batch_count >= 256) 8 else if (batch_count >= 128) 7 else if (batch_count >= 64) 6 else if (batch_count >= 32) 5 else if (batch_count >= 16) 4 else if (batch_count >= 8) 3 else if (batch_count >= 4) 2 else if (batch_count >= 2) 1 else 0;
-    _ = state_obs.delivery_flush_batch_hist[bucket].fetchAdd(1, .monotonic);
+    _ = state_obs.counters.delivery_flush_batch_hist[bucket].fetchAdd(1, .monotonic);
 }
 /// 释放被丢弃 delivery 条目持有的 SHM buffer（makeRecvItem 已 allocBuffer）。
 /// terminal 条目 buf_index=0 无缓冲，releaseBuffer 自带越界保护。
@@ -348,7 +348,7 @@ fn reclaimShmRingSlot(app: *App) void {
             if (dropped_desc.buf_index > 0 and dropped_desc.buf_index < app.shm_pool.ref_counts.len) {
                 app.shm_pool.releaseBuffer(dropped_desc.buf_index);
             }
-            _ = state_obs.shm_ring_force_reclaim.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.shm_ring_force_reclaim.fetchAdd(1, .monotonic);
         }
     } else if (occ == 0) {
         // P0-HEAL: 如果 occupancy 为 0（读指针已赶上写指针，ring 实为空），
@@ -414,9 +414,9 @@ pub fn flushAppDeliveries(worker_id: u16) void {
     // 普通轻度队列排队保持 10us 微秒级快速流转。
     if (has_pending) {
         const sleep_us: u64 = if (has_retry)
-            config_mod.global.delivery_retry_sleep_us
+            bootstrap.config().delivery_retry_sleep_us
         else
-            config_mod.global.delivery_idle_sleep_us;
+            bootstrap.config().delivery_idle_sleep_us;
         const sleep_ns: u64 = sleep_us * std.time.ns_per_us;
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(sleep_ns) }, null);
         state.signalDeliveryWorkForWorker(worker_id);

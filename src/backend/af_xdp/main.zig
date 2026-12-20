@@ -6,6 +6,7 @@ const std = @import("std");
 const util = @import("../../common/util.zig");
 const zlink = @import("zlink");
 const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const ring_mod = @import("../../common/ring.zig");
 const event_flags = @import("../../core/event_flags.zig");
 const stats_mod = @import("../../observability/stats.zig");
@@ -65,8 +66,6 @@ pub var loopback = ring_mod.ByteRing(512 * 1024){};
 
 pub threadlocal var wakeup_count: usize = 0;
 
-var g_event_flags = event_flags.GlobalEventFlags{};
-
 var g_cached_pid: std.atomic.Value(i32) = std.atomic.Value(i32).init(0);
 
 pub const MAX_QUEUES = types_mod.MAX_QUEUES;
@@ -84,24 +83,30 @@ pub const RealCtx = types_mod.RealCtx;
 var real_contexts_bytes: [MAX_QUEUES * @sizeOf(RealCtx)]u8 align(@alignOf(RealCtx)) = std.mem.zeroes([MAX_QUEUES * @sizeOf(RealCtx)]u8);
 pub var real_contexts: []RealCtx = @as([*]RealCtx, @ptrCast(&real_contexts_bytes))[0..MAX_QUEUES];
 
-var g_queue_manager: ?queue_manager_mod.QueueManager = null;
-
-var g_numa_manager: ?numa_manager_mod.NumaManager = null;
-var g_port_registry: ?port_registry.PortRegistry = null;
+/// AF_XDP 运行时全局状态：收敛原 5 个分散的模块级全局（队列/NUMA/端口注册表/
+/// XSK 健康采样），降低顶层可变状态数量；跨文件 API 通过既有访问函数读取。
+const RuntimeState = struct {
+    queue_manager: ?queue_manager_mod.QueueManager = null,
+    numa_manager: ?numa_manager_mod.NumaManager = null,
+    port_registry: ?port_registry.PortRegistry = null,
+    xsk_health_last_rx: [MAX_QUEUES]u64 = [_]u64{0} ** MAX_QUEUES,
+    xsk_health_zero_streak: [MAX_QUEUES]u32 = [_]u32{0} ** MAX_QUEUES,
+};
+var g_state = RuntimeState{};
 
 pub fn initNumaManager(allocator: std.mem.Allocator) !void {
-    g_numa_manager = try numa_manager_mod.NumaManager.init(allocator);
+    g_state.numa_manager = try numa_manager_mod.NumaManager.init(allocator);
 }
 
 pub fn deinitNumaManager() void {
-    if (g_numa_manager) |*nm| {
+    if (g_state.numa_manager) |*nm| {
         nm.deinit();
-        g_numa_manager = null;
+        g_state.numa_manager = null;
     }
 }
 
 pub fn getNumaManager() ?*numa_manager_mod.NumaManager {
-    if (g_numa_manager) |*nm| {
+    if (g_state.numa_manager) |*nm| {
         return nm;
     }
     return null;
@@ -114,18 +119,18 @@ pub fn numaTopology() umem.NumaTopology {
 }
 
 pub fn initQueueManager(allocator: std.mem.Allocator, queue_count: u32, base_queue: u32) !void {
-    g_queue_manager = try queue_manager_mod.QueueManager.init(allocator, queue_count, base_queue);
+    g_state.queue_manager = try queue_manager_mod.QueueManager.init(allocator, queue_count, base_queue);
 }
 
 pub fn deinitQueueManager() void {
-    if (g_queue_manager) |*qm| {
+    if (g_state.queue_manager) |*qm| {
         qm.deinit();
-        g_queue_manager = null;
+        g_state.queue_manager = null;
     }
 }
 
 pub fn getQueueManager() ?*queue_manager_mod.QueueManager {
-    if (g_queue_manager) |*qm| {
+    if (g_state.queue_manager) |*qm| {
         return qm;
     }
     return null;
@@ -275,8 +280,8 @@ fn initPacketBufs(
             .data_len = 0,
             .owner_core = @intCast(queue),
             .refcnt = 0,
-            .ol_flags = (if (disable_checksum or config_mod.global.offload_rx_checksum) zlink.buffer.OL_RX_CSUM_OK else 0) |
-                (if (config_mod.global.offload_rx_gro) zlink.buffer.OL_RX_GRO else 0),
+            .ol_flags = (if (disable_checksum or bootstrap.config().offload_rx_checksum) zlink.buffer.OL_RX_CSUM_OK else 0) |
+                (if (bootstrap.config().offload_rx_gro) zlink.buffer.OL_RX_GRO else 0),
             .next = null,
             .l2_len = 0,
             .l3_len = 0,
@@ -338,15 +343,15 @@ fn wakeupHook() void {
 fn allocUmem(fd: i32) ![]align(4096) u8 {
     const umem_bytes = current_ctx.?.umem_bytes;
     std.log.info("DEBUG allocUmem: fd={} umem_bytes={} ctx_queue={}", .{ fd, umem_bytes, current_ctx.?.queue });
-    const fill_entries: u32 = config_mod.global.af_xdp_fill_entries;
-    const comp_entries: u32 = config_mod.global.af_xdp_comp_entries;
+    const fill_entries: u32 = bootstrap.config().af_xdp_fill_entries;
+    const comp_entries: u32 = bootstrap.config().af_xdp_comp_entries;
     var umem_ctx = umem.UmemContext{
         .umem_fd = current_ctx.?.umem_fd,
         .umem_mem = current_ctx.?.umem_mem,
     };
     // 2026-09-09: 1GB (→2MB → plain) 巨页分配链 + NUMA mbind。
     // 巨页分配仅在 af_xdp_hugepages=true 时启用；否则走既有 plain mmap。
-    const result = if (config_mod.global.af_xdp_hugepages)
+    const result = if (bootstrap.config().af_xdp_hugepages)
         try umem.allocUmemHuge(fd, umem_bytes, &umem_ctx, fill_entries, comp_entries)
     else
         try umem.allocUmem(fd, umem_bytes, &umem_ctx, fill_entries, comp_entries);
@@ -364,7 +369,7 @@ fn allocUmem(fd: i32) ![]align(4096) u8 {
 /// 探测网卡直连 NUMA 节点并对 UMEM 执行 mbind。返回成功绑定的节点，
 /// 无有效节点/绑定失败返回 null（回退 first-touch 策略）。
 fn probeNicNumaNodeAndBind(umem_mem: []align(4096) u8) ?i32 {
-    const iface = config_mod.global.af_xdp_iface orelse {
+    const iface = bootstrap.config().af_xdp_iface orelse {
         umem.g_numa_topology.probe = .no_iface;
         umem.queryUmemPageNodes(umem_mem);
         return null;
@@ -402,13 +407,13 @@ fn setupXskRings() !void {
     }
     if (current_ctx.?.umem_bytes == 0) {
         current_ctx.?.umem_bytes = cfg_helpers.parseUmemBytes();
-        current_ctx.?.rx_entries = config_mod.global.af_xdp_rx_entries;
-        current_ctx.?.tx_entries = config_mod.global.af_xdp_tx_entries;
-        current_ctx.?.ifindex = lifecycle.resolveIfindex(config_mod.global.af_xdp_iface orelse "") catch 0;
+        current_ctx.?.rx_entries = bootstrap.config().af_xdp_rx_entries;
+        current_ctx.?.tx_entries = bootstrap.config().af_xdp_tx_entries;
+        current_ctx.?.ifindex = lifecycle.resolveIfindex(bootstrap.config().af_xdp_iface orelse "") catch 0;
     }
 
-    const fill_entries: u32 = config_mod.global.af_xdp_fill_entries;
-    const comp_entries: u32 = config_mod.global.af_xdp_comp_entries;
+    const fill_entries: u32 = bootstrap.config().af_xdp_fill_entries;
+    const comp_entries: u32 = bootstrap.config().af_xdp_comp_entries;
     const rx_entries = current_ctx.?.rx_entries;
     const tx_entries = current_ctx.?.tx_entries;
 
@@ -448,7 +453,7 @@ fn setupXskRings() !void {
         std.log.err("setupXskRings: D-4 reclaim reservoir(ring+pending+overflow={d}) < num_chunks={d} — UMEM 超过 free-ring 寄存容量，队列聚集/属主停滞下 UMEM 地址回收可能触底泄漏；请缩小 af_xdp umem_bytes 或增大 types.zig FreeRing pending/overflow", .{ free_reservoir, num_chunks });
     }
     // Phase 8 / Task 12.1: carve上限由 num_chunks/4 提升至 num_chunks/2
-    const lend_chunks: u32 = @intCast(@min(@as(usize, config_mod.global.af_xdp_lend_chunks), num_chunks / 2));
+    const lend_chunks: u32 = @intCast(@min(@as(usize, bootstrap.config().af_xdp_lend_chunks), num_chunks / 2));
     const lend_base_chunk: u32 = @intCast(num_chunks - lend_chunks);
     current_ctx.?.lend_chunk_base = lend_base_chunk;
     current_ctx.?.lend_chunk_count = lend_chunks;
@@ -477,7 +482,7 @@ fn setupXskRings() !void {
     current_ctx.?.tx_region_chunks = tx_region_chunks;
     const bufs = std.heap.c_allocator.alignedAlloc(zlink.buffer.PacketBuf, std.mem.Alignment.fromByteUnits(@alignOf(zlink.buffer.PacketBuf)), num_chunks) catch return error.OutOfMemory;
     current_ctx.?.packet_bufs = bufs;
-    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), config_mod.global.af_xdp_disable_checksum);
+    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), bootstrap.config().af_xdp_disable_checksum);
     // 借出 chunk 从不经 RX 回收。用受保护的
     // 空操作覆盖其默认释放回调（该回调会把缓冲归还到 Fill Ring）；
     // FLAG_LENT 提交路径会在数据包进入 TX ring 之前
@@ -492,11 +497,11 @@ fn setupXskRings() !void {
 
         // Phase 8 / Task 12.2: 初始化 LendArbiter 双水位迟滞仲裁器
         const lend_arb_mod = @import("../../io/lend_arbiter.zig");
-        const is_arb_active = config_mod.global.tx_zero_copy_mode == .auto;
+        const is_arb_active = bootstrap.config().tx_zero_copy_mode == .auto;
         current_ctx.?.lend_arbiter = lend_arb_mod.LendArbiter.init(
             lend_chunks,
-            config_mod.global.lend_high_watermark,
-            config_mod.global.lend_low_watermark,
+            bootstrap.config().lend_high_watermark,
+            bootstrap.config().lend_low_watermark,
             is_arb_active,
         );
 
@@ -621,12 +626,12 @@ pub fn ensureMapRegistered() void {
 }
 
 pub fn registerPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.acquireProtocol(port, .listen, .tcp);
 }
 
 pub fn registerUdpPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.acquireProtocol(port, .listen, .udp);
 }
 
@@ -646,17 +651,14 @@ pub fn registerUdpPort(port: u16) !void {
 /// 旧实现永远不会触发修复 → 该队列的流被 XDP_PASS 静默丢弃（间歇性丢包
 /// 3/6 的根因）。现在为每个队列保存独立的 last_rx 与 zero_streak，
 /// 只有停滞的队列被重新注册，健康队列不受扰动。
-var xsk_health_last_rx: [MAX_QUEUES]u64 = [_]u64{0} ** MAX_QUEUES;
-var xsk_health_zero_streak: [MAX_QUEUES]u32 = [_]u32{0} ** MAX_QUEUES;
-
 pub fn checkAndRestoreXskMapEntries() void {
     if (debug.init_stage.load(.acquire) != .real_ready) return;
 
-    const queue_count = config_mod.global.af_xdp_queue_count;
-    const map_pin = config_mod.global.af_xdp_xskmap_pin orelse return;
+    const queue_count = bootstrap.config().af_xdp_queue_count;
+    const map_pin = bootstrap.config().af_xdp_xskmap_pin orelse return;
     if (!util.pathExists(map_pin)) return;
 
-    const base_queue = config_mod.global.af_xdp_queue;
+    const base_queue = bootstrap.config().af_xdp_queue;
     var restored: u32 = 0;
     for (0..queue_count) |offset| {
         const q = @as(usize, @intCast(base_queue)) + offset;
@@ -665,23 +667,23 @@ pub fn checkAndRestoreXskMapEntries() void {
         const rx_total = ctx.rx_packets.load(.acquire);
 
         // 该队列 RX 有增长 → 工作正常，重置本队列 streak。
-        if (rx_total != xsk_health_last_rx[q]) {
-            xsk_health_zero_streak[q] = 0;
-            xsk_health_last_rx[q] = rx_total;
+        if (rx_total != g_state.xsk_health_last_rx[q]) {
+            g_state.xsk_health_zero_streak[q] = 0;
+            g_state.xsk_health_last_rx[q] = rx_total;
             continue;
         }
 
         // 该队列 RX 无增长 → 增加本队列 streak。
-        xsk_health_zero_streak[q] += 1;
+        g_state.xsk_health_zero_streak[q] += 1;
 
         // 仅在 RX 连续 0 增长超过 60 次（~30 秒，每 500ms 检查一次）时才尝试
         // 重新注册该队列。避免在正常空闲时误触发。重新注册是幂等操作。
         // NOTE 2026-08-26: 不要把阈值调低到 ~2s —— XSK socket 重置会与内核
         // socket teardown 竞争（bind EBUSY -> BackendUnavailable 循环），
         // 比冻结更糟。ixgbe 虚拟化 NAPI 停摆的恢复依赖客户端重试流量触发。
-        if (xsk_health_zero_streak[q] < 60) continue;
+        if (g_state.xsk_health_zero_streak[q] < 60) continue;
 
-        xsk_health_zero_streak[q] = 0;
+        g_state.xsk_health_zero_streak[q] = 0;
         if (!ctx.map_registered) {
             // 从未注册成功：直接以该队列自身的 xsk_fd 注册到 XSKMAP。
             // 不能在 processing worker 上依赖 threadlocal current_ctx
@@ -710,34 +712,34 @@ pub fn checkAndRestoreXskMapEntries() void {
 }
 
 pub fn registerExplicitPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.acquire(port, .explicit);
 }
 
 /// 无条件将端口写入 redirect BPF map，无视引用计数。
 /// 用于启动/重启后的强制重新注册，确保 xdp_ports 条目存在。
 pub fn ensurePortRedirectRegistered(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.ensureRedirectRegistered(port);
 }
 
 pub fn unregisterPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.releaseProtocol(port, .listen, .tcp);
 }
 
 pub fn unregisterUdpPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.releaseProtocol(port, .listen, .udp);
 }
 
 pub fn unregisterExplicitPort(port: u16) !void {
-    const registry = &(g_port_registry orelse return error.BackendUnavailable);
+    const registry = &(g_state.port_registry orelse return error.BackendUnavailable);
     try registry.release(port, .explicit);
 }
 
 pub fn unregisterAllPorts() void {
-    if (g_port_registry) |*registry| {
+    if (g_state.port_registry) |*registry| {
         registry.releaseAll() catch |err| {
             std.log.warn("unregisterAllPorts: releaseAll failed err={any}", .{err});
         };
@@ -747,18 +749,18 @@ pub fn unregisterAllPorts() void {
 pub fn init() !void {
     std.log.info("af_xdp.init: starting...", .{});
     std.log.info("af_xdp.init: config use_need_wakeup={} bind_flags={} umem_bytes={} iface={s} tx_kick_threshold={d}", .{
-        config_mod.global.af_xdp_use_need_wakeup,
-        config_mod.global.af_xdp_bind_flags,
-        config_mod.global.af_xdp_umem_bytes,
-        config_mod.global.af_xdp_iface orelse "<none>",
-        config_mod.global.af_xdp_tx_kick_threshold,
+        bootstrap.config().af_xdp_use_need_wakeup,
+        bootstrap.config().af_xdp_bind_flags,
+        bootstrap.config().af_xdp_umem_bytes,
+        bootstrap.config().af_xdp_iface orelse "<none>",
+        bootstrap.config().af_xdp_tx_kick_threshold,
     });
 
     // P2 阶段 A：offload_rx_gro 为真时 RX buffer 会标记 OL_RX_GRO（大段单段交付）。
     // 网卡 RSC/GRO 硬件能力须事先经 `ethtool -K <iface> rx-gro-hw on rx-checksum on` 开启，
     // 能力探测/兼容性诊断并入 scripts/diag/zlstack_doctor.sh；此处仅记录运行期提示，非致命。
     // 若驱动不支持硬件 RSC/GRO，回退阶段 B（zlink ingestBatch 栈内软聚合，同经 rx_gro 门控）。
-    if (config_mod.global.offload_rx_gro) {
+    if (bootstrap.config().offload_rx_gro) {
         std.log.info("af_xdp.init: offload_rx_gro=on, RX bufs tagged OL_RX_GRO; ensure NIC rx-gro-hw via 'ethtool -K <iface> rx-gro-hw on rx-checksum on' (see zlstack_doctor.sh)", .{});
     }
 
@@ -775,7 +777,7 @@ pub fn init() !void {
     else
         false;
 
-    const sim_mode = config_mod.global.af_xdp_sim or (if (std.c.getenv("ZLSTACK_AF_XDP_SIM")) |val| blk: {
+    const sim_mode = bootstrap.config().af_xdp_sim or (if (std.c.getenv("ZLSTACK_AF_XDP_SIM")) |val| blk: {
         const text = std.mem.span(val);
         break :blk std.ascii.eqlIgnoreCase(text, "1") or
             std.ascii.eqlIgnoreCase(text, "true") or
@@ -794,10 +796,10 @@ pub fn init() !void {
         std.log.info("af_xdp.init: daemon mode, initializing AF_XDP hw/map", .{});
     }
 
-    if (g_port_registry == null) {
-        g_port_registry = main_port.makePortRegistry();
+    if (g_state.port_registry == null) {
+        g_state.port_registry = main_port.makePortRegistry();
     }
-    if (g_port_registry) |*registry| {
+    if (g_state.port_registry) |*registry| {
         try registry.beginOwner(main_port.nextOwner());
         registry.cleanupStaleOwners() catch |err| {
             std.log.warn("af_xdp.init: cleanupStaleOwners skipped err={any}", .{err});
@@ -805,12 +807,12 @@ pub fn init() !void {
     }
 
     // 初始化队列管理器
-    const queue_count = config_mod.global.af_xdp_queue_count;
-    try initQueueManager(std.heap.c_allocator, queue_count, config_mod.global.af_xdp_queue);
-    std.log.info("af_xdp.init: initialized queue manager with {} queues (base={})", .{ queue_count, config_mod.global.af_xdp_queue });
+    const queue_count = bootstrap.config().af_xdp_queue_count;
+    try initQueueManager(std.heap.c_allocator, queue_count, bootstrap.config().af_xdp_queue);
+    std.log.info("af_xdp.init: initialized queue manager with {} queues (base={})", .{ queue_count, bootstrap.config().af_xdp_queue });
 
     // 设置所有 RealCtx 的 TX kick 阈值
-    const kick_threshold = config_mod.global.af_xdp_tx_kick_threshold;
+    const kick_threshold = bootstrap.config().af_xdp_tx_kick_threshold;
     for (real_contexts[0..]) |*ctx| {
         ctx.tx_kick_threshold = kick_threshold;
     }
@@ -840,7 +842,7 @@ pub fn init() !void {
         std.log.err("af_xdp.init: FreeRing residual before context reset: {any}", .{init_flush});
     }
     lifecycle.closeRealCtx(real_contexts[0..]);
-    if (!config_mod.global.enable_af_xdp) {
+    if (!bootstrap.config().enable_af_xdp) {
         std.log.info("af_xdp.init: disabled by config", .{});
         init_ok = false;
         debug.init_stage.store(.unavailable, .release);
@@ -868,7 +870,7 @@ pub fn init() !void {
     const num_chunks = sim_bytes / umem.UMEM_CHUNK_SIZE;
     const sim_bufs = std.heap.c_allocator.alloc(zlink.buffer.PacketBuf, num_chunks) catch return error.OutOfMemory;
     current_ctx.?.packet_bufs = sim_bufs;
-    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), config_mod.global.af_xdp_disable_checksum);
+    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), bootstrap.config().af_xdp_disable_checksum);
 
     debug.init_stage.store(.sim_ready, .release);
     std.log.info("af_xdp.init: success (sim mode)", .{});
@@ -876,9 +878,9 @@ pub fn init() !void {
 
 pub fn deinit() void {
     unregisterAllPorts();
-    if (g_port_registry) |*registry| {
+    if (g_state.port_registry) |*registry| {
         registry.deinit();
-        g_port_registry = null;
+        g_state.port_registry = null;
     }
     init_ok = false;
     lazy_init_done = false;
@@ -1098,7 +1100,7 @@ test "main: txCopyBucketIndex classifies payload length ranges" {
 pub fn capabilities() trait.BackendCapabilities {
     return .{
         .contiguous_frame = .{ .build_supported = true, .runtime_enabled = true },
-        .checksum_offload = .{ .build_supported = true, .runtime_enabled = config_mod.global.offload_tx_tcp_checksum },
+        .checksum_offload = .{ .build_supported = true, .runtime_enabled = bootstrap.config().offload_tx_tcp_checksum },
         .external_memory = .{ .build_supported = true, .runtime_enabled = true },
         .completion = .async_completion_ring,
     };

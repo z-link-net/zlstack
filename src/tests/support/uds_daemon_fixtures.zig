@@ -201,10 +201,10 @@ pub fn runR04DaemonAcceptBatchRearmFixture(response_failure: bool) !void {
     daemon_app.uds_worker_id = std.math.maxInt(u16);
     daemon_app.client_worker_id = std.math.maxInt(u16);
     defer {
-        app_registry.global_apps_lock.lock();
-        _ = app_registry.global_listeners.remove(listener_a);
-        _ = app_registry.global_listeners.remove(listener_b);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        _ = app_registry.registry.global_listeners.remove(listener_a);
+        _ = app_registry.registry.global_listeners.remove(listener_b);
+        app_registry.registry.global_apps_lock.unlock();
         // AppProbe 拥有此 AppRuntime，并在本夹具之后销毁它。
         daemon_app.app_context = null;
         daemon_app.deinit();
@@ -219,10 +219,10 @@ pub fn runR04DaemonAcceptBatchRearmFixture(response_failure: bool) !void {
     daemon_app.tx_efd = @intCast(tx_raw);
     try daemon_app.addListener(listener_a);
     try daemon_app.addListener(listener_b);
-    app_registry.global_apps_lock.lock();
-    const put_a = app_registry.global_listeners.put(listener_a, &daemon_app);
-    const put_b = app_registry.global_listeners.put(listener_b, &daemon_app);
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const put_a = app_registry.registry.global_listeners.put(listener_a, &daemon_app);
+    const put_b = app_registry.registry.global_listeners.put(listener_b, &daemon_app);
+    app_registry.registry.global_apps_lock.unlock();
     try put_a;
     try put_b;
     // Handler 重新通知唤醒是进程全局的；让后续测试保持原始状态。

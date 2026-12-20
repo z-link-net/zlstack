@@ -1,5 +1,7 @@
 //! App 队列 owner 的 worker 执行与兼容适配逻辑。
 const std = @import("std");
+const config_mod = @import("../../config.zig");
+const bootstrap = @import("../core/bootstrap.zig");
 const builtin = @import("builtin");
 const types = @import("../../common/types.zig");
 // 热路径 warn 统一限流（owner 入口失败在持续故障下会逐预算轮刷屏）。
@@ -100,8 +102,8 @@ pub const AppRuntimeWorker = struct {
     shard_gc: shard_gc_mod.ShardGc = undefined,
     is_io_worker: bool = true,
     allocator: std.mem.Allocator = undefined,
-    /// 配置注入 seam：init 时从进程级 `config.global` 快照，之后 worker 及
-    /// 其叶子模块只读本字段；测试可在 init 前改写 `config.global` 或注入自有值。
+    /// 配置注入 seam：init 时由调用方显式传入 `cfg` 快照（阶段 4 参数化），之后
+    /// worker 及其叶子模块只读本字段；测试可注入自有配置，不再读进程级全局。
     cfg: config.Config = .{},
     /// 协议状态所有者。AppRuntimeWorker 仅作为现有调用方的兼容适配器，
     /// 执行正迁移到 Runtime lane。
@@ -276,7 +278,7 @@ pub const AppRuntimeWorker = struct {
     zlink_events: [config.GLOBAL_BATCH_SIZE]zlink.Event = undefined,
     stack_comps: [config.GLOBAL_BATCH_SIZE]completion.Completion = undefined,
 
-    pub fn init(self: *AppRuntimeWorker, allocator: std.mem.Allocator, queue_id: u32, worker_id: types.WorkerId) !void {
+    pub fn init(self: *AppRuntimeWorker, allocator: std.mem.Allocator, queue_id: u32, worker_id: types.WorkerId, cfg: *const config_mod.Config) !void {
         self.allocator = allocator;
         self.queue_id = queue_id;
         self.worker_id = worker_id;
@@ -285,7 +287,7 @@ pub const AppRuntimeWorker = struct {
             allocator.destroy(context);
             return err;
         };
-        self.initWithContext(allocator, queue_id, worker_id, context) catch |err| {
+        self.initWithContext(allocator, queue_id, worker_id, context, cfg) catch |err| {
             context.deinit();
             allocator.destroy(context);
             return err;
@@ -299,6 +301,7 @@ pub const AppRuntimeWorker = struct {
         queue_id: u32,
         worker_id: types.WorkerId,
         context: *runtime_context_mod.RuntimeContext,
+        cfg: *const config_mod.Config,
     ) !void {
         return self.initWithContextAndDetachedRegistry(
             allocator,
@@ -306,6 +309,7 @@ pub const AppRuntimeWorker = struct {
             worker_id,
             context,
             null,
+            cfg,
         );
     }
 
@@ -318,6 +322,7 @@ pub const AppRuntimeWorker = struct {
         worker_id: types.WorkerId,
         context: *runtime_context_mod.RuntimeContext,
         detached_registry: ?*detached_tx_ledger.DetachedTxLedger,
+        cfg: *const config_mod.Config,
     ) !void {
         return self.initWithContextDetachedRegistryAndReclaimDirectory(
             allocator,
@@ -326,6 +331,7 @@ pub const AppRuntimeWorker = struct {
             context,
             detached_registry,
             null,
+            cfg,
         );
     }
 
@@ -337,8 +343,9 @@ pub const AppRuntimeWorker = struct {
         context: *runtime_context_mod.RuntimeContext,
         detached_registry: ?*detached_tx_ledger.DetachedTxLedger,
         reclaim_directory: ?*detached_reclaim.DetachedReclaimDirectory,
+        cfg: *const config_mod.Config,
     ) !void {
-        self.cfg = config.global;
+        self.cfg = cfg.*;
         self.runtime_context = context;
         self.owns_runtime_context = false;
         self.allocator = allocator;

@@ -1,5 +1,6 @@
 //! UDS App 注册：创建 App 运行时、UMEM 借出区与发布注册表。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const os_paths = @import("../../common/os_paths.zig");
 const zabi = @import("zlstack_abi");
 const shm_pool = zabi.shm_pool;
@@ -40,9 +41,9 @@ const Publication = struct {
 
 /// 从 global_apps 摘除 app（由 registerAppTransaction 抽取的三处重复循环）；假定持有 global_apps_lock。
 fn removeAppFromGlobalLocked(app: *App) void {
-    for (app_registry.global_apps.items, 0..) |published, index| {
+    for (app_registry.registry.global_apps.items, 0..) |published, index| {
         if (published == app) {
-            _ = app_registry.global_apps.swapRemove(index);
+            _ = app_registry.registry.global_apps.swapRemove(index);
             break;
         }
     }
@@ -97,20 +98,20 @@ fn configureAppLendRing(pool: *shm_pool.ShmPool) void {
 /// 由 registerAppTransaction 抽取：锁下按 global_apps → drain → worker fd 索引发布，
 /// 中途失败完整回滚部分发布后再返回（锁的获取/释放对称）。
 fn publishApp(app: *App, fd: i32, publication: *Publication) !void {
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     if (util.findAppByFd(fd) != null) {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return error.FdAlreadyRegistered;
     }
-    app_registry.global_apps.append(std.heap.c_allocator, app) catch |err| {
-        app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps.append(std.heap.c_allocator, app) catch |err| {
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
     publication.global = true;
     state.addDrainApp(app) catch |err| {
         removeAppFromGlobalLocked(app);
         publication.global = false;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
     publication.drain = true;
@@ -118,41 +119,41 @@ fn publishApp(app: *App, fd: i32, publication: *Publication) !void {
         state.removeDrainApp(app);
         removeAppFromGlobalLocked(app);
         publication.global = false;
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     publication.fd = true;
 }
 
 fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !*App {
-    app_registry.global_apps_lock.lock();
+    app_registry.registry.global_apps_lock.lock();
     if (util.findAppByFd(fd) != null) {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return error.FdAlreadyRegistered;
     }
 
     var app_id_opt = state.allocateAppId();
     if (app_id_opt == null) {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         const cleanup_mod = @import("cleanup.zig");
         if (cleanup_mod.quarantined_apps.tryReclaimQuiescentApps() > 0) {
-            app_registry.global_apps_lock.lock();
+            app_registry.registry.global_apps_lock.lock();
             app_id_opt = state.allocateAppId();
         } else {
             return error.MaxAppsExceeded;
         }
     }
     const app_id = app_id_opt orelse {
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         return error.MaxAppsExceeded;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
 
     errdefer {
-        app_registry.global_apps_lock.lock();
+        app_registry.registry.global_apps_lock.lock();
         state.releaseAppId(app_id);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     }
 
     // 在发布 App 前构建所有私有资源。pool 与
@@ -160,7 +161,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // 因此每次发布前失败都可回收。
     // App shard 投影必须以非 App worker shard 数为基数，并落在预留区间
     // [base, base + max_apps)；drain shard 仍按物理队列数计算。
-    const cfg_global = @import("../../config.zig").global;
+    const cfg_global = bootstrap.config();
     const io_worker_count: usize = @intCast(cfg_global.effectiveQueueCount());
     const app_shard_base: usize = cfg_global.ioWorkerShardCount();
     const max_apps: u32 = @max(@as(u32, cfg_global.max_apps), 1);
@@ -198,10 +199,10 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         // 绝不能观察到 context 已在销毁的 App。
         if (publication.fd) state.removeAppFromWorker(fd);
         if (publication.global) {
-            app_registry.global_apps_lock.lock();
+            app_registry.registry.global_apps_lock.lock();
             if (publication.drain) state.removeDrainApp(app);
             removeAppFromGlobalLocked(app);
-            app_registry.global_apps_lock.unlock();
+            app_registry.registry.global_apps_lock.unlock();
         }
         if (app_initialized) {
             app.deinit();
@@ -256,8 +257,8 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // manager 拥有完整的 slot+generation 预留，工厂
     // 执行 Engine/RuntimeContext/SessionTable/worker 构造。
     const app_manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
-    const app_handle = try app_manager.allocateRuntimeHandle(@intCast(@import("../../config.zig").global.effectiveQueueCount()));
-    const context = try app_manager.createAppContextWithHandle(app_id, app_handle);
+    const app_handle = try app_manager.allocateRuntimeHandle(@intCast(bootstrap.config().effectiveQueueCount()));
+    const context = try app_manager.createAppContextWithHandle(app_id, app_handle, bootstrap.config());
     app.app_runtime_handle = app_handle;
     app.app_context = context;
     context.setApp(@ptrCast(app));
@@ -365,7 +366,6 @@ pub fn handleShareUmem(worker_id: u16, fd: i32, req: zabi.ipc.ShareUmemReq) !voi
     const app_opt = state.retainAppByFdOnWorker(worker_id, fd);
     defer if (app_opt) |app| app.releaseProducer();
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const config_mod = @import("../../config.zig");
     const logical_queue = req.queue_id;
 
     var resp = zabi.ipc.ShareUmemResp{
@@ -375,17 +375,17 @@ pub fn handleShareUmem(worker_id: u16, fd: i32, req: zabi.ipc.ShareUmemReq) !voi
         .queue_id = logical_queue,
     };
 
-    if (app_opt == null or config_mod.global.backend != .af_xdp) {
+    if (app_opt == null or bootstrap.config().backend != .af_xdp) {
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
     }
     const header = app_opt.?.shm_pool.header;
     if (logical_queue >= header.lend_queue_count or logical_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES)
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
-    const lend_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(config_mod.global.af_xdp_queue, header.lend_queue_count, logical_queue) orelse
+    const lend_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, header.lend_queue_count, logical_queue) orelse
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
 
     // 等待 queue UMEM 完成惰性分配（正常情况下 bind 已触发）。
-    if (!af_xdp.waitForQueueUmemReady(lend_queue, config_mod.global.uds_umem_ready_timeout_ms)) {
+    if (!af_xdp.waitForQueueUmemReady(lend_queue, bootstrap.config().uds_umem_ready_timeout_ms)) {
         std.log.warn("share_umem: queue {} UMEM not ready for fd={}", .{ lend_queue, fd });
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
     }

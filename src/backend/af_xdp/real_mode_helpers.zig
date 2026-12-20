@@ -1,7 +1,7 @@
 //! AF_XDP 真实模式辅助函数
 //! 提供 XSK 创建、绑定、BPF Map 注册和 Fill Ring 重发布等功能
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const util = @import("../../common/util.zig");
 const bpf = @import("bpf.zig");
 const cfg_helpers = @import("config_helpers.zig");
@@ -35,14 +35,14 @@ pub fn socketModeForRange(first: u32, count: u32) []const u8 {
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 
 pub fn retryCooldownNs() u64 {
-    return @as(u64, config_mod.global.af_xdp_init_retry_cooldown_ms) * std.time.ns_per_ms;
+    return @as(u64, bootstrap.config().af_xdp_init_retry_cooldown_ms) * std.time.ns_per_ms;
 }
 
 /// AF_XDP 失败原因落盘路径：配置 > 环境变量 > 内置默认。
 threadlocal var fail_reason_path_buf: [256:0]u8 = undefined;
 
 fn failReasonPath() [:0]const u8 {
-    if (config_mod.global.af_xdp_fail_reason_path) |configured| {
+    if (bootstrap.config().af_xdp_fail_reason_path) |configured| {
         if (configured.len > 0 and configured.len < fail_reason_path_buf.len) {
             @memcpy(fail_reason_path_buf[0..configured.len], configured);
             fail_reason_path_buf[configured.len] = 0;
@@ -66,7 +66,7 @@ pub fn writeReason(reason: []const u8) void {
 }
 
 pub fn openPlaceholderXsk(current_ctx: *?*types_mod.RealCtx, cached_pid: *std.atomic.Value(i32)) !bool {
-    if (config_mod.global.af_xdp_fake_xsk) {
+    if (bootstrap.config().af_xdp_fake_xsk) {
         const rc = std.os.linux.socket(std.os.linux.AF.UNIX, std.os.linux.SOCK.DGRAM, 0);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.BackendUnavailable;
         current_ctx.*.?.xsk_fd = @intCast(rc);
@@ -96,7 +96,7 @@ pub fn republishFillRingAfterBind(current_ctx: *?*types_mod.RealCtx) void {
 // 如果需要，将 XSK 注册到固定的 BPF XSKMAP 中
 pub fn registerPinnedMapIfNeeded(current_ctx: *?*types_mod.RealCtx) !void {
     if (current_ctx.*.?.map_registered) return;
-    const map_pin = config_mod.global.af_xdp_xskmap_pin orelse return;
+    const map_pin = bootstrap.config().af_xdp_xskmap_pin orelse return;
     if (!current_ctx.*.?.bind_ok) return;
     if (!util.pathExists(map_pin)) return;
     bpf.putXskIntoPinnedMap(current_ctx.*.?.xsk_fd.?, current_ctx.*.?.queue, map_pin, &current_ctx.*.?.map_registered) catch |err| switch (err) {
@@ -130,7 +130,7 @@ pub fn tryBindXsk(current_ctx: *?*types_mod.RealCtx) !void {
     }
 
     if (rc != 0 and (std.os.linux.errno(rc) == .BUSY or std.os.linux.errno(rc) == .OPNOTSUPP) and (final_flags & types_mod.XDP_COPY) == 0) {
-        if (config_mod.global.af_xdp_zc_policy == .require) {
+        if (bootstrap.config().af_xdp_zc_policy == .require) {
             std.log.err("tryBindXsk: ZeroCopy bind failed (errno={}) on queue={}, but af_xdp_zc_policy=require. Refusing fallback to XDP_COPY (fail-closed).", .{
                 @intFromEnum(std.os.linux.errno(rc)),
                 target_queue,

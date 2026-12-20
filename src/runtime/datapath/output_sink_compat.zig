@@ -1,6 +1,7 @@
 //! runtime 输出 sink 的兼容适配层。
 const std = @import("std");
 const config_mod = @import("../../config.zig");
+const bootstrap = @import("../core/bootstrap.zig");
 const backend_trait = @import("../../backend/trait.zig");
 const shm_forward = @import("../../ipc/uds/shm_forward.zig");
 const output_sink = @import("output_sink.zig");
@@ -16,7 +17,7 @@ pub const CompletionSink = struct {
 };
 
 fn defaultFlushShard(_: ?*anyopaque, shard_idx: u16) void {
-    _ = shm_forward.forwardShmTraffic(shard_idx, &config_mod.global);
+    _ = shm_forward.forwardShmTraffic(shard_idx, bootstrap.config());
 }
 
 pub const TxOutputSink = struct {

@@ -1,5 +1,6 @@
 //! SHM 流量转发：RX 交付、TX 派发与完成事件回收。
 const std = @import("std");
+const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const stats = @import("../../observability/stats.zig");
@@ -64,7 +65,7 @@ pub fn makeControlItem(shard_idx: u16, conn_id: u64, rx_efd: i32, kind: conn_mod
     };
     const safe_shard = shard_idx % route_mod.MAX_ROUTE_SHARDS;
     const route = route_mod.DeliveryRouteSidecarV1.legacy(safe_shard) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return DeliveryItem{
             .shard_idx = 0,
             .conn_id = conn_id,
@@ -86,7 +87,7 @@ pub fn makeControlItem(shard_idx: u16, conn_id: u64, rx_efd: i32, kind: conn_mod
         0,
         state.MAX_SHARDS,
     ) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return DeliveryItem{
             .shard_idx = safe_shard,
             .conn_id = conn_id,
@@ -182,7 +183,7 @@ pub fn makeTerminalItem(shard_idx: u16, conn: *conn_mod.Conn, rx_efd: i32, conn_
     };
     const safe_shard = shard_idx % route_mod.MAX_ROUTE_SHARDS;
     const route = route_mod.DeliveryRouteSidecarV1.legacy(safe_shard) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return DeliveryItem{
             .shard_idx = 0,
             .conn_id = conn_id,
@@ -204,7 +205,7 @@ pub fn makeTerminalItem(shard_idx: u16, conn: *conn_mod.Conn, rx_efd: i32, conn_
         pipeline.monotonicCoarseNs(),
         state.MAX_SHARDS,
     ) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return DeliveryItem{
             .shard_idx = safe_shard,
             .conn_id = conn_id,
@@ -228,7 +229,7 @@ pub fn makeTerminalItem(shard_idx: u16, conn: *conn_mod.Conn, rx_efd: i32, conn_
 pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bool {
     if (item.kind != .recv_ready) return false;
 
-    _ = state_obs.direct_delivery_attempt.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.direct_delivery_attempt.fetchAdd(1, .monotonic);
 
     // MPSC: 采用专属 Sub-Ring 并发写入 (SpinLock 有界保护)
     const shard_idx = item.route.projectedShard();
@@ -237,7 +238,7 @@ pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bo
         // B0：区分 push_lock 争用与环满；direct_delivery_fallback_ring_full 仅非争用（真环满）时计
         state.recordDeliveryPushFailure(push_res == .lock_contended);
         if (push_res != .lock_contended) {
-            _ = state_obs.direct_delivery_fallback_ring_full.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.direct_delivery_fallback_ring_full.fetchAdd(1, .monotonic);
         }
         return false;
     }
@@ -252,10 +253,10 @@ pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bo
     // 睡眠 app 必须写 eventfd（唤醒），否则会睡满退避超时。
     // 注意：ring 非空不能作为跳过条件：Worker 可能在还有积压时已入睡眠。
     if (state.appIsAwake(app)) {
-        _ = state_obs.delivery_efd_skipped.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.delivery_efd_skipped.fetchAdd(1, .monotonic);
         conn.markQueuedWakeDelivered();
-        _ = state_obs.direct_delivery_success.fetchAdd(1, .monotonic);
-        _ = state_obs.retry_delivery_ok.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.direct_delivery_success.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_ok.fetchAdd(1, .monotonic);
         return true;
     }
 
@@ -266,8 +267,8 @@ pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bo
             // 已在 SHM RX ring 中，app 下次 poll 或下次 eventfd 读时可见。
         },
         .dropped => {
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
-            _ = state_obs.direct_delivery_fallback_dead_efd.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.direct_delivery_fallback_dead_efd.fetchAdd(1, .monotonic);
         },
     }
 
@@ -276,8 +277,8 @@ pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bo
     // 处于已物化还是已入队状态都可安全调用。
     conn.markQueuedWakeDelivered();
 
-    _ = state_obs.direct_delivery_success.fetchAdd(1, .monotonic);
-    _ = state_obs.retry_delivery_ok.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.direct_delivery_success.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.retry_delivery_ok.fetchAdd(1, .monotonic);
     return true;
 }
 
@@ -310,7 +311,7 @@ pub fn abandonStaleConnDelivery(conn: *conn_mod.Conn) void {
         if (conn.hasStagedDescriptor() and !conn.hasMaterializedDescriptor()) {
             conn.clearNonTerminalStaged();
         }
-        _ = state_obs.retry_delivery_stale_removed.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_removed.fetchAdd(1, .monotonic);
     } else {
         // P0-PERF 2026-08-04: 非关闭连接但 conn_apps == null（app 尚未注册）。
         // 清除 connected_delivery 防止 retry 循环持续重试同一连接（stale_conn=146/50%）。
@@ -321,7 +322,7 @@ pub fn abandonStaleConnDelivery(conn: *conn_mod.Conn) void {
         if (conn.hasStagedDescriptor() and !conn.hasMaterializedDescriptor() and conn.stagedDeliveryKind() == .connected) {
             conn.clearNonTerminalStaged();
         }
-        _ = state_obs.retry_delivery_stale_removed.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_removed.fetchAdd(1, .monotonic);
     }
 }
 
@@ -353,9 +354,9 @@ pub fn drainRetainedApps(
         }
         if (do_sample) {
             if (any_dispatch) {
-                _ = state_obs.drain_tx_nonempty.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.drain_tx_nonempty.fetchAdd(1, .monotonic);
             } else {
-                _ = state_obs.drain_tx_empty.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.drain_tx_empty.fetchAdd(1, .monotonic);
             }
         }
         // drainTxTraffic 在扫描前消费工作位。切勿在此清除它：
@@ -371,7 +372,7 @@ pub fn drainRetainedApps(
         return any_dispatch;
     } else {
         if (do_sample) {
-            _ = state_obs.drain_tx_empty.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.drain_tx_empty.fetchAdd(1, .monotonic);
         }
         return false;
     }
@@ -403,7 +404,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
     var max_send_dur: u64 = 0;
 
     if (shard_idx >= state.MAX_SHARDS) return false;
-    const dispatch = &txd.tx_dispatches[shard_idx];
+    const dispatch = &txd.tables.tx_dispatches[shard_idx];
     // P1-fix: 使用 locked depth() 替代无锁 queue.count 读取。
     // 原无锁读取是 data race（Zig 内存模型下是 UB），编译器可能缓存读取值
     // 导致永远看到 count==0，即使 tryEnqueueTxNoWake 已 push 条目。
@@ -412,8 +413,8 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
     // 在检查队列前消费观察到的通知。在空检查后用 CAS
     // 清除布尔值可能抹掉并发生产者的
     // true -> true 发布。与本次扫描竞态的生产者会保留其位。
-    if (sched.tx_dispatch_has_work[shard_idx].load(.acquire)) {
-        _ = sched.tx_dispatch_has_work[shard_idx].swap(false, .acq_rel);
+    if (sched.flags.tx_dispatch_has_work[shard_idx].load(.acquire)) {
+        _ = sched.flags.tx_dispatch_has_work[shard_idx].swap(false, .acq_rel);
     }
     if (dispatch.retry_head == null and state.txQueueDepth(shard_idx) == 0) {
         return false;
@@ -437,7 +438,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         fn put(target: *state.TxDispatch, entry: state.TxDispatchEntry) void {
             const app = entry.app orelse return;
             if (target.queue.tryPush(entry)) return;
-            _ = state_obs.tx_dispatch_requeue_full.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.tx_dispatch_requeue_full.fetchAdd(1, .monotonic);
             // worker 在处理前移除 retry_head，因此该槽
             // 对每次正常重新入队都是空的。把条目留在此处
             // 使队列满背压持久化，而不是静默丢弃。
@@ -451,7 +452,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
             if (entry.desc.buf_index != 0 and entry.desc.buf_index < app.shm_pool.header.buffer_count) {
                 app.shm_pool.releaseBuffer(entry.desc.buf_index);
             }
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             app.releaseProducer();
         }
     }.put;
@@ -467,7 +468,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         st_deq_us +%= deq_us;
         pipeline.incTxDispatchDequeueUs(deq_us);
         const app = entry.app orelse {
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             continue;
         };
@@ -487,14 +488,14 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
             if (!app.stopping.load(.acquire) and desc.buf_index != 0 and desc.buf_index < app.shm_pool.header.buffer_count) {
                 app.shm_pool.releaseBuffer(desc.buf_index);
             }
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchValidateUs(if (trace_sample) (pipeline.monotonicNowNs() - t_val) / 1000 else 0);
             continue;
         }
         if (desc.buf_index == 0 or desc.buf_index >= app.shm_pool.header.buffer_count) {
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchValidateUs(if (trace_sample) (pipeline.monotonicNowNs() - t_val) / 1000 else 0);
@@ -502,7 +503,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         }
         const buffer = app.shm_pool.getBufferSlice(desc.buf_index) orelse {
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchValidateUs(if (trace_sample) (pipeline.monotonicNowNs() - t_val) / 1000 else 0);
@@ -512,7 +513,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         const len: usize = desc.len;
         if (offset > buffer.len or len > buffer.len - offset) {
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchValidateUs(if (trace_sample) (pipeline.monotonicNowNs() - t_val) / 1000 else 0);
@@ -527,7 +528,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         const rt = zig_api.runtimeHandle();
         if (shard_idx >= rt.shards.len) {
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchConnLookupUs(if (trace_sample) (pipeline.monotonicNowNs() - t_lookup) / 1000 else 0);
@@ -535,7 +536,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         }
         const conn = rt.shards[shard_idx].sessionTable().getConnByHandle(desc.conn_id) orelse {
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchConnLookupUs(if (trace_sample) (pipeline.monotonicNowNs() - t_lookup) / 1000 else 0);
@@ -548,7 +549,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
                 std.log.warn("TX_DROP: zlink_conn null shard_idx={} conn_id={} conn_state={any}", .{ shard_idx, desc.conn_id, conn });
             }
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             pipeline.incTxDispatchConnLookupUs(if (trace_sample) (pipeline.monotonicNowNs() - t_lookup) / 1000 else 0);
@@ -564,7 +565,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
             const t_send_dur = if (trace_sample) pipeline.monotonicNowNs() - t_send else 0;
             if (t_send_dur > max_send_dur) max_send_dur = t_send_dur;
             if (err == error.WouldBlock) {
-                _ = state_obs.tx_dispatch_wouldblock.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.tx_dispatch_wouldblock.fetchAdd(1, .monotonic);
                 zig_api.processBackendCompletions();
                 dispatch.retry_head = null;
                 const t_req = if (trace_sample) pipeline.monotonicNowNs() else 0;
@@ -580,7 +581,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
             }
             std.log.err("drainTargetTxDispatch: send error {any} conn_id={} shard_idx={}", .{ err, desc.conn_id, shard_idx });
             app.shm_pool.releaseBuffer(desc.buf_index);
-            _ = state_obs.terminal_tx_drop.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.terminal_tx_drop.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             app.releaseProducer();
             st_send_us +%= t_send_dur / 1000;
@@ -592,7 +593,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
         // sent > 0：数据已写入 TCP 发送缓冲区
         did_send = true;
         if (sent == 0) {
-            _ = state_obs.tx_dispatch_sent_zero.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.tx_dispatch_sent_zero.fetchAdd(1, .monotonic);
             dispatch.retry_head = null;
             const t_req = if (trace_sample) pipeline.monotonicNowNs() else 0;
             requeue(dispatch, entry);
@@ -606,7 +607,7 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
             continue;
         }
         if (sent < len) {
-            _ = state_obs.tx_dispatch_partial_send.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.tx_dispatch_partial_send.fetchAdd(1, .monotonic);
             var remainder = entry;
             remainder.desc.offset += @intCast(sent);
             remainder.desc.len -= @intCast(sent);
@@ -778,7 +779,7 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         // 尾部按需设置，不再需要高频 force_check 兜底。
         // 延长至 1024 后 force_check 降至 1.6K 次/秒/shard，空调用再减 4x。
         const force_check = (tlr_dispatch.tick & 1023) == 0;
-        if (force_check or sched.tx_dispatch_has_work[shard_idx].load(.acquire)) {
+        if (force_check or sched.flags.tx_dispatch_has_work[shard_idx].load(.acquire)) {
             const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.tx_dispatch)]) else null;
             defer if (t) |timer| timer.stop();
             did_send = drainTargetTxDispatch(shard_idx, cfg) or did_send;
@@ -786,8 +787,8 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         if (tx_did_work) did_send = true;
     }
 
-    if (state.ipc_tx_poll_fallback) {
-        _ = state_obs.tx_fallback_poll_drains.fetchAdd(1, .monotonic);
+    if (state.shared.ipc_tx_poll_fallback) {
+        _ = state_obs.counters.tx_fallback_poll_drains.fetchAdd(1, .monotonic);
         _ = tx_drain_mod.drainTxTraffic(shard_idx, cfg);
     }
 
@@ -868,24 +869,24 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     defer state.deinitTxDispatches(); // 复位 tx_schedules / tx_work_pending / counters
 
     // drainTxTraffic 使用 per-shard 固定槽位表，注册 app
-    app_registry.global_apps_lock.lock();
-    try app_registry.global_apps.append(std.heap.c_allocator, &app);
+    app_registry.registry.global_apps_lock.lock();
+    try app_registry.registry.global_apps.append(std.heap.c_allocator, &app);
     state.addDrainApp(&app) catch |err| {
-        _ = app_registry.global_apps.pop();
-        app_registry.global_apps_lock.unlock();
+        _ = app_registry.registry.global_apps.pop();
+        app_registry.registry.global_apps_lock.unlock();
         return err;
     };
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.unlock();
     defer {
         state.removeDrainApp(&app);
-        app_registry.global_apps_lock.lock();
-        for (app_registry.global_apps.items, 0..) |live_app, i| {
+        app_registry.registry.global_apps_lock.lock();
+        for (app_registry.registry.global_apps.items, 0..) |live_app, i| {
             if (live_app == &app) {
-                _ = app_registry.global_apps.swapRemove(i);
+                _ = app_registry.registry.global_apps.swapRemove(i);
                 break;
             }
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
         state.pruneStoppedTxSchedules();
     }
 
@@ -894,17 +895,17 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     try std.testing.expect(pool.txPush(.{ .conn_id = conn_id, .buf_index = 1, .offset = 0, .len = 10, .flags = 0 }));
     // 生产路径：noteAppTxReady 创建 schedule 条目并设置 drain shard 唤醒标志
     state.noteAppTxReady(&app);
-    try std.testing.expect(sched.tx_work_pending[1].load(.acquire));
-    try std.testing.expect(!sched.tx_work_pending[0].load(.acquire));
+    try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
 
     // 非 drain shard（shard 0）不触碰该 app：唤醒标志保持，ring 不被消费
-    try std.testing.expect(!tx_drain_mod.drainTxTraffic(0, &config.global));
-    try std.testing.expect(sched.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(!tx_drain_mod.drainTxTraffic(0, bootstrap.config()));
+    try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
 
     // drain shard（shard 1）消费 ring；测试环境目标队列未初始化（ready_efd=-1），
     // 派发失败 → restoreTxSchedule 恢复 pending_head，条目不能丢失
-    try std.testing.expect(tx_drain_mod.drainTxTraffic(1, &config.global));
-    try std.testing.expect(!sched.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(tx_drain_mod.drainTxTraffic(1, bootstrap.config()));
+    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
     const head = state.appPendingTxHead(&app) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(conn_id, head.desc.conn_id);
     try std.testing.expectEqual(@as(u16, 0), zabi.Handle.decodeShard(head.desc.conn_id));

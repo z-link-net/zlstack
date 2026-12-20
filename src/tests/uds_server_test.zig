@@ -19,10 +19,10 @@ const stopFn = server.stop;
 const pushRetryFn = server.pushRetry;
 test "uds_server: oversized socket path fails before allocating resources" {
     const len = @sizeOf(@FieldType(std.os.linux.sockaddr.un, "path"));
-    const before_fd = state.server_fd;
+    const before_fd = state.shared.server_fd;
     try std.testing.expectError(error.PathTooLong, startFn("x" ** len));
-    try std.testing.expectEqual(before_fd, state.server_fd);
-    try std.testing.expect(!state.uds_running.load(.acquire));
+    try std.testing.expectEqual(before_fd, state.shared.server_fd);
+    try std.testing.expect(!state.shared.uds_running.load(.acquire));
 }
 
 test "uds_server: UDS stop wakes blocked epoll loop" {
@@ -30,7 +30,7 @@ test "uds_server: UDS stop wakes blocked epoll loop" {
     _ = std.os.linux.unlink(path);
     try startFn(path);
     stopFn();
-    try std.testing.expect(!state.uds_running.load(.acquire));
+    try std.testing.expect(!state.shared.uds_running.load(.acquire));
     _ = std.os.linux.unlink(path);
 }
 

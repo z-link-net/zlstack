@@ -228,7 +228,7 @@ test "integration: TX eventfd schedules target dispatch without polling fallback
     try std.testing.expect(uds_state.targetTxReady(1));
     const entry = uds_state.dequeueTx(1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u64, desc.conn_id), entry.desc.conn_id);
-    try std.testing.expectEqual(@as(u64, 0), state_obs.tx_fallback_poll_drains.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), state_obs.counters.tx_fallback_poll_drains.load(.acquire));
 }
 
 test "integration: raw SHM compatibility commits before eventfd and retains dead-fd delivery" {

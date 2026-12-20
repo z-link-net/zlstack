@@ -5,8 +5,9 @@
 //! 由 zig_api.zig re-export 以保持 ABI 表面不变。
 
 const std = @import("std");
-const runtime = @import("../runtime/core/init.zig");
 const config_mod = @import("../config.zig");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
+const runtime = @import("../runtime/core/init.zig");
 const zig_api_socket = @import("zig_api_socket.zig");
 const zig_api_diag = @import("zig_api_diag.zig");
 
@@ -44,7 +45,7 @@ pub const WorkerStats = struct {
 
 // 设置 worker 模式（支持 one_to_one / many_to_many / adaptive）
 pub fn setWorkerMode(mode: []const u8) bool {
-    const cfg = &config_mod.global;
+    const cfg = bootstrap.config();
 
     if (std.ascii.eqlIgnoreCase(mode, "one_to_one")) {
         cfg.worker_mode = .one_to_one;
@@ -60,7 +61,7 @@ pub fn setWorkerMode(mode: []const u8) bool {
 }
 
 pub fn getWorkerMode() []const u8 {
-    return switch (config_mod.global.worker_mode) {
+    return switch (bootstrap.config().worker_mode) {
         .one_to_one => "one_to_one",
         .many_to_many => "many_to_many",
         .adaptive => "adaptive",

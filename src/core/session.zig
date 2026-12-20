@@ -21,6 +21,7 @@
 //! - Completion Queue 使用 Mutex 保护，支持跨线程推送/弹出
 // ============================================================================
 const std = @import("std");
+const bootstrap = @import("../runtime/core/bootstrap.zig");
 const conn_mod = @import("conn.zig");
 const listener_mod = @import("listener.zig");
 const completion = @import("completion.zig");
@@ -82,9 +83,8 @@ pub const SessionTable = struct {
 
     // 初始化会话表，预分配连接数组、监听器数组和 zlink 映射数组
     pub fn init(allocator: std.mem.Allocator) !SessionTable {
-        const config_mod = @import("../config.zig");
-        const max_conns: usize = config_mod.global.max_tcp_conn;
-        const max_listeners: usize = config_mod.global.max_listeners;
+        const max_conns: usize = bootstrap.config().max_tcp_conn;
+        const max_listeners: usize = bootstrap.config().max_listeners;
         // listener slot 映射数组：按 TCP 连接槽上限对齐，避免与 zlink 监听器句柄空间失配。
         const max_zlink_listener_slots: usize = std.math.ceilPowerOfTwo(usize, @max(max_conns, 1)) catch return error.OutOfMemory;
 
