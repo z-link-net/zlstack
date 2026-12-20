@@ -335,7 +335,7 @@ fn flushAppDelivery(app: *App) void {
 /// 释放被丢弃 delivery 条目持有的 SHM buffer（makeRecvItem 已 allocBuffer）。
 /// terminal 条目 buf_index=0 无缓冲，releaseBuffer 自带越界保护。
 fn releaseDroppedItemBuffer(app: *App, item: app_mod.DeliveryItem) void {
-    if (item.desc.buf_index > 0 and item.desc.buf_index < app.shm_pool.header.buffer_count) {
+    if (item.desc.buf_index > 0 and item.desc.buf_index < app.shm_pool.ref_counts.len) {
         app.shm_pool.releaseBuffer(item.desc.buf_index);
     }
 }
@@ -343,9 +343,9 @@ fn releaseDroppedItemBuffer(app: *App, item: app_mod.DeliveryItem) void {
 /// 由 flushAppDelivery 的 rxReserve 失败分支调用（仅 UDS 线程）。
 fn reclaimShmRingSlot(app: *App) void {
     const occ = app.shm_pool.rxRingOccupancy();
-    if (occ >= app.shm_pool.header.ring_capacity) {
+    if (occ >= app.shm_pool.ring_capacity) {
         if (app.shm_pool.forceReclaimRxSlot()) |dropped_desc| {
-            if (dropped_desc.buf_index > 0 and dropped_desc.buf_index < app.shm_pool.header.buffer_count) {
+            if (dropped_desc.buf_index > 0 and dropped_desc.buf_index < app.shm_pool.ref_counts.len) {
                 app.shm_pool.releaseBuffer(dropped_desc.buf_index);
             }
             _ = state_obs.shm_ring_force_reclaim.fetchAdd(1, .monotonic);
@@ -356,7 +356,7 @@ fn reclaimShmRingSlot(app: *App) void {
         // 说明此前发生过多写竞争或序列号失步。
         // 此处防御性修复当前写槽位的 sequence 为 write_index，防止 daemon 陷入死锁重试循环。
         const w = app.shm_pool.header.rx_write_index.load(.monotonic);
-        const slot = &app.shm_pool.rx_ring[w & app.shm_pool.header.ring_mask];
+        const slot = &app.shm_pool.rx_ring[w & app.shm_pool.ring_mask];
         if (slot.sequence.load(.acquire) != w) {
             slot.sequence.store(w, .release);
         }

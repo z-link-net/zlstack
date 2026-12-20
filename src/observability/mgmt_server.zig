@@ -1195,6 +1195,8 @@ test "mgmt_server: app-resource-json snapshots PID under app-list then connectio
 
     var pool: shm_pool.ShmPool = undefined;
     pool.header = &header;
+    pool.sub_ring_capacity = header.sub_ring_capacity;
+    pool.sub_ring_mask = header.sub_ring_capacity - 1;
     var app: uds_app.App = undefined;
     app.app_id = 7;
     app.pid = 43210;

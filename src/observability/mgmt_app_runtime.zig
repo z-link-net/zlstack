@@ -262,7 +262,7 @@ fn snapshotAppResourceLocked(apps: []*uds_app.App, pid: i32) ?AppResourceSnapsho
             // 同步对，也不代表 App 侧处理已完成。
             rx_subrings[idx] = .{
                 .shard_id = @intCast(idx),
-                .capacity = app.shm_pool.header.sub_ring_capacity,
+                .capacity = app.shm_pool.sub_ring_capacity,
                 .write_index = ring.write_index.load(.acquire),
                 .read_index = ring.read_index.load(.acquire),
             };
