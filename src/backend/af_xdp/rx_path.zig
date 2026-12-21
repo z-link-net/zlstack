@@ -416,17 +416,19 @@ pub fn doRecvBatchPkt(
         // QueueOwner FreeRing 归还此描述符。
         pb.free_ctx = @ptrFromInt(desc.addr);
 
-        const sample = rx_frame_sample_count;
-        rx_frame_sample_count +%= 1;
-        if (sample < 8) {
-            const sample_len = @min(@as(usize, desc.len), @as(usize, 64));
-            std.log.warn("AF_XDP_RX_FRAME sample={} q={} len={} bytes={x}", .{ sample, ctx.queue, desc.len, ctx.umem_map_ptr.?[desc.addr .. desc.addr + sample_len] });
+        if (config_access.get().debug) {
+            const sample = rx_frame_sample_count;
+            rx_frame_sample_count +%= 1;
+            if (sample < 8) {
+                const sample_len = @min(@as(usize, desc.len), @as(usize, 64));
+                std.log.warn("AF_XDP_RX_FRAME sample={} q={} len={} bytes={x}", .{ sample, ctx.queue, desc.len, ctx.umem_map_ptr.?[desc.addr .. desc.addr + sample_len] });
+            }
         }
         const frame = ctx.umem_map_ptr.?[desc.addr .. desc.addr + desc.len];
         if (tap_mirror.global_tap_mirror.enabled.load(.acquire)) {
             tap_mirror.global_tap_mirror.mirrorPacket(frame);
         }
-        if (desc.len >= 54 and frame[12] == 0x08 and frame[13] == 0x00 and frame[23] == 6) {
+        if (config_access.get().debug and desc.len >= 54 and frame[12] == 0x08 and frame[13] == 0x00 and frame[23] == 6) {
             const tcp_sample = rx_tcp_sample_count;
             rx_tcp_sample_count +%= 1;
             if (tcp_sample < 8) {

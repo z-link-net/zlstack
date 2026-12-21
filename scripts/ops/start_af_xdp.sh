@@ -28,7 +28,7 @@ fi
 BPF_SCRIPT="${ROOT_DIR}/bpf/build_bpf.sh"
 ZLSERVER="${ROOT_DIR}/zig-out/bin/zlstackd"
 ZLWEB="${ROOT_DIR}/../zlwebserver/zig-out/bin/zlwebserver"
-ZLWEB_CONF="${ROOT_DIR}/../zlwebserver/zlwebserver.toml"
+ZLWEB_CONF="${ZLWEBSERVER_CONFIG:-${ROOT_DIR}/../zlwebserver/zlwebserver.toml}"
 IFACE="${SUT_IFACE:-ens16f1}"
 MGMT_IFACE="${MGMT_IFACE:-ens18}"
 MGMT_IP="${SSH_BIND_IP:-192.168.2.149}"
@@ -79,6 +79,7 @@ start_all() {
         echo "[!] app_count must be an integer in 1..16" >&2
         return 2
     fi
+    require_min_stack_kb 8192 || return 1
     # Refuse before touching routes, interfaces, BPF, or hugepages.
     if pgrep -x zlstackd >/dev/null 2>&1; then
         echo "[!] zlstackd already running; refusing to change network state" >&2
@@ -195,8 +196,24 @@ PYQ
     if [[ "$rss_mode" == "off" && "$dpdk_q" != "$q_count" ]]; then
         echo "[!] [dpdk].queue_count=${dpdk_q} differs from [af_xdp].queue_count=${q_count}; AF_XDP runtime uses [af_xdp]" >&2
     fi
+    # 默认按 App 数分配协议分片：app_shard_count = queue_count / app_count（上限 4，
+    # 对应 contract max_shm_shards）。单 App/4 队列默认 4 shards；多 App 自动拆分，
+    # 避免 app_shard_count 固定 2 时 8 个 zlwebserver worker 只用到 2 个 App shard。
+    if [[ -z "${ZLSTACK_APP_SHARD_COUNT:-}" ]]; then
+        local default_shards=$(( q_count / app_count ))
+        (( default_shards < 1 )) && default_shards=1
+        (( default_shards > 4 )) && default_shards=4
+        export ZLSTACK_APP_SHARD_COUNT=$default_shards
+    fi
     # Keep the original channel capacity available for RSS rollback.
     if [[ "$rss_mode" != udp4 ]]; then
+        # ixgbe 拒绝将 combined 降到小于 indirection table 已引用队列数的值
+        # （例如重启后默认 16 队列时降到 4 会报 "channel counts are too low"）。
+        # 先收敛 indirection table，再调整 combined 队列数。
+        if ! ethtool -X "${IFACE}" equal "${q_count}" >/dev/null 2>&1; then
+            echo "[!] failed to pre-shrink NIC RSS indirection table to ${q_count} on ${IFACE}" >&2
+            return 1
+        fi
         echo "[*] Configuring NIC queues combined to ${q_count} on ${IFACE}..."
         if ! ethtool -L "${IFACE}" combined "${q_count}"; then
             echo "[!] failed to set NIC combined queues to ${q_count} on ${IFACE}" >&2
@@ -383,15 +400,13 @@ PYQ
         app_pid="/tmp/zlwebserver_${app_idx}.pid"
 
         # 方案 1: 在多 App 模式下，按分配核心数动态对齐 Worker 线程数，消除同核自旋争抢
-        app_workers="${ZLWEBSERVER_WORKERS:-}"
+        # 默认 worker 数与 App shard/subring 数对齐（单 App 4、双 App 2、四 App 1），
+        # 避免 8 worker 争抢 4 个 SHM subring；可由 ZLWEBSERVER_WORKERS 显式覆盖。
+        app_workers="${ZLWEBSERVER_WORKERS:-${ZLSTACK_APP_SHARD_COUNT:-}}"
         if [[ -z "$app_workers" ]]; then
-            if (( app_count == 4 )); then
-                app_workers=2
-            elif (( app_count == 2 )); then
-                app_workers=4
-            elif (( app_count == 1 )); then
-                app_workers=8
-            fi
+            app_workers=$(( q_count / app_count ))
+            (( app_workers < 1 )) && app_workers=1
+            (( app_workers > 4 )) && app_workers=4
         fi
 
         app_env=(

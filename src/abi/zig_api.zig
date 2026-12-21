@@ -957,7 +957,6 @@ pub fn zlinkTcpFlags() type {
     return zlink.tcp;
 }
 pub const getState = zig_api_worker.getState;
-pub const connPeerInfo = @import("zig_api_peer.zig").connPeerInfo;
 pub const getStateById = zig_api_worker.getStateById;
 pub const debugTcpStateName = zig_api_worker.debugTcpStateName;
 

@@ -126,8 +126,10 @@ pub fn poll(timeout_ms: i32) !usize {
         return error.BackendUnavailable;
     };
 
-    // P0-诊断: 周期性输出 AF_XDP socket 级别统计（每 4096 次 poll 输出一次）
-    if (main.current_ctx.?.poll_fd_calls % 4096 == 0 and main.current_ctx.?.poll_fd_calls > 0) {
+    // P0-诊断: 周期性输出 AF_XDP socket 级别统计（每 4096 次 poll 输出一次）。
+    // 默认关闭：压测中每队列持续 getsockopt + 大行 warn 格式化会进入 5MB 级日志，
+    // 明显消耗 CPU 并放大尾延迟；仅在 debug=true 时开启。
+    if (config_access.get().debug and main.current_ctx.?.poll_fd_calls % 4096 == 0 and main.current_ctx.?.poll_fd_calls > 0) {
         if (main.current_ctx.?.xsk_fd) |fd| {
             var stats_val: xdp_statistics = undefined;
             var optlen: std.os.linux.socklen_t = @sizeOf(xdp_statistics);

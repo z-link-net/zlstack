@@ -28,8 +28,8 @@ workers = 8
 # 都会初始化独立的 RuntimeContext，无多 App 需求时保持默认 4。
 # max_apps = 4
 processing_workers = 4
-# 每个 App 的协议分片数。必须与 App worker 数一致（本 bench 为 2），不要盲目匹配 queue_count：
-# 4 shards + 2 App workers 会让 4 个协议分片争抢 2 个 App worker，h1/h2 吞吐减半、p99 翻倍。
+# 每个 App 的协议分片数。start_af_xdp/start_dpdk 会按 clamp(queue_count/app_count, 1, 4)
+# 自动通过 ZLSTACK_APP_SHARD_COUNT 覆盖（契约 max_shm_shards=4）；直接运行二进制时保留此默认值。
 app_shard_count = 2
 # QUIC 1-RTT 短头包的 DCID 定长（CID 路由表的键长）。短头不带长度字段，
 # 必须与 App 侧 SCID 生成长度严格一致（zlquic native = 8）。

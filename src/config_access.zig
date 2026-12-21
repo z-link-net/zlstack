@@ -5,19 +5,21 @@
 //! 各域不再直接 `@import("../runtime/core/bootstrap.zig")` 读取配置。
 const config = @import("config.zig");
 
-var installed: ?*const config.Config = null;
+const State = struct {
+    var installed: ?*const config.Config = null;
+};
 
 /// 注入进程配置；指针生命周期必须覆盖所有使用方。
 pub fn install(cfg: *const config.Config) void {
-    installed = cfg;
+    State.installed = cfg;
 }
 
 /// 读取当前生效配置。
 pub fn get() *const config.Config {
-    return installed orelse &config.global;
+    return State.installed orelse &config.global;
 }
 
 /// 读取可写配置（仅用于既有热更新/单测写入点）。
 pub fn getMut() *config.Config {
-    return @constCast(installed orelse &config.global);
+    return @constCast(State.installed orelse &config.global);
 }

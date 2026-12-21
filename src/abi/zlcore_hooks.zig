@@ -5,6 +5,7 @@ const zig_api = @import("zig_api.zig");
 const zabi = @import("zlstack_abi");
 const runtime = @import("../runtime/core/init.zig");
 const swallowed = @import("../common/swallowed.zig");
+const zig_api_peer = @import("zig_api_peer.zig");
 
 const SocketEvent = extern struct {
     typ: zabi.EventType,
@@ -163,7 +164,7 @@ export fn zlstack_ipc_accept_conn(listener_id: u64) callconv(.c) AcceptConnResp 
     const cid = zig_api.accept(listener_id) catch {
         return AcceptConnResp{ .status = -1, .conn_id = 0 };
     };
-    const peer = zig_api.connPeerInfo(cid);
+    const peer = zig_api_peer.connPeerInfo(cid);
     return AcceptConnResp{
         .status = 0,
         .conn_id = cid,

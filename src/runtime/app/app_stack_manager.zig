@@ -306,10 +306,22 @@ pub const AppStackManager = struct {
                 break :blk io_base + queue_count;
             };
             const raw_target = base_cpu + shard_index;
-            // 确保 Daemon/Shard 线程严格约束在 NUMA Node 0 (CPU 0-7)，绝不侵入 WebWorker 专用的 CPU 8-15
-            const target_core = if (raw_target >= 8) (4 + (shard_index % 4)) else raw_target;
+            // 确保 Daemon/Shard 线程严格约束在 NUMA Node 0 (CPU 0-7)，绝不侵入 WebWorker 专用的 CPU 8-15。
+            // 4 个 shard 时优先使用 CPU5/6/7/0，避免 shard2/3 同时挤在 CPU7；若 daemon
+            // 的 taskset/cpuset 未放开 CPU0，则回退到旧的 CPU7 共享映射。
+            // base_cpu >= 8 表示显式把 shard 放到 NUMA1（CPU8-15）；否则默认
+            // base_cpu=5 的 4 shard 映射为 5/6/7/0（NUMA0，CPU0 需 taskset 放行）。
+            var target_core = if (raw_target >= 8 and base_cpu < 8)
+                (raw_target - 8)
+            else if (raw_target >= 16)
+                (raw_target % 16)
+            else
+                raw_target;
             @import("../../common/util.zig").pinThreadToCore(target_core) catch {
-                swallowed.note(.runtime_best_effort);
+                target_core = 4 + (shard_index % 4);
+                @import("../../common/util.zig").pinThreadToCore(target_core) catch {
+                    swallowed.note(.runtime_best_effort);
+                };
             };
             std.log.info("App Worker {} started for app {} shard {} (pinned to core {})", .{ shard_id, ctx.app_id, shard_index, target_core });
         } else {

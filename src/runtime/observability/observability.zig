@@ -28,6 +28,14 @@ var g_prev_rx_packets: u64 = 0;
 var g_prev_tx_packets: u64 = 0;
 var g_idle_streak: u32 = 0;
 
+/// 每秒诊断 warn 行（PIPELINE_FLOW/ACCEPT_PATH/SYN_TRACE/CAPACITY 等）默认关闭，
+/// 仅在配置 `debug=true` 或设置 `ZLSTACK_STATS_DIAG=1` 时输出，避免压测热路径格式化开销。
+/// 每秒仅查询一次环境变量，不新增模块级可变状态。
+fn statsDiagEnabled(rt: *const runtime.StackRuntime) bool {
+    if (rt.config.debug) return true;
+    return std.c.getenv("ZLSTACK_STATS_DIAG") != null;
+}
+
 pub fn emitDiagLine(rt: *const runtime.StackRuntime) void {
     const diag_path = rt.config.diag_path orelse return;
     const afxdp = if (rt.requested_backend == .af_xdp or rt.active_backend == .af_xdp) af_xdp_backend.debugStageName() else "unavailable";
@@ -133,17 +141,24 @@ pub fn statsCallback(ctx: *anyopaque, stats: sampler_mod.Sampler.StatsSnapshot) 
         const live = if (pc_snapshot.conn_alloc >= pc_snapshot.conn_destroy) pc_snapshot.conn_alloc - pc_snapshot.conn_destroy else 0;
         const est_live = if (pc_snapshot.conn_established >= pc_snapshot.conn_close) pc_snapshot.conn_established - pc_snapshot.conn_close else 0;
         const close_pending = if (pc_snapshot.conn_close >= pc_snapshot.conn_destroy) pc_snapshot.conn_close - pc_snapshot.conn_destroy else 0;
-        std.log.warn("IDLE_HEARTBEAT: conns=0 rx={} tx={} idle_streak={} live={} est_live={} close_pending_gc={}", .{
-            agg_quick.rx_packets, agg_quick.tx_packets, g_idle_streak,
-            live,                 est_live,             close_pending,
-        });
-        std.log.warn("CONN_LIFECYCLE: alloc={d} alloc_fail={d} established={d} close={d} destroy={d} | live={d} est_live={d} close_pending_gc={d}", .{
-            pc_snapshot.conn_alloc, pc_snapshot.conn_alloc_fail, pc_snapshot.conn_established, pc_snapshot.conn_close, pc_snapshot.conn_destroy,
-            live,                   est_live,                    close_pending,
-        });
+        if (statsDiagEnabled(rt)) {
+            std.log.warn("IDLE_HEARTBEAT: conns=0 rx={} tx={} idle_streak={} live={} est_live={} close_pending_gc={}", .{
+                agg_quick.rx_packets, agg_quick.tx_packets, g_idle_streak,
+                live,                 est_live,             close_pending,
+            });
+            std.log.warn("CONN_LIFECYCLE: alloc={d} alloc_fail={d} established={d} close={d} destroy={d} | live={d} est_live={d} close_pending_gc={d}", .{
+                pc_snapshot.conn_alloc, pc_snapshot.conn_alloc_fail, pc_snapshot.conn_established, pc_snapshot.conn_close, pc_snapshot.conn_destroy,
+                live,                   est_live,                    close_pending,
+            });
+        }
         return;
     }
     g_idle_streak = 0;
+    const verbose_diag = statsDiagEnabled(rt);
+    if (!verbose_diag) {
+        _ = capacity_diagnostics.buildCapacitySnapshot(rt);
+        return;
+    }
     const pressure_cap = rt.pressureAwareCapability();
     std.log.warn("PIPELINE_PRESSURE: configured={} enabled={} reason={s} registry_healthy={} health_window_ready={} health_window_ms={} runtime_contexts_ready={} app_runtime_ios_ready={}", .{
         pressure_cap.configured,

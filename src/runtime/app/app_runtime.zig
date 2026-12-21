@@ -845,6 +845,12 @@ pub const AppRuntime = struct {
         const global_runtime = runtime_api.getOrNull();
         var packets: [config_mod.GLOBAL_BATCH_SIZE]*zlink.buffer.PacketBuf = undefined;
         var total: usize = 0;
+        var wake_mask: u64 = 0;
+        defer {
+            if (wake_mask != 0) {
+                @import("../../ipc/uds/tx_schedule.zig").wakeShards(wake_mask);
+            }
+        }
         while (total < budget) {
             const batch_limit = @min(packets.len, budget - total);
             const count = shard.protocol.flushTx(packets[0..batch_limit]) catch break;
@@ -863,12 +869,12 @@ pub const AppRuntime = struct {
                 }
                 packet.free_cb = controlPacketFreeCallback;
                 packet.free_ctx = @ptrCast(&engine.pool);
-                const enqueue_result = global_runtime.?.enqueueAppTxDescriptorForOwner(ctx.?, self.runtimeHandle(), packet);
-                enqueue_result catch |err| {
+                const target_shard = global_runtime.?.enqueueAppTxDescriptorForOwnerNoWake(ctx.?, self.runtimeHandle(), packet) catch |err| {
                     controlPacketFreeCallback(packet);
                     std.log.warn("AppRuntime TX zero-copy enqueue dropped app_id={} err={}", .{ self.app_id, err });
                     continue;
                 };
+                wake_mask |= (@as(u64, 1) << @intCast(target_shard));
                 total += 1;
             }
         }

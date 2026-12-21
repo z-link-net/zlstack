@@ -132,7 +132,8 @@ fn rollbackRxHandoff(
     }
     if (!source_ledger_missing) return;
 
-    for (target_runtime.leases) |slot| {
+    // 指针迭代：leases 为 32768 槽大数组，按值迭代会把整张表复制到栈上。
+    for (&target_runtime.leases) |*slot| {
         if (slot.used and slot.lease.buffer_id == envelope.lease.buffer_id) return;
     }
     reclaimAbandonedRx(self, envelope);

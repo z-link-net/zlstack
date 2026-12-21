@@ -1107,7 +1107,9 @@ pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @i
     if (budget == 0) {
         self.shard_stage_stats.tx_budget_yields += 1;
     }
-    if (backend.flushTxKick) |kick| kick();
+    if (total_sent > 0 or self.pending_tx_count > 0) {
+        if (backend.flushTxKick) |kick| kick();
+    }
     return total_sent;
 }
 

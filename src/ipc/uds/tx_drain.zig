@@ -106,7 +106,7 @@ fn dispatchTxEntry(entry: state.TxDispatchEntry, wake_mask: *u64) bool {
     return false;
 }
 
-const UDP_TX_BATCH_CAPACITY: usize = 32;
+const UDP_TX_BATCH_CAPACITY: usize = 64;
 
 inline fn udpArpRetryIntervalNs() u64 {
     return @as(u64, cfg_injection.get().udp_arp_retry_interval_ms) * std.time.ns_per_ms;

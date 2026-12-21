@@ -237,9 +237,9 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 const res = app_ref.shm_pool.rxPushShardBatch(s_idx, batch[0..count]);
                 if (res.pushed > 0) {
                     _ = ctx.path_delivery_committed.fetchAdd(res.pushed, .monotonic);
-                    for (batch[0..res.pushed]) |committed| {
-                        AppContext.noteDirectShmWakeTarget(app_ref, committed.conn_id, wake_rx, efds, efds_len);
-                    }
+                    // 同一 TCP flush 批次的描述符来自同一 conn_id；唤醒目标查询
+                    // 涉及 conns_lock + hashmap，只需按批次做一次而不是逐包。
+                    AppContext.noteDirectShmWakeTarget(app_ref, batch[0].conn_id, wake_rx, efds, efds_len);
                 }
                 len.* = 0;
                 const stats = if (ctx.shm_rx_batch_stats_enabled)

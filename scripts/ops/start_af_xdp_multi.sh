@@ -87,16 +87,39 @@ start_app() {
     local log_file="/tmp/zlwebserver_${app_id}.log"
     local pid_file="/tmp/zlwebserver_${app_id}.pid"
     local conf_file="/tmp/zlwebserver_${app_id}.toml"
+    # 默认按 App 数量对齐 worker 与可用核心（8-15 共 8 核）：
+    # 单 App = 4 workers / 8-15；双 App = 各 2 workers / 8-11、12-15；
+    # 四 App = 各 1 worker / 两核一组（与 max_shm_shards=4 对齐）。
+    local default_workers=4
     local cpu_set="8-15"
-    if (( app_id == 1 )); then cpu_set="8-9";
-    elif (( app_id == 2 )); then cpu_set="10-11";
-    elif (( app_id == 3 )); then cpu_set="12-13";
-    elif (( app_id == 4 )); then cpu_set="14-15";
+    if (( APP_COUNT == 2 )); then
+        default_workers=2
+        if (( app_id == 1 )); then cpu_set="8-11"; else cpu_set="12-15"; fi
+    elif (( APP_COUNT == 4 )); then
+        default_workers=1
+        if (( app_id == 1 )); then cpu_set="8-9";
+        elif (( app_id == 2 )); then cpu_set="10-11";
+        elif (( app_id == 3 )); then cpu_set="12-13";
+        elif (( app_id == 4 )); then cpu_set="14-15";
+        fi
+    elif (( APP_COUNT > 4 )); then
+        default_workers=1
+    fi
+    local app_cpus_env="ZLSTACK_APP_CPUS_${app_id}"
+    if [[ -n "${!app_cpus_env:-}" ]]; then
+        cpu_set="${!app_cpus_env}"
+    elif (( APP_COUNT == 1 )) && [[ -n "${ZLSTACK_APP_CPUS:-}" ]]; then
+        cpu_set="${ZLSTACK_APP_CPUS}"
+    fi
+    local app_workers="${ZLWEBSERVER_WORKERS:-${APP_WORKERS:-$default_workers}}"
+    if ! [[ "${app_workers}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "[!] invalid APP_WORKERS/ZLWEBSERVER_WORKERS='${app_workers}'" >&2
+        return 1
     fi
 
     cat > "$conf_file" <<EOF
 driver = "${ZLWEBSERVER_DRIVER:-user-direct}"
-workers = ${APP_WORKERS:-2}
+workers = ${app_workers}
 port = ${port}
 quic_port = ${quic_port}
 enable_http3 = true
@@ -131,12 +154,12 @@ port = ${tls_port}
 cert_file = "${ROOT_DIR}/../zlwebserver/certs/server.crt"
 key_file = "${ROOT_DIR}/../zlwebserver/certs/server.key"
 min_version = "tls_1_3"
-cipher_suite = "aes_128_gcm"
+cipher_suite = "mlkem768_x25519"
 prefer_hardware_offload = true
 EOF
 
     echo "[*] Starting zlwebserver app_id=${app_id} on port ${port}, tls_port ${tls_port}, quic_port ${quic_port}..."
-    echo "    CPU set=${cpu_set}"
+    echo "    CPU set=${cpu_set} workers=${app_workers}"
     if [ -n "${ZLSTACK_FORCE_FALLBACK:-}" ]; then
         echo "    [A/B] ZLSTACK_FORCE_FALLBACK=${ZLSTACK_FORCE_FALLBACK}"
     fi
@@ -157,6 +180,7 @@ EOF
         ZLWEBSERVER_QUIC_ENGINE="${ZLWEBSERVER_QUIC_ENGINE:-native}" \
         ZLWEBSERVER_QUIC_CC="${ZLWEBSERVER_QUIC_CC:-bbr2}" \
         ZLWEBSERVER_DRIVER="${ZLWEBSERVER_DRIVER:-user-direct}" \
+        ZLWEBSERVER_WORKERS="${app_workers}" \
         LD_LIBRARY_PATH="${ROOT_DIR}/zig-out/lib:${LD_LIBRARY_PATH:-}" \
         taskset -c "$cpu_set" "$ZLWEB" </dev/null > "$log_file" 2>&1 &
         local pid=$!
@@ -167,6 +191,7 @@ EOF
 }
 
 start_all() {
+    require_min_stack_kb 8192 || return 1
     if [ -z "${SUT_IP}" ]; then
         echo "[!] No IPv4 address is configured on ${IFACE}; refusing AF_XDP start." >&2
         return 1
@@ -179,10 +204,10 @@ start_all() {
         return 1
     fi
     echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages 2>/dev/null || true
-    echo "[*] Configuring NIC queues combined to 4 on ${IFACE}..."
-    ethtool -L "${IFACE}" combined 4 || true
     echo "[*] Configuring NIC RSS indirection table to equal 4 on ${IFACE}..."
     ethtool -X "${IFACE}" equal 4 || true
+    echo "[*] Configuring NIC queues combined to 4 on ${IFACE}..."
+    ethtool -L "${IFACE}" combined 4 || true
     echo "[*] Configuring NIC ring sizes rx 8192 tx 8192 on ${IFACE}..."
     ethtool -G "${IFACE}" rx 8192 tx 8192 || true
     echo "[*] Configuring 4-tuple UDP RSS flow hash on ${IFACE}..."

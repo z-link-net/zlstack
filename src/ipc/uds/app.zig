@@ -172,6 +172,9 @@ pub const App = struct {
     runtime_conn_rx_eventfds: std.AutoHashMap(u64, i32),
     runtime_conn_tx_eventfds: std.AutoHashMap(u64, i32),
     runtime_conns_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// 非共享（私有 per-conn rx_efd）连接数；为 0 且 app.rx_efd 有效时
+    /// runtimeRxEventFd 可无锁直接返回 app.rx_efd。
+    private_rx_conns_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// per-app 锁保护 conns 并发访问（P1-PERF 2026-08-03）。
     /// accept_conn 和 close_conn handler 不再需要 global_apps_lock 来修改 conns，
     /// 消除 accept/close 之间的锁竞争。
@@ -296,7 +299,10 @@ pub const App = struct {
     pub fn addRuntimeConn(self: *App, conn_id: u64, rx_efd: i32, tx_efd: i32) void {
         self.conns_lock.lock();
         defer self.conns_lock.unlock();
+        const private_rx = self.rx_efd < 0 or rx_efd != self.rx_efd;
+        if (private_rx) _ = self.private_rx_conns_count.fetchAdd(1, .release);
         self.runtime_conn_rx_eventfds.put(conn_id, rx_efd) catch {
+            if (private_rx) _ = self.private_rx_conns_count.fetchSub(1, .release);
             swallowed.note(.ipc_best_effort);
         };
         self.runtime_conn_tx_eventfds.put(conn_id, tx_efd) catch {
@@ -311,6 +317,11 @@ pub const App = struct {
         defer self.conns_lock.unlock();
         const rx = self.runtime_conn_rx_eventfds.fetchRemove(conn_id);
         const tx = self.runtime_conn_tx_eventfds.fetchRemove(conn_id);
+        if (rx) |entry| {
+            if (self.rx_efd < 0 or entry.value != self.rx_efd) {
+                _ = self.private_rx_conns_count.fetchSub(1, .release);
+            }
+        }
         if (rx != null or tx != null) {
             _ = self.runtime_conns_count.fetchSub(1, .release);
         }
@@ -323,6 +334,9 @@ pub const App = struct {
 
     pub fn runtimeRxEventFd(self: *App, conn_id: u64) ?i32 {
         if (self.runtime_conns_count.load(.acquire) == 0) return null;
+        // 共享 eventfd 是生产默认路径：所有连接都使用 app.rx_efd 时无需
+        // 每次唤醒查询都抢 conns_lock + hashmap 查找。
+        if (self.rx_efd >= 0 and self.private_rx_conns_count.load(.acquire) == 0) return self.rx_efd;
         self.conns_lock.lock();
         defer self.conns_lock.unlock();
         return self.runtime_conn_rx_eventfds.get(conn_id);

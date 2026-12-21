@@ -27,7 +27,7 @@ const DEFERRED_EVENT_CAPACITY = protocol_types.DEFERRED_EVENT_CAPACITY;
 
 pub fn driveWithBudget(self: anytype, now_ns: u64, budget: usize) !void {
     if (!self.isActive()) return error.RuntimeNotReady;
-    const owner_id = try self.context.enterConfiguredExecution();
+    const owner_id = try self.context.enterConfiguredExecutionRetry(128);
     defer self.context.leaveExecution(owner_id) catch |err| {
         std.log.err("AppProtocolRuntime drive execution owner release failed owner={} err={}", .{ owner_id, err });
     };

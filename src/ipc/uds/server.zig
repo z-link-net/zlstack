@@ -185,6 +185,13 @@ fn udsServerLoop(worker_id: u16) void {
     // forwardShmTraffic 调用中内联处理重试。在此注册会产生
     // 数据竞争（UDS 线程与 shard worker 同时修改 conn 状态）。
 
+    // 命令批缓冲按 worker 进程内仅分配一次，避免大对象落在线程栈上。
+    const command_batch = std.heap.c_allocator.alloc(io.IpcRecord, handler.COMMAND_BATCH_CAPACITY) catch |err| {
+        std.log.err("udsServerLoop: failed to allocate IPC command batch: {any}", .{err});
+        return;
+    };
+    defer std.heap.c_allocator.free(command_batch);
+
     var events: [state.MAX_EPOLL_EVENTS]std.os.linux.epoll_event = undefined;
     var last_control_scan_ns: u64 = 0;
     while (state.shared.uds_running.load(.acquire)) {
@@ -338,7 +345,7 @@ fn udsServerLoop(worker_id: u16) void {
                     retryPendingAccepts(worker_id);
                 }
                 if (curr_ev.events & (std.os.linux.EPOLL.IN | std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR) != 0) {
-                    handler.handleClientCommand(worker_id, fd) catch |err| {
+                    handler.handleClientCommandWithBatch(worker_id, fd, command_batch) catch |err| {
                         if (err != error.Eof) std.log.err("Error handling client fd={}: {any}", .{ fd, err });
                         _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_DEL, @intCast(fd), 0);
                         _ = std.os.linux.close(fd);

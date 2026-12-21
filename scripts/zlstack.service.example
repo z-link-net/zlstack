@@ -46,6 +46,7 @@ LogsDirectoryMode=0750
 
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576
+LimitSTACK=8388608
 
 # CAP_SYS_ADMIN 仅用于 bpffs mount/pin（ExecStartPre 以 root 执行），
 # 运行期仍需 CAP_NET_ADMIN/CAP_BPF/CAP_PERFMON 操作 XDP/XSK。

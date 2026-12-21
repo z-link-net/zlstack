@@ -15,7 +15,7 @@ const RX_PROTOCOL_LOCK_SLICE: usize = 8;
 pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
     if (self.lanes.rxSpscEnabled()) return shardDrainTypedRxSpsc(self, 0, now_ns, budget);
     const engine = self.protocol.context.protocolEngine() orelse return error.RuntimeNotReady;
-    const owner_id = try self.protocol.context.enterConfiguredExecution();
+    const owner_id = try self.protocol.context.enterConfiguredExecutionRetry(256);
     defer self.protocol.context.leaveExecution(owner_id) catch |err| {
         std.log.err("AppRuntime typed RX execution owner release failed app_id={} owner={} err={}", .{ self.app_id, owner_id, err });
     };
@@ -102,7 +102,7 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
 
 fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
     const engine = self.protocol.context.protocolEngine() orelse return error.RuntimeNotReady;
-    const owner_id = try self.protocol.context.enterConfiguredExecution();
+    const owner_id = try self.protocol.context.enterConfiguredExecutionRetry(256);
     defer self.protocol.context.leaveExecution(owner_id) catch |err| {
         std.log.err("AppRuntime SPSC RX execution owner release failed app_id={} owner={} err={}", .{ self.app_id, owner_id, err });
     };
@@ -185,7 +185,7 @@ pub fn shardDrainTypedRx(self: *AppRuntime, shard_index: usize, now_ns: u64, bud
     // 下一次唤醒/轮次处理；这里避免协议锁可消除
     // RX 入站与 IO-worker send() 之间常见的空轮争用。
     if (self.rx_residual_count == 0 and context.rxDepth() == 0) return 0;
-    const owner_id = try context.enterConfiguredExecution();
+    const owner_id = try context.enterConfiguredExecutionRetry(256);
     defer context.leaveExecution(owner_id) catch |err| {
         std.log.err("AppRuntime shard typed RX execution owner release failed app_id={} shard={} owner={} err={}", .{ self.app_id, shard_index, owner_id, err });
     };
@@ -315,7 +315,7 @@ pub fn shardDrainTypedRxSpscWithCargo(
     if (self.lanes.rxSpscReadyDepthForShard(shard_index) == 0) {
         return 0;
     }
-    const owner_id = try context.enterConfiguredExecution();
+    const owner_id = try context.enterConfiguredExecutionRetry(256);
     defer context.leaveExecution(owner_id) catch |err| {
         std.log.err("AppRuntime shard SPSC RX execution owner release failed app_id={} shard={} owner={} err={}", .{ self.app_id, shard_index, owner_id, err });
     };
@@ -409,7 +409,7 @@ pub fn shardDrainTypedRxSpscWithCargo(
         }
     }
     if (cloned_count != 0) engine.ingestBatch(cloned[0..cloned_count], now_ns);
-    if (self.rx_ingest_diag_count < 8 and consumed > 0) {
+    if (self.cfg.debug and self.rx_ingest_diag_count < 8 and consumed > 0) {
         self.rx_ingest_diag_count += 1;
         std.log.warn("SPSC_INGEST_DIAG: app_id={} shard={} engine_ptr=0x{x} consumed={} pool_free={}", .{ self.app_id, shard_index, @intFromPtr(engine), consumed, engine.pool.available() });
     }

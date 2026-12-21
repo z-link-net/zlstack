@@ -24,6 +24,7 @@ const app_handle = @import("../../runtime/app/app_handle.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const util = @import("util.zig");
 const swallowed = @import("../../common/swallowed.zig");
+const zig_api_peer = @import("../../abi/zig_api_peer.zig");
 
 pub const ACCEPT_BACKPRESSURE_WATERMARK_PCT: u32 = 85;
 
@@ -75,7 +76,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
                 .shard_id = @intCast(shard_idx),
                 .queue_id = queue_id,
             };
-            const peer = zig_api.connPeerInfo(conn_id);
+            const peer = zig_api_peer.connPeerInfo(conn_id);
             if (peer.family == 2) {
                 entry.remote_addr = zabi.net_addr.SocketAddr.fromIpv4(peer.ip4, std.mem.bigToNative(u16, peer.port));
             } else if (peer.family == 10) {
@@ -372,8 +373,8 @@ pub fn unregisterMissingTxEventFds(epoll_fd: i32) void {
     }
 }
 pub fn noteTxFdReady(fd: i32) bool {
-    // DIAG 2026-08-26: TX eventfd 唤醒诊断（节流）。
-    {
+    // DIAG 2026-08-26: TX eventfd 唤醒诊断（节流，仅 debug 开启）。
+    if (cfg_injection.get().debug) {
         const dt = struct {
             threadlocal var tick: u32 = 0;
         };

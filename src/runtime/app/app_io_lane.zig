@@ -299,7 +299,8 @@ pub const AppIoLane = struct {
         const mutable = @constCast(self);
         mutable.detached_tx_lock.lock();
         defer mutable.detached_tx_lock.unlock();
-        for (self.detached_tx_slots) |slot| {
+        // 指针迭代避免复制整个 detached_tx_slots 大数组到栈上。
+        for (&@constCast(self).detached_tx_slots) |*slot| {
             if (slot.used and slot.buffer_id == buffer_id) return slot.handle;
         }
         return null;
@@ -342,7 +343,7 @@ pub const AppIoLane = struct {
         mutable.detached_tx_lock.lock();
         defer mutable.detached_tx_lock.unlock();
         var count: usize = 0;
-        for (self.detached_tx_slots) |slot| count += @intFromBool(slot.used);
+        for (&@constCast(self).detached_tx_slots) |*slot| count += @intFromBool(slot.used);
         return count;
     }
 

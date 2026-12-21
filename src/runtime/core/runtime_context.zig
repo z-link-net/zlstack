@@ -216,6 +216,27 @@ pub const RuntimeContext = struct {
         return owner_id;
     }
 
+    /// 有界重试进入执行上下文：另一个线程持有 execution 时（通常是 UDS
+    /// TX drain 的 flushTx），短暂让出而不是让 App worker 丢弃整轮 RX drain。
+    pub fn enterConfiguredExecutionRetry(self: *RuntimeContext, max_retries: usize) ExecutionError!u64 {
+        var retries: usize = 0;
+        while (true) {
+            if (self.enterConfiguredExecution()) |owner_id| {
+                return owner_id;
+            } else |err| {
+                if (err != error.ExecutionOwnerBusy or retries >= max_retries) return err;
+                retries += 1;
+                if (retries < 16) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    std.Thread.yield() catch {
+                        swallowed.note(.thread_yield);
+                    };
+                }
+            }
+        }
+    }
+
     pub fn init(allocator: std.mem.Allocator, runtime: anytype) !RuntimeContext {
         const app_handle: object_identity.AppRuntimeHandle = if (@TypeOf(runtime) == object_identity.AppRuntimeHandle)
             runtime

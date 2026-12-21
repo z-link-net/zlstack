@@ -61,6 +61,7 @@ pub const monotonicNowNs = tx_helpers.monotonicNowNs;
 pub const appTxAccounting = tx_helpers.appTxAccounting;
 pub const enqueueAppTxDescriptor = tx_helpers.enqueueAppTxDescriptor;
 pub const enqueueAppTxDescriptorForOwner = tx_helpers.enqueueAppTxDescriptorForOwner;
+pub const enqueueAppTxDescriptorForOwnerNoWake = tx_helpers.enqueueAppTxDescriptorForOwnerNoWake;
 
 pub const DebugFrameSummary = tap_backend.DebugFrameSummary;
 pub const DebugConnInfo = debug_mod.DebugConnInfo;

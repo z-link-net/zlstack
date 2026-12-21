@@ -73,6 +73,20 @@ pub fn wakeShard(target_shard: u16) void {
     wakeSleepingShard(target_shard, &txd.tables.tx_dispatches[target_shard]);
 }
 
+/// 批量唤醒：对位图中的每个目标 shard 发布 tx_dispatch_has_work 后
+/// 最多触发一次 eventfd wake，替代逐包 wakeShard。
+pub fn wakeShards(wake_mask: u64) void {
+    var mask = wake_mask;
+    while (mask != 0) {
+        const bit: usize = @intCast(@ctz(mask));
+        if (bit < MAX_SHARDS) {
+            sched.flags.tx_dispatch_has_work[bit].store(true, .release);
+            wakeSleepingShard(@intCast(bit), &txd.tables.tx_dispatches[bit]);
+        }
+        mask &= mask - 1;
+    }
+}
+
 pub fn scheduleForLocked(app: *App, create: bool) ?*TxSchedule {
     const schedule = &txd.tables.tx_schedules[app.app_id & (MAX_APPS - 1)];
     if (schedule.app == app) return schedule;

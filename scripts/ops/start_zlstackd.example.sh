@@ -30,6 +30,8 @@ die() {
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=../lib/build_common.sh
+source "${ROOT_DIR}/scripts/lib/build_common.sh"
 BIN="${ZLSTACKD_BIN:-${ROOT_DIR}/zig-out/bin/zlstackd}"
 CPU_SET="${ZLSTACKD_CPUS-1-7}"
 LOG_FILE="${ZLSTACKD_LOG:-/tmp/zlstackd.log}"
@@ -68,6 +70,7 @@ pid_is_running() {
 cmd_start() {
     local conf="$1"
 
+    require_min_stack_kb 8192 || exit 1
     [[ -x "${BIN}" ]] || die "二进制不存在或不可执行: ${BIN}（请先运行 zig build）"
     [[ -r "${conf}" ]] || die "配置文件不存在或不可读: ${conf}"
 

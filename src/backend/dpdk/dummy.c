@@ -194,19 +194,52 @@ void zl_rte_set_tx_offload_flags(struct rte_mbuf *m, uint64_t zlink_flags, uint8
     // OL_TX_TCP_CSUM = 1 << 4
     // OL_TX_UDP_CSUM = 1 << 5
     // OL_TX_IP_CSUM  = 1 << 3
-    // OL_TX_CSUM     = 1 << 1
-    if (zlink_flags & ((1ULL << 4) | (1ULL << 1))) {
-        dpdk_flags |= RTE_MBUF_F_TX_TCP_CKSUM | RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
-    } else if (zlink_flags & (1ULL << 5)) {
-        dpdk_flags |= RTE_MBUF_F_TX_UDP_CKSUM | RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
+    // OL_TX_CSUM     = 1 << 1  (generic L4 checksum: protocol must be inferred)
+    const uint8_t l2 = (l2_len != 0) ? l2_len : 14;
+    const uint8_t l3_default = (l3_len != 0) ? l3_len : 20;
+    const uint8_t *pkt = rte_pktmbuf_mtod(m, const uint8_t *);
+    uint32_t pkt_len = m->pkt_len;
+    uint8_t l3 = l3_default;
+    int proto = 0;
+    int is_ipv6 = 0;
+    if (pkt && pkt_len >= (uint32_t)l2 + 10) {
+        uint8_t ver = pkt[l2] >> 4;
+        if (ver == 6 && pkt_len >= (uint32_t)l2 + 40) {
+            is_ipv6 = 1;
+            l3 = 40;
+            proto = pkt[l2 + 6];
+        } else if (ver == 4) {
+            uint8_t ihl = (uint8_t)((pkt[l2] & 0x0f) * 4);
+            if (ihl >= 20 && pkt_len >= (uint32_t)l2 + ihl + 1) {
+                l3 = ihl;
+                proto = pkt[l2 + 9];
+            }
+        }
+    }
+    const int explicit_tcp = (zlink_flags & (1ULL << 4)) != 0;
+    const int explicit_udp = (zlink_flags & (1ULL << 5)) != 0;
+    const int generic_l4 = (zlink_flags & (1ULL << 1)) != 0;
+    const int want_tcp = explicit_tcp || (generic_l4 && !explicit_udp && proto == 6);
+    const int want_udp = explicit_udp || (generic_l4 && !explicit_tcp && proto == 17);
+    const uint32_t l3_flags = is_ipv6 ? RTE_MBUF_F_TX_IPV6 : (RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM);
+
+    if (want_tcp) {
+        dpdk_flags |= RTE_MBUF_F_TX_TCP_CKSUM | l3_flags;
+    } else if (want_udp) {
+        dpdk_flags |= RTE_MBUF_F_TX_UDP_CKSUM | l3_flags;
     } else if (zlink_flags & (1ULL << 3)) {
-        dpdk_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM;
+        dpdk_flags |= l3_flags;
     }
 
     if (dpdk_flags != 0) {
         m->ol_flags |= dpdk_flags;
-        m->l2_len = (l2_len != 0) ? l2_len : 14;
-        m->l3_len = (l3_len != 0) ? l3_len : 20;
+        m->l2_len = l2;
+        m->l3_len = l3;
+        if (want_tcp && pkt && pkt_len >= (uint32_t)l2 + l3 + 13) {
+            m->l4_len = (uint8_t)((pkt[l2 + l3 + 12] >> 4) * 4);
+        } else if (want_udp) {
+            m->l4_len = 8;
+        }
     }
 }
 

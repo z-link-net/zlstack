@@ -22,17 +22,19 @@ const CTRL_TX_THRESHOLD = types_mod.CTRL_TX_THRESHOLD;
 const zero_wakeup_buf = [_]u8{0};
 var tx_frame_sample_count = std.atomic.Value(u32).init(0);
 
-/// busy-poll 模式下 TX sendto 的最小间隔。0 表示恢复旧的“每 poll/每批都 kick”。
-/// NAPI 在对称 HTTP 流量中由 RX IRQ 驱动，sendto 只是兜底；100us 把高负载下的
-/// 每 poll sendto 压到 ≤10k/s，同时保留 NAPI 停摆后的最坏 100us 恢复窗口。
+/// busy-poll 模式下 TX sendto 的最小间隔。默认 50us：把“同一批 pending TX
+/// 在多个 flushTxKick 调用点被重复 sendto”和 11B 小响应逐包唤醒合并到最多
+/// 20k kick/s/queue；低于典型 H1 每队列响应间隔（~100us），不额外抬高延迟。
+/// 设为 0 可恢复旧的“每 poll/每批都 kick”行为（仅用于 A/B 对照）。
+const DEFAULT_TX_KICK_INTERVAL_US: u64 = 50;
 var tx_kick_interval_ns_cache = std.atomic.Value(u64).init(std.math.maxInt(u64));
 
 fn txKickIntervalNs() u64 {
     const cached = tx_kick_interval_ns_cache.load(.monotonic);
     if (cached != std.math.maxInt(u64)) return cached;
-    var us: u64 = 0;
+    var us: u64 = DEFAULT_TX_KICK_INTERVAL_US;
     if (std.c.getenv("ZLSTACK_TX_KICK_INTERVAL_US")) |raw| {
-        us = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0;
+        us = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch DEFAULT_TX_KICK_INTERVAL_US;
         if (us > config_access.get().tx_kick_interval_us_cap) us = config_access.get().tx_kick_interval_us_cap;
     }
     const ns = us * std.time.ns_per_us;
@@ -67,6 +69,7 @@ fn sampleTxFrame(frame: []const u8, length: usize, queue: u32) void {
     if (tap_mirror.global_tap_mirror.enabled.load(.acquire)) {
         tap_mirror.global_tap_mirror.mirrorPacket(frame[0..length]);
     }
+    if (!config_access.get().debug) return;
     const sample = tx_frame_sample_count.load(.monotonic);
     if (sample >= 8 or length < 14) return;
     if (tx_frame_sample_count.fetchAdd(1, .monotonic) >= 8) return;
@@ -326,7 +329,9 @@ pub fn sendBatch(bufs: [][]const u8, current_ctx: *?*RealCtx, ensureLazyInitFn: 
         _ = current_ctx.*.?.tx_bytes.fetchAdd(total_tx_bytes, .monotonic);
         current_ctx.*.?.tx_kick_count += @intCast(count);
         current_ctx.*.?.tx_kick_pending = true;
-        // 自适应 TX kick：小批次 (count <= 2，如握手 SYN-ACK/首包) 立即 kick；大批次累积到 threshold kick
+        // 自适应 TX kick：小批次 (count<=2，如 H1 11B 响应/H3 小突发) 立即 kick，
+        // 同时 noteTxKick 写入 50us 去重窗口，避免后续 flushTxKick 重复 sendto；
+        // 大批次累积到 threshold 后内联 kick。
         if (count <= 2 or current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold) {
             noteTxKick(current_ctx.*.?);
             if (current_ctx.*.?.xsk_fd) |fd| {
@@ -437,6 +442,12 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
                     }
                 }
             }
+            if ((pb.ol_flags & (zlink.buffer.OL_TX_UDP_CSUM | zlink.buffer.OL_TX_CSUM)) != 0 or config_access.get().offload_tx_udp_checksum) {
+                checksum.fixupIpv4UdpChecksum(current_ctx.*.?.umem_map_ptr.?[tx_addr .. tx_addr + pb_data_len]);
+            }
+            if ((pb.ol_flags & (zlink.buffer.OL_TX_TCP_CSUM | zlink.buffer.OL_TX_CSUM)) != 0 or config_access.get().offload_tx_tcp_checksum) {
+                checksum.fixupIpv4TcpChecksum(current_ctx.*.?.umem_map_ptr.?[tx_addr .. tx_addr + pb_data_len]);
+            }
         } else {
             // 外部缓冲区：从 UMEM TX 区域分配
             // TX region 背压：防止 in-flight TX 超过 TX region 容量导致 chunk 覆盖
@@ -462,8 +473,13 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
             const dst = current_ctx.*.?.umem_map_ptr.?[tx_addr .. tx_addr + pb_data_len];
             @memcpy(dst, src);
             recordTxCopy(pb_data_len);
-            if (!config_access.get().offload_tx_tcp_checksum and (pb.ol_flags & (zlink.buffer.OL_TX_TCP_CSUM | zlink.buffer.OL_TX_CSUM) == 0)) {
+            // AF_XDP 标准 TX 描述符无校验和卸载元数据：配置/标志要求卸载时必须软件补齐，
+            // 否则会发出未计算校验和的帧。
+            if ((pb.ol_flags & (zlink.buffer.OL_TX_TCP_CSUM | zlink.buffer.OL_TX_CSUM)) != 0 or config_access.get().offload_tx_tcp_checksum) {
                 checksum.fixupIpv4TcpChecksum(dst);
+            }
+            if ((pb.ol_flags & (zlink.buffer.OL_TX_UDP_CSUM | zlink.buffer.OL_TX_CSUM)) != 0 or config_access.get().offload_tx_udp_checksum) {
+                checksum.fixupIpv4UdpChecksum(dst);
             }
             copied = true;
         }
@@ -488,7 +504,7 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
         _ = current_ctx.*.?.tx_bytes.fetchAdd(total_tx_bytes, .monotonic);
         current_ctx.*.?.tx_kick_count += @intCast(count);
         current_ctx.*.?.tx_kick_pending = true;
-        // 自适应 TX kick：小批次 (count <= 2，如握手 SYN-ACK/首包) 立即 kick；大批次累积到 threshold kick
+        // 自适应 TX kick：见 sendBatch；小批次立即 kick 并由 50us 窗口去重。
         if (count <= 2 or current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold) {
             noteTxKick(current_ctx.*.?);
             if (current_ctx.*.?.xsk_fd) |fd| {
@@ -550,9 +566,9 @@ pub fn flushTxKick(current_ctx: *?*RealCtx) void {
         // NAPI 停摆已有 idle 1s sendto 安全网 + checkAndRestoreXskMapEntries 兜底，
         // threshold=16 仅作为突发 TX（无 RX 驱动）的安全网，开销降 16x。
         if (tx_pending == 0) return;
-        // P1-opt: ZLSTACK_TX_KICK_INTERVAL_US 可把“每 poll 只要 TX pending 就
-        // sendto”节流为按时间/批量触发。默认 0=旧行为：实验表明 10/100us
-        // 会让 H1/H3 明显回退，因此不默认开启；保留给特殊拓扑调优。
+        // P1-opt: 默认按 50us 时间窗合并同一批 pending TX 的重复 sendto；
+        // 可用 ZLSTACK_TX_KICK_INTERVAL_US 覆盖（0=旧的每 poll 立即 kick）。
+        // 配合移除 count<=2 逐包 kick，降低 H1 11B 小响应的唤醒/syscall 次数。
         const interval_ns = txKickIntervalNs();
         if (interval_ns == 0) {
             ctx.tx_kick_pending = false;

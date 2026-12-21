@@ -51,8 +51,8 @@ PROBE_CODE=$(ssh "root@${GEN1}" "curl -k -s -o /dev/null -w '%{http_code}' ${SUT
     echo "" | tee -a "$RESULT_LOG"
 done
 
-# 还原默认配置为 aes_128_gcm
-sed -i 's/^cipher_suite = .*/cipher_suite = "aes_128_gcm"/' "$TOML_FILE"
+# 还原默认配置为后量子混合 mlkem768_x25519
+sed -i 's/^cipher_suite = .*/cipher_suite = "mlkem768_x25519"/' "$TOML_FILE"
 "$SCRIPT_DIR/../../ops/restart_clean.sh"
 
 echo "=== 全部 Cipher Suite 压测完毕 ===" | tee -a "$RESULT_LOG"

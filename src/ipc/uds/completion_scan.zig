@@ -19,6 +19,8 @@ const AppContextAlias = @import("../../runtime/app/app_context.zig").AppContext;
 const DeliveryItemAlias = app_mod.DeliveryItem;
 
 pub fn emitAppRuntimePathDiag(app: *App, ctx: *@import("../../runtime/app/app_context.zig").AppContext, now_ns: u64) void {
+    // 周期路径诊断默认关闭，避免每秒在 UDS worker 上格式化多条大 warn 行。
+    if (!cfg_injection.get().debug) return;
     if (ctx.path_diag_last_ns != 0 and now_ns -% ctx.path_diag_last_ns < std.time.ns_per_s) return;
     ctx.path_diag_last_ns = now_ns;
     const handle = app.app_runtime_handle orelse return;

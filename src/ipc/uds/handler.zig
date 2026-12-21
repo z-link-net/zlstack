@@ -140,8 +140,20 @@ test "handler: DNS configuration response requires registration and supported ve
 /// 中。client fd 注册到所有 worker 的 epoll 集（EPOLLEXCLUSIVE），
 /// 剩余消息由下一个 epoll_wait 分配给其他 worker 处理，实现负载分布。
 const BATCH_LIMIT: usize = 4096;
+/// 每轮缓冲的非 close_conn 命令上限。IpcRecord 内联最大 IPC 记录载荷
+/// （约 4.6 KiB），调用方必须把此缓冲放在堆上；历史上 `[4096]IpcRecord`
+/// 作为栈局部变量会生成约 19 MiB 栈帧，在默认 ulimit -s 8192 下直接
+/// 击穿 UDS worker 线程栈。超过缓冲上限时沿用原有退化路径立即处理。
+pub const COMMAND_BATCH_CAPACITY: usize = 64;
+
+/// 兼容入口：面向测试/嵌入调用方提供小规模栈缓冲，生产 UDS worker
+/// 使用 `handleClientCommandWithBatch` 传入线程级堆缓冲。
 pub fn handleClientCommand(worker_id: u16, fd: i32) !void {
-    var buf: [BATCH_LIMIT]io.IpcRecord = undefined;
+    var buf: [16]io.IpcRecord = undefined;
+    return handleClientCommandWithBatch(worker_id, fd, &buf);
+}
+
+pub fn handleClientCommandWithBatch(worker_id: u16, fd: i32, batch: []io.IpcRecord) !void {
     var buf_count: usize = 0;
     var total_processed: usize = 0;
 
@@ -157,8 +169,8 @@ pub fn handleClientCommand(worker_id: u16, fd: i32) !void {
 
         if (header.msg_type == .close_conn or header.msg_type == .close_conn_batch) {
             try handleMessage(worker_id, fd, record);
-        } else if (buf_count < buf.len) {
-            buf[buf_count] = record;
+        } else if (buf_count < batch.len) {
+            batch[buf_count] = record;
             buf_count += 1;
         } else {
             try handleMessage(worker_id, fd, record);
@@ -166,7 +178,7 @@ pub fn handleClientCommand(worker_id: u16, fd: i32) !void {
     }
 
     // Phase 2: 处理缓冲的非 close_conn 消息
-    for (buf[0..buf_count]) |record| {
+    for (batch[0..buf_count]) |record| {
         try handleMessage(worker_id, fd, record);
     }
 }

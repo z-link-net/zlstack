@@ -1100,7 +1100,7 @@ test "main: txCopyBucketIndex classifies payload length ranges" {
 pub fn capabilities() trait.BackendCapabilities {
     return .{
         .contiguous_frame = .{ .build_supported = true, .runtime_enabled = true },
-        .checksum_offload = .{ .build_supported = true, .runtime_enabled = config_access.get().offload_tx_tcp_checksum },
+        .checksum_offload = .{ .build_supported = true, .runtime_enabled = config_access.get().offload_tx_tcp_checksum or config_access.get().offload_tx_udp_checksum },
         .external_memory = .{ .build_supported = true, .runtime_enabled = true },
         .completion = .async_completion_ring,
     };

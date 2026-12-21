@@ -400,6 +400,7 @@ pub fn flushTxAggQueue(self: *StackRuntime, io_shard: *worker_mod.AppRuntimeWork
         // 必须在此补上，否则 watchdog 看到的 tx_kick 恒为 0。
         if (sent > 0) pipeline.incTxKick(@intCast(sent));
     }
-    self.tx_output_sink.kick(io_shard.queue_id);
+    // 仅在确有包提交时请求 backend kick；空轮询不触发 sendto。
+    if (total > 0) self.tx_output_sink.kick(io_shard.queue_id);
     return total;
 }

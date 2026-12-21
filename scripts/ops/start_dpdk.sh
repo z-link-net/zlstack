@@ -10,9 +10,11 @@ fi
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=lib/build_common.sh
+source "${ROOT_DIR}/scripts/lib/build_common.sh"
 ZLSERVER="${ROOT_DIR}/zig-out/bin/zlstackd"
 ZLWEB="${ROOT_DIR}/../zlwebserver/zig-out/bin/zlwebserver"
-ZLWEB_CONF="${ROOT_DIR}/../zlwebserver/zlwebserver.toml"
+ZLWEB_CONF="${ZLWEBSERVER_CONFIG:-${ROOT_DIR}/../zlwebserver/zlwebserver.toml}"
 IFACE="${SUT_IFACE:-ens16f1}"
 PCI_ADDR="${DPDK_PCI_ADDR:-0000:00:10.1}"
 MGMT_IFACE="${MGMT_IFACE:-ens18}"
@@ -73,6 +75,7 @@ stop_all() {
 
 start_all() {
     local app_count="${1:-4}"
+    require_min_stack_kb 8192 || return 1
     # Starting must not terminate unrelated processes. Refuse if a daemon or
     # application is already running, or if process discovery failed.
     local name probe_rc
@@ -125,6 +128,10 @@ start_all() {
     fi
 
     echo "[*] 正在启动 DPDK 模式 zlstackd (MODE=${DPDK_MODE}, PORT=${dpdk_port_name})..."
+    local default_shards=$(( ${DPDK_QUEUES:-4} / app_count ))
+    (( default_shards < 1 )) && default_shards=1
+    (( default_shards > 4 )) && default_shards=4
+    local configured_shards="${ZLSTACK_APP_SHARD_COUNT:-$default_shards}"
     local daemon_env=(
         "ZLSTACK_CONFIG_FILE=${ROOT_DIR}/zlstack.toml"
         "ZLSTACK_DAEMON=1"
@@ -137,6 +144,7 @@ start_all() {
         "ZLSTACK_APP_SHARD_PROTOCOL_OWNER=true"
         "ZLSTACK_TYPED_TX_DESCRIPTOR=true"
         "ZLSTACK_TCP_ENABLE_DELAYED_ACK=1"
+        "ZLSTACK_APP_SHARD_COUNT=${configured_shards}"
         "LD_LIBRARY_PATH=${ROOT_DIR}/zig-out/lib:/usr/local/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
     )
 
@@ -163,10 +171,10 @@ start_all() {
     echo "[*] 正在启动 ${app_count} 个 zlwebserver App 实例..."
     for app_idx in $(seq 1 "$app_count"); do
         local app_cpu_set="8-9"
-        local app_workers="${APP_WORKERS:-2}"
+        # 默认 worker 数与 App shard/subring 数对齐（单 App 4、双 App 2、四 App 1）。
+        local app_workers="${APP_WORKERS:-$configured_shards}"
         if (( app_count == 1 )); then
             app_cpu_set="${DPDK_APP_CPUS:-8-15}"
-            app_workers="${APP_WORKERS:-2}"
         elif (( app_idx == 1 )); then app_cpu_set="8-9";
         elif (( app_idx == 2 )); then app_cpu_set="10-11";
         elif (( app_idx == 3 )); then app_cpu_set="12-13";

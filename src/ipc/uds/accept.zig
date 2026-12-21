@@ -16,6 +16,7 @@ const util = @import("util.zig");
 const conn_install = @import("conn_install.zig");
 const close_conn = @import("close_conn.zig");
 const swallowed = @import("../../common/swallowed.zig");
+const zig_api_peer = @import("../../abi/zig_api_peer.zig");
 
 fn acceptConnRespLen(app_opt: ?*App) usize {
     if (app_opt) |app| {
@@ -66,7 +67,7 @@ pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !v
         }
         resp.conn_id = conn_id;
         {
-            const peer = zig_api.connPeerInfo(conn_id);
+            const peer = zig_api_peer.connPeerInfo(conn_id);
             resp.peer_ip4 = peer.ip4;
             resp.peer_port = peer.port;
             resp.peer_family = peer.family;
@@ -371,7 +372,7 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
             const cid = conn_ids[i];
             const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(cid)) |b| b.shard_index else 0;
             resp.queue_ids[i] = @intCast(shard_idx % queue_count);
-            const peer = zig_api.connPeerInfo(cid);
+            const peer = zig_api_peer.connPeerInfo(cid);
             resp.peer_ip4[i] = peer.ip4;
             resp.peer_port[i] = peer.port;
             resp.generation[i] = peer.generation;
