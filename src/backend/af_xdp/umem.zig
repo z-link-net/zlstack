@@ -1,7 +1,7 @@
 //! AF_XDP UMEM 内存管理模块
 //! 负责 UMEM 的分配、注册以及与内核的交互
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const os_paths = @import("../../common/os_paths.zig");
 
 // 全局序列化自旋锁，用于保护 XDP_UMEM_REG setsockopt 调用
@@ -199,7 +199,7 @@ pub fn queryUmemPageNodes(mem: []const u8) void {
 }
 
 pub inline fn getUmemHeadroom() u32 {
-    return bootstrap.config().af_xdp_umem_headroom;
+    return config_access.get().af_xdp_umem_headroom;
 }
 
 // UMEM 上下文，保存 UMEM 的文件描述符和内存区域

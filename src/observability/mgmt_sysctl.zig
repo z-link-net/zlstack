@@ -4,8 +4,8 @@
 //! 由 mgmt_server.zig 引用以保持命令行为不变。
 
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const config_mod = @import("../config.zig");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
 const swallowed = @import("../common/swallowed.zig");
 
 const SysctlMutability = enum {
@@ -39,6 +39,20 @@ const SysctlKey = enum {
     af_xdp_hugepages,
     zlink_max_rx_frames_per_conn,
     zlink_pool_size_2048,
+    stats_sample_interval_ms,
+    stats_idle_sleep_us,
+    stats_heap_trim_interval_ms,
+    zlink_flow_ctrl_enabled,
+    zlink_flow_ctrl_sample_interval_ms,
+    global_reclaim_gc_budget,
+    global_reclaim_gc_scan_limit,
+    global_reclaim_terminal_timeout_ms,
+    global_reclaim_closed_force_timeout_ms,
+    global_time_wait_reclaim_timeout_ms,
+    global_ingress_pressure_idle_ms,
+    global_ingress_pressure_expire_budget,
+    global_cid_route_idle_ms,
+    global_cid_route_expire_budget,
 };
 
 const SysctlSpec = struct {
@@ -66,6 +80,20 @@ const sysctl_specs = [_]SysctlSpec{
     .{ .name = "af_xdp.hugepages", .key = .af_xdp_hugepages, .mutability = .restart_required },
     .{ .name = "zlink.max_rx_frames_per_conn", .key = .zlink_max_rx_frames_per_conn, .mutability = .restart_required },
     .{ .name = "zlink.pool_size_2048", .key = .zlink_pool_size_2048, .mutability = .restart_required },
+    .{ .name = "stats.sample_interval_ms", .key = .stats_sample_interval_ms, .mutability = .runtime },
+    .{ .name = "stats.idle_sleep_us", .key = .stats_idle_sleep_us, .mutability = .runtime },
+    .{ .name = "stats.heap_trim_interval_ms", .key = .stats_heap_trim_interval_ms, .mutability = .runtime },
+    .{ .name = "zlink.flow_ctrl_enabled", .key = .zlink_flow_ctrl_enabled, .mutability = .runtime },
+    .{ .name = "zlink.flow_ctrl_sample_interval_ms", .key = .zlink_flow_ctrl_sample_interval_ms, .mutability = .runtime },
+    .{ .name = "global.reclaim_gc_budget", .key = .global_reclaim_gc_budget, .mutability = .runtime },
+    .{ .name = "global.reclaim_gc_scan_limit", .key = .global_reclaim_gc_scan_limit, .mutability = .runtime },
+    .{ .name = "global.reclaim_terminal_timeout_ms", .key = .global_reclaim_terminal_timeout_ms, .mutability = .runtime },
+    .{ .name = "global.reclaim_closed_force_timeout_ms", .key = .global_reclaim_closed_force_timeout_ms, .mutability = .runtime },
+    .{ .name = "global.time_wait_reclaim_timeout_ms", .key = .global_time_wait_reclaim_timeout_ms, .mutability = .runtime },
+    .{ .name = "global.ingress_pressure_idle_ms", .key = .global_ingress_pressure_idle_ms, .mutability = .runtime },
+    .{ .name = "global.ingress_pressure_expire_budget", .key = .global_ingress_pressure_expire_budget, .mutability = .runtime },
+    .{ .name = "global.cid_route_idle_ms", .key = .global_cid_route_idle_ms, .mutability = .runtime },
+    .{ .name = "global.cid_route_expire_budget", .key = .global_cid_route_expire_budget, .mutability = .runtime },
 };
 
 fn findSysctlSpec(name: []const u8) ?SysctlSpec {
@@ -77,7 +105,7 @@ fn findSysctlSpec(name: []const u8) ?SysctlSpec {
 
 fn writeSysctlEntry(writer: anytype, spec: SysctlSpec) void {
     const log_mod = @import("../common/log.zig");
-    const cfg = bootstrap.config();
+    const cfg = config_access.get();
     const tag = spec.mutability.label();
     const res = switch (spec.key) {
         .log_level => writer.print("{s} = {s} [{s}]\n", .{ spec.name, @tagName(log_mod.getLevel()), tag }),
@@ -98,6 +126,20 @@ fn writeSysctlEntry(writer: anytype, spec: SysctlSpec) void {
         .af_xdp_hugepages => writer.print("{s} = {} [{s}]\n", .{ spec.name, cfg.af_xdp_hugepages, tag }),
         .zlink_max_rx_frames_per_conn => writer.print("{s} = {d} [{s}]\n", .{ spec.name, cfg.max_rx_frames_per_conn, tag }),
         .zlink_pool_size_2048 => writer.print("{s} = {d} [{s}]\n", .{ spec.name, cfg.pool_size_2048, tag }),
+        .stats_sample_interval_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtStatsSampleIntervalMs(), tag }),
+        .stats_idle_sleep_us => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtStatsIdleSleepUs(), tag }),
+        .stats_heap_trim_interval_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtHeapTrimIntervalMs(), tag }),
+        .zlink_flow_ctrl_enabled => writer.print("{s} = {} [{s}]\n", .{ spec.name, config_mod.rtFlowCtrlEnabled(), tag }),
+        .zlink_flow_ctrl_sample_interval_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtFlowCtrlSampleIntervalMs(), tag }),
+        .global_reclaim_gc_budget => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtReclaimGcBudget(), tag }),
+        .global_reclaim_gc_scan_limit => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtReclaimGcScanLimit(), tag }),
+        .global_reclaim_terminal_timeout_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtReclaimTerminalTimeoutMs(), tag }),
+        .global_reclaim_closed_force_timeout_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtReclaimClosedForceTimeoutMs(), tag }),
+        .global_time_wait_reclaim_timeout_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtTimeWaitReclaimTimeoutMs(), tag }),
+        .global_ingress_pressure_idle_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtIngressPressureIdleMs(), tag }),
+        .global_ingress_pressure_expire_budget => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtIngressPressureExpireBudget(), tag }),
+        .global_cid_route_idle_ms => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtCidRouteIdleMs(), tag }),
+        .global_cid_route_expire_budget => writer.print("{s} = {d} [{s}]\n", .{ spec.name, config_mod.rtCidRouteExpireBudget(), tag }),
     };
     res catch {
         swallowed.note(.mgmt_io);
@@ -174,6 +216,243 @@ fn applySysctlSet(writer: anytype, key_name: []const u8, raw_val: []const u8) vo
             }
             config_mod.rtSetTcpMslMs(parsed);
             writer.print("ok: zlink.tcp_msl_ms = {d} (runtime)\n", .{parsed}) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .zlink_flow_ctrl_enabled => {
+            const on: bool = if (std.mem.eql(u8, raw_val, "true") or std.mem.eql(u8, raw_val, "1"))
+                true
+            else if (std.mem.eql(u8, raw_val, "false") or std.mem.eql(u8, raw_val, "0"))
+                false
+            else {
+                writer.print("error: invalid bool for {s}: '{s}' (expected true|false)\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            config_mod.rtSetFlowCtrlEnabled(on);
+            writer.print("ok: {s} = {} (runtime)\n", .{ spec.name, on }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .stats_sample_interval_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetStatsSampleIntervalMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .stats_idle_sleep_us => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetStatsIdleSleepUs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .stats_heap_trim_interval_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetHeapTrimIntervalMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .zlink_flow_ctrl_sample_interval_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetFlowCtrlSampleIntervalMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_reclaim_gc_budget => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetReclaimGcBudget(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_reclaim_gc_scan_limit => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetReclaimGcScanLimit(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_reclaim_terminal_timeout_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetReclaimTerminalTimeoutMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_reclaim_closed_force_timeout_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetReclaimClosedForceTimeoutMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_time_wait_reclaim_timeout_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetTimeWaitReclaimTimeoutMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_ingress_pressure_idle_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetIngressPressureIdleMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_ingress_pressure_expire_budget => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetIngressPressureExpireBudget(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_cid_route_idle_ms => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetCidRouteIdleMs(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
+                swallowed.note(.mgmt_io);
+            };
+        },
+        .global_cid_route_expire_budget => {
+            const parsed = std.fmt.parseUnsigned(u32, raw_val, 10) catch {
+                writer.print("error: invalid u32 for {s}: '{s}'\n", .{ spec.name, raw_val }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            };
+            if (!config_mod.rtSetCidRouteExpireBudget(parsed)) {
+                writer.print("error: {s} value {d} out of range\n", .{ spec.name, parsed }) catch {
+                    swallowed.note(.mgmt_io);
+                };
+                return;
+            }
+            writer.print("ok: {s} = {d} (runtime)\n", .{ spec.name, parsed }) catch {
                 swallowed.note(.mgmt_io);
             };
         },

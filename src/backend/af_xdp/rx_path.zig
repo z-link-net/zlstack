@@ -1,7 +1,7 @@
 //! AF_XDP 接收路径实现
 //! 提供 recv、recvBatch、flushFreeRing 和 doRecvBatchPkt 等接收功能
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const trait = @import("../trait.zig");
 const zlink = @import("zlink");
 const ring_mod = @import("../../common/ring.zig");
@@ -211,7 +211,7 @@ pub inline fn flushFreeRing(ctx: *RealCtx) void {
     if (written >= ring.FREE_RING_KICK_THRESHOLD) {
         // 性能调优（2026-06-15）：busy-poll 模式下跳过 sendto 唤醒 syscall
         // busy-poll 模式下内核侧不会设置 XDP_WAKEUP_RX 标志，sendto 不会触发唤醒
-        if (bootstrap.config().af_xdp_use_need_wakeup) {
+        if (config_access.get().af_xdp_use_need_wakeup) {
             const flags = fill.flags.*;
             if ((flags & 1) != 0) {
                 counters.incPollNeedWakeup();

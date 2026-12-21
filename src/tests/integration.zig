@@ -40,6 +40,7 @@ const receiveAcceptBatchResponse = uds_fixtures.receiveAcceptBatchResponse;
 const deliverPendingAcceptReady = uds_fixtures.deliverPendingAcceptReady;
 const acceptOneViaDaemon = uds_fixtures.acceptOneViaDaemon;
 const runR04DaemonAcceptBatchRearmFixture = uds_fixtures.runR04DaemonAcceptBatchRearmFixture;
+const runAcceptPeerV2NegotiationFixture = uds_fixtures.runAcceptPeerV2NegotiationFixture;
 extern "c" fn unlink(pathname: [*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -147,6 +148,10 @@ test "integration: accept ready remains pending after EAGAIN and retries on writ
 
 test "integration: R04 daemon accept batch rearm drains pending and wakes late accepts" {
     try runR04DaemonAcceptBatchRearmFixture(false);
+}
+
+test "integration: accept batch v2 negotiation carries generation" {
+    try runAcceptPeerV2NegotiationFixture();
 }
 
 test "integration: R04 daemon accept shared response failure closes undelivered connections and preserves shared fds" {

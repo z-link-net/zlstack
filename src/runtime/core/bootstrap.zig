@@ -89,7 +89,9 @@ fn startRuntimeServices(rt: *const runtime.StackRuntime, cfg: config_mod.Config)
     logRuntimeSummary("init", rt);
     g_server_context.runtime = rt.*;
     g_server_context.runtime.?.tx_output_context.backend = &g_server_context.runtime.?.backend;
+    g_server_context.runtime.?.tx_output_context.cfg = g_server_context.config();
     g_server_context.runtime.?.tx_output_sink = output_sink_compat.TxOutputSink.default(&g_server_context.runtime.?.tx_output_context);
+    g_server_context.runtime.?.completion_sink = output_sink_compat.CompletionSink.default(&g_server_context.runtime.?.tx_output_context);
     observability.emitDiagLine(&g_server_context.runtime.?);
     g_server_context.runtime_ready.store(true, .release);
     std.log.info("getOrInit: ServerContext.runtime published", .{});
@@ -566,7 +568,7 @@ pub fn getOrInit() *runtime.StackRuntime {
             .workers = workers,
             .allocator = alloc,
             .backend = backend,
-            .completion_sink = output_sink_compat.CompletionSink.default(),
+            .completion_sink = output_sink_compat.CompletionSink.default(null),
             .tx_output_context = undefined,
             .tx_output_sink = output_sink_compat.TxOutputSink.default(null),
             .shards = shards,

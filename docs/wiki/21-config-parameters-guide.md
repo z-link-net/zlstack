@@ -296,6 +296,9 @@ mempool_quota = 33554432  # 可选，该 App 的 SHM mempool 配额（字节）
 | `proc_path` | `/var/run/zlstack/` | 有 `[ipc].proc_path` TOML 键（§8），此处指无 `[global]` 键 |
 | `frozen` | `false`（原子） | init 完成后置 `true`，禁止再改热路径字段；管理面经 `runtimeMutable()` 写允许运行时变更的字段 |
 | `rt_max_tcp_conn` / `rt_tcp_msl_ms` | `16384` / `100`（原子） | 运行时可变投影：load 末尾从 `max_tcp_conn` / `tcp_msl_ms` 同步，worker 侧经原子读避免竞态 |
+| `rt_stats_*` / `rt_heap_trim_interval_ms` / `rt_flow_ctrl_*` | 与对应字段默认值一致（原子） | 采样/流控热路径运行时旋钮，`sysctl set` 经 `rtSetXxx()` 带范围校验写入 |
+| `rt_reclaim_*` / `rt_time_wait_reclaim_timeout_ms` / `rt_ingress_pressure_*` / `rt_cid_route_*` | 与对应字段默认值一致（原子） | 回收/ingress 热路径运行时旋钮；worker 热路径直接 `rt*()` 读取，不需要重建组件 |
+| 配置读取注入 | `config_access` | 主进程 `install(&cfg)` 注入；各域经 `config_access.get()/getMut()` 读取，不再直读 `bootstrap.config()`（CI 审计 `audit_config_boundary` 强制） |
 
 ## 13. 通用环境变量覆盖规则
 

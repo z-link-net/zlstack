@@ -16,7 +16,6 @@
 //! 三层不合并的原因：操作不同 SessionTable、不同调用频率、不同锁保护机制。
 
 const std = @import("std");
-const bootstrap = @import("bootstrap.zig");
 const session_mod = @import("../../core/session.zig");
 const SessionTable = session_mod.SessionTable;
 

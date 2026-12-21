@@ -2,7 +2,7 @@
 //! 包含 Completion Ring 处理：burst 读取、批量分类回收、CAS 安全并发。
 //! 这些函数在 IO worker 和 processing worker 的轮询路径上调用。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const build_options = @import("build_options");
 const zlink = @import("zlink");
 const counters = @import("counters.zig");
@@ -187,8 +187,8 @@ pub fn processCompletionRing() void {
 /// 仅当队列积压 (available >= 16) 或 TX 滞后 (tx_alloc - tx_completed >= 64) 时，
 /// processing worker 才进行停滞兜底接管，彻底消除高频跨核 CAS 争抢。
 pub fn processAllCompletionRings() void {
-    const queue_count = bootstrap.config().af_xdp_queue_count;
-    const base_queue = bootstrap.config().af_xdp_queue;
+    const queue_count = config_access.get().af_xdp_queue_count;
+    const base_queue = config_access.get().af_xdp_queue;
     for (0..queue_count) |offset| {
         const q = @as(usize, @intCast(base_queue)) + offset;
         if (q >= MAX_QUEUES) break;

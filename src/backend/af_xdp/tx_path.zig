@@ -1,7 +1,7 @@
 //! AF_XDP 发送路径实现
 //! 提供 send、sendBatch、doSendBatchPkt 和 flushTxKick 等发送功能
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const trait = @import("../trait.zig");
 const zlink = @import("zlink");
 const ring_mod = @import("../../common/ring.zig");
@@ -33,7 +33,7 @@ fn txKickIntervalNs() u64 {
     var us: u64 = 0;
     if (std.c.getenv("ZLSTACK_TX_KICK_INTERVAL_US")) |raw| {
         us = std.fmt.parseInt(u64, std.mem.span(raw), 10) catch 0;
-        if (us > bootstrap.config().tx_kick_interval_us_cap) us = bootstrap.config().tx_kick_interval_us_cap;
+        if (us > config_access.get().tx_kick_interval_us_cap) us = config_access.get().tx_kick_interval_us_cap;
     }
     const ns = us * std.time.ns_per_us;
     tx_kick_interval_ns_cache.store(ns, .monotonic);
@@ -216,7 +216,7 @@ pub fn send(buf: []const u8, current_ctx: *?*RealCtx, ensureLazyInitFn: *const f
     // 已在跑时是 no-op —— 纯浪费：实测每个 TX 包 ~93µs（fput/安全框架
     // 内核开销），5000 rps 时 ~2900 sendto/s ≈ 27% CPU，直接钳制吞吐。
     // 突发 TX（无 RX 驱动 NAPI）由 flushTxKick 的 tx_kick_threshold 兜底。
-    if (bootstrap.config().zero_copy and bootstrap.config().af_xdp_use_need_wakeup) {
+    if (config_access.get().zero_copy and config_access.get().af_xdp_use_need_wakeup) {
         if (current_ctx.*.?.xsk_fd) |fd| {
             counters.incTxWakeupSendto();
             _ = std.os.linux.sendto(fd, @ptrCast(&zero_wakeup_buf), 0, std.os.linux.MSG.DONTWAIT, null, 0);
@@ -462,7 +462,7 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
             const dst = current_ctx.*.?.umem_map_ptr.?[tx_addr .. tx_addr + pb_data_len];
             @memcpy(dst, src);
             recordTxCopy(pb_data_len);
-            if (!bootstrap.config().offload_tx_tcp_checksum and (pb.ol_flags & (zlink.buffer.OL_TX_TCP_CSUM | zlink.buffer.OL_TX_CSUM) == 0)) {
+            if (!config_access.get().offload_tx_tcp_checksum and (pb.ol_flags & (zlink.buffer.OL_TX_TCP_CSUM | zlink.buffer.OL_TX_CSUM) == 0)) {
                 checksum.fixupIpv4TcpChecksum(dst);
             }
             copied = true;
@@ -516,7 +516,7 @@ pub fn flushTxKick(current_ctx: *?*RealCtx) void {
     const fd = ctx.xsk_fd orelse return;
     const tx_ring = ctx.tx_ring orelse return;
 
-    if (bootstrap.config().af_xdp_use_need_wakeup) {
+    if (config_access.get().af_xdp_use_need_wakeup) {
         // ROOT-CAUSE-FIX v2: 直接检查 TX ring 是否有待发送描述符。
         // 之前依赖 tx_kick_pending 标志，但该标志在 doSendBatchPkt 中设置，
         // 而 flushTxKick 在 poll() 中先于 doSendBatchPkt 调用，

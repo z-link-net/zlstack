@@ -1,6 +1,6 @@
 //! UDS IPC 消息处理：分发各命令并批量处理 close_conn。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const zabi = @import("zlstack_abi");
 const io = @import("io.zig");
 const register = @import("register.zig");
@@ -26,54 +26,11 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
             try register.handleRegisterApp(worker_id, fd, req);
         },
 
-        .prepare_udp_ownership => {
-            std.log.warn("[PREPARE_UDP_DBG] worker={} fd={}", .{ worker_id, fd });
-            const req = try io.decodePayload(zabi.ipc.PrepareUdpOwnershipReq, &record);
-            const app = @import("state.zig").retainAppByFdOnWorker(worker_id, fd);
-            defer if (app) |owned| owned.releaseProducer();
-            var resp = zabi.ipc.PrepareUdpOwnershipResp{};
-            if (app == null or req.version != 1 or req.reserved != 0) {
-                std.log.warn("[PREPARE_UDP_FAIL] app_null={} ver={} res={}", .{ app == null, req.version, req.reserved });
-                resp.status = @intFromEnum(zabi.Error.INVALID);
-                try io.writeIpcResponseToAppOrFd(app, fd, .prepare_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)));
-            } else if (app.?.prepareUdpOwnership()) |prepared| {
-                resp.entry_count = prepared.count;
-                resp.mapped_bytes = prepared.bytes;
-                resp.incarnation = prepared.incarnation;
-                try io.writeIpcResponseToAppOrFdWithFds(app, fd, .prepare_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)), &.{prepared.fd});
-            } else |err| {
-                std.log.warn("[PREPARE_UDP_FAIL] prepareUdpOwnership err: {any}", .{err});
-                resp.status = @intFromEnum(zabi.Error.fromZigError(err));
-                try io.writeIpcResponseToAppOrFd(app, fd, .prepare_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)));
-            }
-        },
-
-        .activate_udp_ownership => {
-            std.log.warn("[ACTIVATE_UDP_DBG] worker={} fd={}", .{ worker_id, fd });
-            const req = try io.decodePayload(zabi.ipc.ActivateUdpOwnershipReq, &record);
-            const app = @import("state.zig").retainAppByFdOnWorker(worker_id, fd);
-            defer if (app) |owned| owned.releaseProducer();
-            var resp = zabi.ipc.ActivateUdpOwnershipResp{ .incarnation = req.incarnation };
-            if (app == null or req.version != 1 or req.reserved != 0) {
-                std.log.warn("[ACTIVATE_UDP_FAIL] app_null={} ver={} res={}", .{ app == null, req.version, req.reserved });
-                resp.status = @intFromEnum(zabi.Error.INVALID);
-                try io.writeIpcResponseToAppOrFd(app, fd, .activate_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)));
-            } else if (app.?.activateUdpOwnership(req.incarnation)) |_| {
-                std.log.warn("[ACTIVATE_UDP_SUCCESS] app_id={} activated", .{app.?.app_id});
-                resp.status = 0;
-                try io.writeIpcResponseToAppOrFd(app, fd, .activate_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)));
-            } else |err| {
-                std.log.warn("[ACTIVATE_UDP_FAIL] activateUdpOwnership err: {any}", .{err});
-                resp.status = @intFromEnum(zabi.Error.fromZigError(err));
-                try io.writeIpcResponseToAppOrFd(app, fd, .activate_udp_ownership, @ptrCast(&resp), @sizeOf(@TypeOf(resp)));
-            }
-        },
-
         .get_dns_config => {
             const req = try io.decodePayload(zabi.ipc.GetDnsConfigReq, &record);
             const app = @import("state.zig").retainAppByFdOnWorker(worker_id, fd);
             defer if (app) |owned| owned.releaseProducer();
-            var resp = makeDnsConfigResponse(app != null, req, bootstrap.config().dns);
+            var resp = makeDnsConfigResponse(app != null, req, cfg_injection.get().dns);
             try io.writeIpcResponseToAppOrFd(app, fd, .get_dns_config, @ptrCast(&resp), @sizeOf(zabi.ipc.GetDnsConfigResp));
         },
 
@@ -212,29 +169,6 @@ pub fn handleClientCommand(worker_id: u16, fd: i32) !void {
     for (buf[0..buf_count]) |record| {
         try handleMessage(worker_id, fd, record);
     }
-}
-
-test "handler: ownership prepare rejects an unregistered peer on the wire" {
-    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
-    const pair = try fixture.UdsPair.open();
-    defer pair.close();
-    const req = zabi.ipc.PrepareUdpOwnershipReq{};
-    try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .prepare_udp_ownership, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
-    try handleClientCommand(std.math.maxInt(u16), pair.server);
-    const resp = try fixture.receiveDaemonRecord(zabi.ipc.PrepareUdpOwnershipResp, pair.client, .prepare_udp_ownership);
-    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), resp.status);
-    try std.testing.expectEqual(@as(u32, 0), resp.entry_count);
-}
-
-test "handler: ownership activate rejects an unregistered peer on the wire" {
-    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
-    const pair = try fixture.UdsPair.open();
-    defer pair.close();
-    const req = zabi.ipc.ActivateUdpOwnershipReq{};
-    try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .activate_udp_ownership, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
-    try handleClientCommand(std.math.maxInt(u16), pair.server);
-    const resp = try fixture.receiveDaemonRecord(zabi.ipc.ActivateUdpOwnershipResp, pair.client, .activate_udp_ownership);
-    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), resp.status);
 }
 
 test "handler: DNS IPC rejects an unregistered peer on the wire" {

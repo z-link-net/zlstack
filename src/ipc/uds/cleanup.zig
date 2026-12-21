@@ -127,16 +127,6 @@ pub const QuarantineStore = struct {
         return self.retain(app, "observed_shared_lock");
     }
 
-    /// 仅观察到的所有权快照；空闲表并不能证明
-    /// 另一个进程或继承映射已停止访问它。
-    fn retainIfUdpOwnershipObserved(self: *QuarantineStore, app: *App) ?usize {
-        const mapping = if (app.udp_ownership_mapping) |*value| value else return null;
-        for (mapping.table.cells) |*cell| {
-            if (cell.word.load(.acquire) & 3 != 0) return self.retain(app, "observed_udp_ownership");
-        }
-        return null;
-    }
-
     /// 非满或无效的借出空闲计数是某个 UMEM chunk
     /// 可能仍被持有的证据。仅凭完整快照不能证明静默。
     pub fn retainIfLendOutstanding(self: *QuarantineStore, app: *App) ?usize {
@@ -283,64 +273,6 @@ test "cleanup: refused pool lock retains the App ID outside active cleanup" {
     try std.testing.expectEqual(@as(?usize, 1), store.retainIfSharedLockObserved(&app, true));
     try std.testing.expect(store.slots[0] == &app);
     try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
-}
-
-test "cleanup: killed UDP borrower retains App and ID" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    app_registry.registry.global_apps_lock.lock();
-    defer app_registry.registry.global_apps_lock.unlock();
-    const saved_bitmap = app_registry.registry.app_id_bitmap;
-    defer app_registry.registry.app_id_bitmap = saved_bitmap;
-    app_registry.registry.app_id_bitmap.set(2);
-
-    var app: App = undefined;
-    app.app_id = 3;
-    app.quarantine_next = null;
-    app.has_shm_pool = false;
-    app.pool_closed = true;
-    app.app_runtime_handle = null;
-    app.udp_ownership_mapping = try zabi.udp_ownership.Mapping.create(4);
-    defer app.udp_ownership_mapping.?.deinit();
-    var store = QuarantineStore{};
-    try std.testing.expectEqual(@as(?usize, null), store.retainIfUdpOwnershipObserved(&app));
-    const cell = try app.udp_ownership_mapping.?.table.cell(1);
-    const generation = try cell.begin();
-    try cell.publish(generation);
-    var sockets: [2]i32 = undefined;
-    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.SEQPACKET, 0, &sockets)) != .SUCCESS) return error.TestSocketPairFailed;
-    defer _ = std.os.linux.close(sockets[0]);
-    const child = std.os.linux.fork();
-    if (std.os.linux.errno(child) != .SUCCESS) {
-        _ = std.os.linux.close(sockets[1]);
-        return error.TestForkFailed;
-    }
-    if (child == 0) {
-        _ = std.os.linux.close(sockets[0]);
-        cell.claim(generation) catch std.os.linux.exit_group(10);
-        const ready = [_]u8{1};
-        if (std.os.linux.write(sockets[1], &ready, 1) != 1) std.os.linux.exit_group(11);
-        while (true) _ = std.os.linux.pause();
-    }
-    _ = std.os.linux.close(sockets[1]);
-    const pid: i32 = @intCast(child);
-    var reaped = false;
-    defer if (!reaped) {
-        _ = std.os.linux.kill(pid, .KILL);
-        var ignored: u32 = 0;
-        _ = std.os.linux.waitpid(pid, &ignored, 0);
-    };
-    var ready = [_]u8{0};
-    try std.testing.expectEqual(@as(usize, 1), std.os.linux.read(sockets[0], &ready, 1));
-    try std.testing.expectEqual(@as(u8, 1), ready[0]);
-    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.kill(pid, .KILL)));
-    var status: u32 = 0;
-    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.waitpid(pid, &status, 0)));
-    reaped = true;
-    try std.testing.expect(std.os.linux.W.IFSIGNALED(status));
-    try std.testing.expectEqual(@as(?usize, 1), store.retainIfUdpOwnershipObserved(&app));
-    try std.testing.expect(store.slots[0] == &app);
-    try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
-    try std.testing.expectError(error.Busy, cell.begin());
 }
 
 test "cleanup: outstanding UMEM lend retains App and ID" {
@@ -607,10 +539,6 @@ fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_
         std.log.warn("APP_LIFECYCLE|event=quarantined|app_id={}|reason=observed_shared_lock|retained_apps={}", .{ app_id, retained });
         return;
     }
-    if (quarantined_apps.retainIfUdpOwnershipObserved(app)) |retained| {
-        std.log.warn("APP_LIFECYCLE|event=quarantined|app_id={}|reason=observed_udp_ownership|retained_apps={}", .{ app_id, retained });
-        return;
-    }
     if (quarantined_apps.retainIfLendOutstanding(app)) |retained| {
         std.log.warn("APP_LIFECYCLE|event=quarantined|app_id={}|reason=observed_umem_lend|retained_apps={}", .{ app_id, retained });
         return;
@@ -817,9 +745,6 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
         };
         std.log.err("App app_id={} retained for cleanup retry", .{app.app_id});
         return false;
-    }
-    if (app.udp_ownership_mapping) |*mapping| {
-        _ = mapping.table.recoverQuiescentTable();
     }
     if (app.app_runtime_handle) |handle| {
         std.log.warn("APP_LIFECYCLE|event=cleanup_complete|app_id={}|slot={}|generation={}|listeners={}|conns={}|cleanup_failed={}", .{

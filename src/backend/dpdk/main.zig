@@ -2,7 +2,7 @@
 //! 实现 BackendOps 接口，提供 DPDK 的初始化、销毁、单包/批量收发、轮询及统计查询功能。
 
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const trait = @import("../trait.zig");
 const stats_mod = @import("../../observability/stats.zig");
 
@@ -57,7 +57,7 @@ pub fn init() !void {
     packet_bridge.global_bridge.init();
     packet_bridge.registerBulkFree();
 
-    const cfg = dpdk_config.parseConfig(std.heap.page_allocator, bootstrap.config());
+    const cfg = dpdk_config.parseConfig(std.heap.page_allocator, config_access.get().*);
     g_dpdk_ctx.config = cfg;
 
     std.log.info("DPDK: config port={s} interface={s} queues={} mempool={}", .{ cfg.port_name, cfg.interface, cfg.queue_count, cfg.mempool_size });
@@ -377,8 +377,6 @@ fn sendBatchPktEntry(pkts: []*anyopaque) anyerror!usize {
 fn selectQueueEntry(queue_id: u32) void {
     setCurrentQueue(@intCast(queue_id));
 }
-
-pub const engine_driver = @import("engine_driver.zig");
 
 /// DPDK 只读能力描述（B3）。
 /// 连续帧构建支持且运行启用（单 mbuf）；checksum 卸载路径已接线（rte_set_tx_offload_flags）但默认运行未启用；

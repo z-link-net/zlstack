@@ -1,7 +1,7 @@
 //! Prometheus 文本导出（mgmt_writer_prometheus）
 //! 从 mgmt_writer.zig 拆分：/metrics 指标文本。
+const config_access = @import("../config_access.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
 const stats_mod = @import("stats.zig");
 const lock_metrics = @import("../runtime/core/protocol_lock_metrics.zig");
 const swallowed = @import("../common/swallowed.zig");
@@ -19,7 +19,7 @@ pub fn writePrometheusText(writer: anytype) void {
     const prev_caller = lock_metrics.enterCaller(.metrics);
     defer lock_metrics.exitCaller(prev_caller);
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
     const drop_diag = mgmt_writer_mod.runtimeDropDiag();
     const drop_total = af_xdp.debugDropCount() + af_xdp.debugRxDropped() + af_xdp.debugTxInvalid() + s.errors;
     const b = stats_mod.globalBatchStats().snapshot();
@@ -220,7 +220,7 @@ pub fn writePrometheusText(writer: anytype) void {
         }
         var source_is_queue = true;
         if (sampled_queues == 0 and total_lend == 0) {
-            total_lend = bootstrap.config().af_xdp_lend_chunks;
+            total_lend = config_access.get().af_xdp_lend_chunks;
             free_lend = total_lend;
             source_is_queue = false;
         }

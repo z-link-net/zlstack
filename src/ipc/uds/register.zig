@@ -1,6 +1,6 @@
 //! UDS App 注册：创建 App 运行时、UMEM 借出区与发布注册表。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const os_paths = @import("../../common/os_paths.zig");
 const zabi = @import("zlstack_abi");
 const shm_pool = zabi.shm_pool;
@@ -161,7 +161,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // 因此每次发布前失败都可回收。
     // App shard 投影必须以非 App worker shard 数为基数，并落在预留区间
     // [base, base + max_apps)；drain shard 仍按物理队列数计算。
-    const cfg_global = bootstrap.config();
+    const cfg_global = cfg_injection.get();
     const io_worker_count: usize = @intCast(cfg_global.effectiveQueueCount());
     const app_shard_base: usize = cfg_global.ioWorkerShardCount();
     const max_apps: u32 = @max(@as(u32, cfg_global.max_apps), 1);
@@ -237,6 +237,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .rx_efd = app_rx_efd,
         .tx_efd = app_tx_efd,
         .has_shm_pool = true,
+        .peer_passthrough_v2 = req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
         .shm_pool = pool,
         .conns = std.ArrayList(u64).empty,
         .runtime_conn_rx_eventfds = std.AutoHashMap(u64, i32).init(std.heap.c_allocator),
@@ -244,10 +245,6 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .write_mutex = .{},
         .listeners = std.AutoHashMap(u64, App.ListenerNotifyState).init(std.heap.c_allocator),
         .delivery_queue = delivery_queue,
-    };
-    app.udp_ownership_mapping = zabi.udp_ownership.Mapping.create(pool.header.buffer_count) catch |err| blk: {
-        std.log.warn("app_id={} Mapping.create failed: {any}", .{ app.app_id, err });
-        break :blk null;
     };
     app_initialized = true;
     pool_in_app = true;
@@ -257,8 +254,8 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // manager 拥有完整的 slot+generation 预留，工厂
     // 执行 Engine/RuntimeContext/SessionTable/worker 构造。
     const app_manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
-    const app_handle = try app_manager.allocateRuntimeHandle(@intCast(bootstrap.config().effectiveQueueCount()));
-    const context = try app_manager.createAppContextWithHandle(app_id, app_handle, bootstrap.config());
+    const app_handle = try app_manager.allocateRuntimeHandle(@intCast(cfg_injection.get().effectiveQueueCount()));
+    const context = try app_manager.createAppContextWithHandle(app_id, app_handle, cfg_injection.get());
     app.app_runtime_handle = app_handle;
     app.app_context = context;
     context.setApp(@ptrCast(app));
@@ -305,7 +302,8 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .control_shm_size = @intCast(zabi.shm_control.AppControlShm.calculateTotalSize(ctrl_cap)),
         .negotiated_abi_version = ctrl_ver,
         .negotiated_ring_capacity = ctrl_cap,
-        .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_PREPARE | zabi.ipc.NEG_CAP_UDP_OWNERSHIP_ACTIVATE | zabi.ipc.NEG_CAP_UDP_AUTO,
+        .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
+            (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);
@@ -375,17 +373,17 @@ pub fn handleShareUmem(worker_id: u16, fd: i32, req: zabi.ipc.ShareUmemReq) !voi
         .queue_id = logical_queue,
     };
 
-    if (app_opt == null or bootstrap.config().backend != .af_xdp) {
+    if (app_opt == null or cfg_injection.get().backend != .af_xdp) {
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
     }
     const header = app_opt.?.shm_pool.header;
     if (logical_queue >= header.lend_queue_count or logical_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES)
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
-    const lend_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, header.lend_queue_count, logical_queue) orelse
+    const lend_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(cfg_injection.get().af_xdp_queue, header.lend_queue_count, logical_queue) orelse
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
 
     // 等待 queue UMEM 完成惰性分配（正常情况下 bind 已触发）。
-    if (!af_xdp.waitForQueueUmemReady(lend_queue, bootstrap.config().uds_umem_ready_timeout_ms)) {
+    if (!af_xdp.waitForQueueUmemReady(lend_queue, cfg_injection.get().uds_umem_ready_timeout_ms)) {
         std.log.warn("share_umem: queue {} UMEM not ready for fd={}", .{ lend_queue, fd });
         return io.writeIpcResponseToAppOrFd(app_opt, fd, .share_umem, @ptrCast(&resp), @sizeOf(zabi.ipc.ShareUmemResp));
     }

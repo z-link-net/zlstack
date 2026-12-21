@@ -7,6 +7,7 @@ const sched = @import("../worker/worker_sched.zig");
 const zlink = @import("zlink");
 
 const arp_preload = @import("arp_preload.zig");
+const dos_mapping = @import("dos_mapping.zig");
 
 pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtime_context.RuntimeContext) !*zlink.Engine {
     var zcfg = zlink.defaultConfig();
@@ -82,6 +83,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtim
     zcfg.tcp.icmp_rate_budget_frames = cfg.tcp_icmp_rate_budget_frames;
     zcfg.single_threaded = true;
     zcfg.zero_copy = cfg.zero_copy;
+    dos_mapping.apply(&zcfg, cfg);
 
     const engine = try allocator.create(zlink.Engine);
     errdefer allocator.destroy(engine);

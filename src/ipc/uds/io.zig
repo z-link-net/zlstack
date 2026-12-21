@@ -166,8 +166,6 @@ fn decodeHeader(raw: []const u8) !zabi.ipc.IpcHeader {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
-        @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
-        @intFromEnum(zabi.ipc.IpcMsgType.activate_udp_ownership) => .activate_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
@@ -271,7 +269,9 @@ pub fn decodePayload(comptime T: type, record: *const IpcRecord) !T {
 
 fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []const i32) !void {
     const expected_len = zabi.ipc.expectedResponseLen(msg_type) orelse return error.InvalidResponseSchema;
-    if (payload.len != expected_len) return error.InvalidResponseSchema;
+    const legacy_ok = (msg_type == .accept_conn and payload.len == zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE) or
+        (msg_type == .accept_conn_batch and payload.len == zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE);
+    if (payload.len != expected_len and !legacy_ok) return error.InvalidResponseSchema;
     if (msg_type == .async_event) {
         if (fds.len != 0) return error.UnexpectedFdCount;
         return;
@@ -280,13 +280,6 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     if (msg_type == .register_app) {
         // 共享 worker eventfd 模式传 2 个 fd（rx_efd、tx_efd），legacy 模式可能传 0 个。
         if (fds.len != 2 and fds.len != 0) return error.UnexpectedFdCount;
-        return;
-    }
-
-    if (msg_type == .prepare_udp_ownership) {
-        const response: *align(1) const zabi.ipc.PrepareUdpOwnershipResp = @ptrCast(payload.ptr);
-        const expected: usize = if (response.status == 0) 1 else 0;
-        if (fds.len != expected) return error.UnexpectedFdCount;
         return;
     }
 

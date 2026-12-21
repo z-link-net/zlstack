@@ -4,8 +4,8 @@
 //! 由 zig_api.zig re-export 以保持 ABI 表面不变。
 
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const runtime = @import("../runtime/core/init.zig");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const uds_state = @import("../ipc/uds/state.zig");
 const txd = @import("../ipc/uds/tx_dispatch.zig");
@@ -63,7 +63,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             // XSK map 不支持 bpfMapLookupElem（返回 ENOTSUP），因此通过 RX 计数器
             // 流量异常间接判断 XSK 是否失效。仅当 RX 连续 ~30s 无变化时才重新注册。
             // 之前的实现基于 lookup 误判，每 500ms 产生 4 条虚假警告日志并浪费 CPU。
-            if (bootstrap.config().backend == .af_xdp and shard.wait_on_call_count % @max(bootstrap.config().xsk_health_check_interval_calls, 1) == 0) {
+            if (config_access.get().backend == .af_xdp and shard.wait_on_call_count % @max(config_access.get().xsk_health_check_interval_calls, 1) == 0) {
                 af_xdp.checkAndRestoreXskMapEntries();
             }
 
@@ -76,7 +76,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             // 更新，必须用 monotonicNowNs() 直接获取当前时间。
             {
                 const cleanup_now_ns = monotonicNowNs();
-                if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, bootstrap.config().processing_cleanup_interval_ms) * std.time.ns_per_ms) {
+                if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, config_access.get().processing_cleanup_interval_ms) * std.time.ns_per_ms) {
                     shard.last_cleanup_ns = cleanup_now_ns;
                     rt.cleanupClosedConns(shard);
                 }
@@ -87,7 +87,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             // 10ms sleep → 100 cycles/s 不足以处理高压下的 TX completion 回收。
             // 1ms sleep → 1000 cycles/s，CPU 开销仅 ~0.5%（processing worker 无协议处理），
             // 但 completion 回收速度提升 10x，防止 TX ring 耗尽导致的 P99 尾延迟。
-            _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(@as(u64, bootstrap.config().processing_idle_sleep_us) * std.time.ns_per_us) }, null);
+            _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(@as(u64, config_access.get().processing_idle_sleep_us) * std.time.ns_per_us) }, null);
             return shard.sessionTable().completionDepth();
         }
 
@@ -135,17 +135,17 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         // 周期性深度阻塞（gdb 实证 IO worker 压测中 poll(5ms)，P99 164→488ms、
         // 吞吐 5204→4489）。时间判定无频率依赖：500ms 无包才阻塞。
         const idle_since_ns = shard.last_now_ns -% shard.last_rx_ns;
-        const idle_block_us = bootstrap.config().io_idle_block_us;
+        const idle_block_us = config_access.get().io_idle_block_us;
         const idle_block_ns: u64 = if (idle_block_us == 0) std.math.maxInt(u64) else @as(u64, idle_block_us) * std.time.ns_per_us;
-        const idle_deep_ns: u64 = @as(u64, bootstrap.config().io_idle_deep_block_ms) * std.time.ns_per_ms;
+        const idle_deep_ns: u64 = @as(u64, config_access.get().io_idle_deep_block_ms) * std.time.ns_per_ms;
         const idle_block_timeout: i32 = if (idle_since_ns >= idle_deep_ns)
-            @intCast(bootstrap.config().io_idle_deep_poll_timeout_s)
+            @intCast(config_access.get().io_idle_deep_poll_timeout_s)
         else
-            @intCast(bootstrap.config().io_idle_poll_timeout_s);
+            @intCast(config_access.get().io_idle_poll_timeout_s);
         var effective_timeout: i32 = if (timeout_ms > 0) timeout_ms else (if (idle_since_ns >= idle_block_ns) idle_block_timeout else 0);
         const shard_idx_u = shard.shard_idx;
         effective_timeout = uds_state.capUdpArpPollTimeout(shard_idx_u, effective_timeout, monotonicNowNs());
-        if (bootstrap.config().backend != .af_xdp and effective_timeout > @as(i32, @intCast(bootstrap.config().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(bootstrap.config().io_idle_deep_poll_timeout_s);
+        if (config_access.get().backend != .af_xdp and effective_timeout > @as(i32, @intCast(config_access.get().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
         if (effective_timeout > 0) {
             uds_state.setShardSleeping(shard_idx_u, true);
             // 双检：发布睡眠标志后重新检查工作标志，防止 producer 在
@@ -161,14 +161,14 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             }
         }
         // 阻塞 poll 的附加监听 fd：跨 shard TX dispatch ready_efd。
-        if (bootstrap.config().backend == .af_xdp and effective_timeout > 0) {
+        if (config_access.get().backend == .af_xdp and effective_timeout > 0) {
             if (shard_idx_u < uds_state.MAX_SHARDS) {
                 af_xdp.setBlockingExtraFd(txd.tables.tx_dispatches[shard_idx_u].ready_efd);
             }
         }
         const work = try rt.driveQueueLocalShard(worker_id, effective_timeout);
         if (effective_timeout > 0) {
-            if (bootstrap.config().backend == .af_xdp) {
+            if (config_access.get().backend == .af_xdp) {
                 af_xdp.setBlockingExtraFd(-1);
             }
             uds_state.setShardSleeping(shard_idx_u, false);
@@ -238,7 +238,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         // （99% stale），直到 cleanup 触发才清理。100ms 内可积累 933k 次
         // stale_conn 重试。每轮 cleanup 开销极小（scan_limit=4096，仅扫描
         // in_use 的 bit），无 stale 连接时快速返回。
-        if (shard.last_now_ns -% shard.last_cleanup_ns >= @as(u64, bootstrap.config().processing_cleanup_interval_ms) * std.time.ns_per_ms) {
+        if (shard.last_now_ns -% shard.last_cleanup_ns >= @as(u64, config_access.get().processing_cleanup_interval_ms) * std.time.ns_per_ms) {
             shard.last_cleanup_ns = shard.last_now_ns;
             rt.cleanupClosedConns(shard);
         }
@@ -250,10 +250,10 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         var effective_timeout = uds_state.capUdpArpPollTimeout(shard.shard_idx, timeout_ms, monotonicNowNs());
         // 新入队的截止时间也必须唤醒请求无限
         // 等待的调用方，包括没有额外唤醒 fd 的后端。
-        if (effective_timeout < 0) effective_timeout = @intCast(bootstrap.config().io_idle_deep_poll_timeout_s);
+        if (effective_timeout < 0) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
         // 没有 AF_XDP 额外 fd 的后端在阻塞时仍须重新检查
         // 新插入的截止时间。
-        if (bootstrap.config().backend != .af_xdp and effective_timeout > @as(i32, @intCast(bootstrap.config().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(bootstrap.config().io_idle_deep_poll_timeout_s);
+        if (config_access.get().backend != .af_xdp and effective_timeout > @as(i32, @intCast(config_access.get().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
         if (effective_timeout > 0) {
             uds_state.setShardSleeping(shard.shard_idx, true);
             if (shard.shard_idx < uds_state.MAX_SHARDS and
@@ -263,18 +263,18 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 effective_timeout = 0;
             }
         }
-        if (bootstrap.config().backend == .af_xdp and effective_timeout > 0) {
+        if (config_access.get().backend == .af_xdp and effective_timeout > 0) {
             const shard_idx_u = shard.shard_idx;
             if (shard_idx_u < uds_state.MAX_SHARDS) {
                 af_xdp.setBlockingExtraFd(txd.tables.tx_dispatches[shard_idx_u].ready_efd);
             }
         }
         _ = shard.driveCompletions(rt.backend, effective_timeout) catch |err| {
-            if (bootstrap.config().backend == .af_xdp and effective_timeout > 0) af_xdp.setBlockingExtraFd(-1);
+            if (config_access.get().backend == .af_xdp and effective_timeout > 0) af_xdp.setBlockingExtraFd(-1);
             if (effective_timeout > 0) uds_state.setShardSleeping(shard.shard_idx, false);
             return err;
         };
-        if (bootstrap.config().backend == .af_xdp and effective_timeout > 0) {
+        if (config_access.get().backend == .af_xdp and effective_timeout > 0) {
             af_xdp.setBlockingExtraFd(-1);
         }
         if (effective_timeout > 0) uds_state.setShardSleeping(shard.shard_idx, false);
@@ -283,7 +283,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @as(i64, timeout_ms) * 1_000_000 }, null);
         }
     }
-    _ = shm_forward.forwardShmTraffic(@intCast(shard.shard_idx), bootstrap.config());
+    _ = shm_forward.forwardShmTraffic(@intCast(shard.shard_idx), config_access.get());
     if (shard.protocolEngine()) |engine| {
         shard.runtime_context.advance(monotonicNowNs()) catch {
             swallowed.note(.abi_best_effort);
@@ -292,7 +292,7 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
     }
     {
         const cleanup_now_ns = monotonicNowNs();
-        if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, bootstrap.config().io_cleanup_interval_ms) * std.time.ns_per_ms) {
+        if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, config_access.get().io_cleanup_interval_ms) * std.time.ns_per_ms) {
             shard.last_cleanup_ns = cleanup_now_ns;
             rt.cleanupClosedConns(shard);
         }

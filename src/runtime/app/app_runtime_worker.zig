@@ -1,7 +1,6 @@
 //! App 队列 owner 的 worker 执行与兼容适配逻辑。
 const std = @import("std");
 const config_mod = @import("../../config.zig");
-const bootstrap = @import("../core/bootstrap.zig");
 const builtin = @import("builtin");
 const types = @import("../../common/types.zig");
 // 热路径 warn 统一限流（owner 入口失败在持续故障下会逐预算轮刷屏）。
@@ -23,6 +22,7 @@ const __worker_physical_rx = @import("../worker/worker_physical_rx.zig");
 const __worker_telemetry = @import("../worker/worker_telemetry.zig");
 const __worker_completion = @import("../worker/worker_completion.zig");
 const sched = @import("../worker/worker_sched.zig");
+const dos_mapping = @import("../core/dos_mapping.zig");
 const uds_state = @import("../../ipc/uds/state.zig");
 const trace = @import("../../observability/trace.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -983,6 +983,7 @@ pub const AppRuntimeWorker = struct {
         zcfg.tcp.icmp_rate_budget_frames = cfg.tcp_icmp_rate_budget_frames;
         zcfg.single_threaded = true;
         zcfg.zero_copy = cfg.zero_copy;
+        dos_mapping.apply(&zcfg, cfg);
 
         const engine_ptr = allocator.create(zlink.Engine) catch {
             std.log.err("initEngine: failed to allocate Engine struct", .{});

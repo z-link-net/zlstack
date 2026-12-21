@@ -2,7 +2,7 @@
 //! 从 server.zig 拆分：交付 ack/重试入队、已通知 efd 去重、
 //! flushAppDelivery/AppDeliveries、丢弃条目的缓冲区释放与 SHM 环回收。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -26,7 +26,7 @@ fn drainCloseRingForApp(worker_id: u16, app: *App) void {
         for (close_entries[0..count]) |entry| {
             const status = close_conn.processConnClose(worker_id, -1, entry.conn_id, app);
             if (status != 0) log.warnRateLimited(&close_warn_limiter, "SHM close failed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
-            if (bootstrap.config().debug) std.log.warn("SHM close observed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
+            if (cfg_injection.get().debug) std.log.warn("SHM close observed app_id={} conn_id={} status={}", .{ app.app_id, entry.conn_id, status });
         }
     }
     var conn_ids: [zabi.ipc.CLOSE_BATCH_MAX]u64 = undefined;
@@ -414,9 +414,9 @@ pub fn flushAppDeliveries(worker_id: u16) void {
     // 普通轻度队列排队保持 10us 微秒级快速流转。
     if (has_pending) {
         const sleep_us: u64 = if (has_retry)
-            bootstrap.config().delivery_retry_sleep_us
+            cfg_injection.get().delivery_retry_sleep_us
         else
-            bootstrap.config().delivery_idle_sleep_us;
+            cfg_injection.get().delivery_idle_sleep_us;
         const sleep_ns: u64 = sleep_us * std.time.ns_per_us;
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @intCast(sleep_ns) }, null);
         state.signalDeliveryWorkForWorker(worker_id);

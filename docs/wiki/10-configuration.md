@@ -103,7 +103,7 @@
 | 类别 | 参数键 | 运行期行为 |
 |---|---|---|
 | `[runtime]` | `log.level` | 在线调整日志级别（`err` / `warn` / `info` / `debug`） |
-| `[runtime]` | `zlink.tcp_msl_ms` | 在线调整 TCP MSL（`10..=60000` ms） |
+| `[runtime]` | `log.level`、`zlink.max_tcp_conn`（仅缩容）、`zlink.tcp_msl_ms`、`stats.sample_interval_ms`、`stats.idle_sleep_us`、`stats.heap_trim_interval_ms`、`zlink.flow_ctrl_enabled`、`zlink.flow_ctrl_sample_interval_ms`、`global.reclaim_gc_budget`、`global.reclaim_gc_scan_limit`、`global.reclaim_terminal_timeout_ms`、`global.reclaim_closed_force_timeout_ms`、`global.time_wait_reclaim_timeout_ms`、`global.ingress_pressure_idle_ms`、`global.ingress_pressure_expire_budget`、`global.cid_route_idle_ms`、`global.cid_route_expire_budget` | 热路径经 `Config.rt_*` 原子镜像读取，`sysctl set` 立即生效（范围校验失败拒绝） |
 | `[runtime]` | `zlink.max_tcp_conn` | 支持在线**缩容**（`1..=当前值`）；扩容受启动期预分配会话表限制需重启 |
 | `[restart_required]` | `net.backend`、`net.interface`、`global.workers`、`global.app_shard_count`、`global.rx_spsc_capacity`、`mem.umem_size_mb`、`af_xdp.queue_count`、`af_xdp.rx_entries`、`af_xdp.tx_entries`、`af_xdp.fill_entries`、`af_xdp.comp_entries`、`af_xdp.lend_chunks`、`af_xdp.hugepages`、`zlink.max_rx_frames_per_conn`、`zlink.pool_size_2048` | 只读回显；在线 `set` 会被安全拒绝并提示需重启 daemon |
 

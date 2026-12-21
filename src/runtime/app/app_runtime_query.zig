@@ -61,6 +61,18 @@ pub fn shardHasPendingRecv(self: *AppRuntime, shard_index: usize, handle: u64) b
     return self.protocol.hasPendingRecv(handle);
 }
 
+pub fn connPeerInfo(self: *AppRuntime, handle: u64) @import("../../core/conn.zig").PeerInfo {
+    const primary = self.protocol.connPeerInfo(handle);
+    if (primary.family != 0) return primary;
+    var fallback = primary;
+    for (self.app_shards) |*shard| {
+        const info = shard.protocol.connPeerInfo(handle);
+        if (info.family != 0) return info;
+        if (info.generation != 0 and fallback.generation == 0) fallback = info;
+    }
+    return fallback;
+}
+
 pub fn connConnectedAt(self: *AppRuntime, handle: u64) ?u64 {
     return self.protocol.connConnectedAt(handle);
 }

@@ -1,7 +1,7 @@
 //! UDS App TX LENT（UMEM 借出）排空辅助。
 //! 从 tx_drain.zig 拆分：借出描述符校验、LENT 批量组装与冲刷。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
@@ -59,12 +59,12 @@ test "tx_drain: lent payload stays within App partition and one chunk" {
 /// 无论成败，本函数拥有该 chunk 的所有权并负责归还（成功时归还在途所有权
 /// 转移到 owner completion 路径；失败时立即归还借出栈）。
 fn dispatchLentDescriptor(app: *App, desc: ShmDescriptor) void {
-    if (bootstrap.config().backend != .af_xdp) return;
+    if (cfg_injection.get().backend != .af_xdp) return;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+    const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
     const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(desc.conn_id)) |b| b.shard_index else 0;
     const lend_queue = @as(u32, shard_idx) % queue_count;
-    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, queue_count, lend_queue) orelse {
+    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(cfg_injection.get().af_xdp_queue, queue_count, lend_queue) orelse {
         app.recordUnreclaimedLent(1);
         return;
     };
@@ -126,12 +126,12 @@ fn dispatchLentDescriptor(app: *App, desc: ShmDescriptor) void {
 pub const AppSendLentBatchItem = @import("../../runtime/app/app_protocol_runtime.zig").SendLentBatchItem;
 
 pub fn prepareLentItem(app: *App, desc: ShmDescriptor) ?AppSendLentBatchItem {
-    if (bootstrap.config().backend != .af_xdp) return null;
+    if (cfg_injection.get().backend != .af_xdp) return null;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+    const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
     const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(desc.conn_id)) |b| b.shard_index else 0;
     const lend_queue = @as(u32, shard_idx) % queue_count;
-    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(bootstrap.config().af_xdp_queue, queue_count, lend_queue) orelse {
+    const physical_queue = @import("../../backend/af_xdp/lend_queue.zig").physical(cfg_injection.get().af_xdp_queue, queue_count, lend_queue) orelse {
         app.recordUnreclaimedLent(1);
         return null;
     };
@@ -177,7 +177,7 @@ fn sendAppLentBatchProduction(app: *App, items: []AppSendLentBatchItem) anyerror
 
 fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool, send_batch: SendAppLentBatchFn) bool {
     if (items.len == 0) return false;
-    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+    const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
 
     var batch_error: ?anyerror = null;
     send_batch(app, items) catch |err| {

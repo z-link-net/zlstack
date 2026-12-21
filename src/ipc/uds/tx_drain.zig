@@ -2,7 +2,7 @@
 //! 从 shm_forward.zig 拆分：SHM TX 派发、App TX 批量冲刷、
 //! 入口为 drainTxTrafficForApp/drainTxTraffic。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
 const app_registry = @import("app_registry.zig");
@@ -109,11 +109,11 @@ fn dispatchTxEntry(entry: state.TxDispatchEntry, wake_mask: *u64) bool {
 const UDP_TX_BATCH_CAPACITY: usize = 32;
 
 inline fn udpArpRetryIntervalNs() u64 {
-    return @as(u64, bootstrap.config().udp_arp_retry_interval_ms) * std.time.ns_per_ms;
+    return @as(u64, cfg_injection.get().udp_arp_retry_interval_ms) * std.time.ns_per_ms;
 }
 
 inline fn udpArpRetryTimeoutNs() u64 {
-    return @as(u64, bootstrap.config().udp_arp_retry_timeout_ms) * std.time.ns_per_ms;
+    return @as(u64, cfg_injection.get().udp_arp_retry_timeout_ms) * std.time.ns_per_ms;
 }
 
 fn enqueueUdpArpRetry(app: *App, item: app_mod.UdpArpRetry) bool {

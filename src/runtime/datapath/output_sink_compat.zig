@@ -1,23 +1,25 @@
 //! runtime 输出 sink 的兼容适配层。
 const std = @import("std");
 const config_mod = @import("../../config.zig");
-const bootstrap = @import("../core/bootstrap.zig");
 const backend_trait = @import("../../backend/trait.zig");
 const shm_forward = @import("../../ipc/uds/shm_forward.zig");
 const output_sink = @import("output_sink.zig");
 
 pub const DefaultContext = struct {
     backend: *const anyopaque,
+    cfg: *const config_mod.Config,
 };
 
 pub const CompletionSink = struct {
-    pub fn default() output_sink.CompletionSink {
-        return .{ .ctx = null, .flushShardFn = defaultFlushShard };
+    pub fn default(ctx: ?*DefaultContext) output_sink.CompletionSink {
+        return .{ .ctx = if (ctx) |c| @ptrCast(c) else null, .flushShardFn = defaultFlushShard };
     }
 };
 
-fn defaultFlushShard(_: ?*anyopaque, shard_idx: u16) void {
-    _ = shm_forward.forwardShmTraffic(shard_idx, bootstrap.config());
+fn defaultFlushShard(raw_ctx: ?*anyopaque, shard_idx: u16) void {
+    const ctx_ptr = raw_ctx orelse return;
+    const ctx: *const DefaultContext = @ptrCast(@alignCast(ctx_ptr));
+    _ = shm_forward.forwardShmTraffic(shard_idx, ctx.cfg);
 }
 
 pub const TxOutputSink = struct {

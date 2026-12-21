@@ -10,7 +10,7 @@
 |--------|------|
 | 守护进程入口 / 信号 / 启停 | [src/main.zig](../../src/main.zig) |
 | 根模块 re-export / panic / std_options | [src/lib.zig](../../src/lib.zig) |
-| 全局配置单例 | [src/config.zig](../../src/config.zig) |
+| 全局配置单例 / 运行时原子旋钮 | [src/config.zig](../../src/config.zig)（注入读取见 [src/config_access.zig](../../src/config_access.zig)） |
 | 构建选项见证 | [src/build_options_witness.zig](../../src/build_options_witness.zig) |
 | UDP 集成/联调入口 | [src/udp_integration_only_main.zig](../../src/udp_integration_only_main.zig)、[src/udp_joint_perf_main.zig](../../src/udp_joint_perf_main.zig) |
 | DPDK 连通性自检 | [src/dpdk_connectivity_check.zig](../../src/dpdk_connectivity_check.zig) |
@@ -19,7 +19,7 @@
 
 | 我想…… | 去 |
 |---------|----|
-| 加/改后端接口 | [src/backend/trait.zig](../../src/backend/trait.zig)、[engine.zig](../../src/backend/engine.zig)、[mempool.zig](../../src/backend/mempool.zig)、[select.zig](../../src/backend/select.zig) |
+| 加/改后端接口 | [src/backend/trait.zig](../../src/backend/trait.zig)、[mempool.zig](../../src/backend/mempool.zig)、[select.zig](../../src/backend/select.zig)（`NicQueueEngine` 已于 2026-12-21 退役） |
 | 改 AF_XDP 收发/ring/UMEM | [src/backend/af_xdp/](../../src/backend/af_xdp/)（`rx_path`/`tx_path`/`umem`/`ring_init`/`bpf`/`queue_manager`） |
 | 改 TAP 仿真 | [src/backend/tap.zig](../../src/backend/tap.zig) |
 | 改 DPDK | [src/backend/dpdk/](../../src/backend/dpdk/)（`init`/`rx`/`tx`/`mempool`/`queue`/`packet_bridge`） |

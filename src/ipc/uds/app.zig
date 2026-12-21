@@ -164,6 +164,8 @@ pub const App = struct {
     rx_efd: i32 = -1,
     tx_efd: i32 = -1,
     has_shm_pool: bool = false,
+    /// 注册协商：客户端请求 ABI>=3 且 daemon 支持 peer passthrough v2。
+    peer_passthrough_v2: bool = false,
     shm_pool: shm_pool.ShmPool,
     conns: std.ArrayList(u64),
     conn_indices: std.AutoHashMapUnmanaged(u64, usize) = .{},
@@ -180,12 +182,6 @@ pub const App = struct {
     lend_geometry_mutex: Mutex = .{},
     lend_geometry_published: bool = false,
     rx_drain_mutex: Mutex = .{},
-    /// 可选、惰性的附属物。在 App 生产者屏障排空之前受保护。
-    udp_ownership_mutex: Mutex = .{},
-    udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
-    /// PREPARE 只共享惰性映射。未来的显式激活
-    /// 必须在两端越过屏障后发布该标志。
-    udp_ownership_active: std.atomic.Value(bool) = .init(false),
     listeners: std.AutoHashMap(u64, ListenerNotifyState),
     listener_retry_cursor: usize = 0,
     delivery_queue: mpsc.MpscQueue(DeliveryItem),
@@ -651,42 +647,6 @@ pub const App = struct {
         return released;
     }
 
-    pub const PreparedUdpOwnership = struct {
-        fd: i32,
-        count: u32,
-        bytes: u64,
-        incarnation: [16]u8,
-    };
-
-    /// 调用方保留生产者引用，直到响应发送。
-    pub fn prepareUdpOwnership(self: *App) !PreparedUdpOwnership {
-        self.udp_ownership_mutex.lock();
-        defer self.udp_ownership_mutex.unlock();
-        if (self.pool_closed) return error.AppStopping;
-        if (self.udp_ownership_mapping == null) {
-            self.udp_ownership_mapping = try zabi.udp_ownership.Mapping.create(self.shm_pool.header.buffer_count);
-        }
-        const mapping = &self.udp_ownership_mapping.?;
-        return .{
-            .fd = mapping.fd,
-            .count = mapping.table.header.entry_count,
-            .bytes = mapping.memory.len,
-            .incarnation = mapping.table.header.pool_incarnation,
-        };
-    }
-
-    pub fn activateUdpOwnership(self: *App, incarnation: [16]u8) !void {
-        self.udp_ownership_mutex.lock();
-        defer self.udp_ownership_mutex.unlock();
-        if (self.pool_closed) return error.AppStopping;
-        const mapping = self.udp_ownership_mapping orelse return error.InvalidState;
-        if (!std.mem.eql(u8, &mapping.table.header.pool_incarnation, &incarnation)) {
-            return error.InvalidIncarnation;
-        }
-        if (self.udp_ownership_active.load(.acquire)) return;
-        self.udp_ownership_active.store(true, .release);
-    }
-
     /// 生产者停止后，在取消映射前归还排队的 UDP ARP buffer。
     pub fn closePool(self: *App) u32 {
         if (self.pool_closed) return 0;
@@ -698,10 +658,6 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
-        if (self.udp_ownership_mapping) |*mapping| {
-            mapping.deinit();
-            self.udp_ownership_mapping = null;
-        }
         const app_stack_manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
         if (self.app_context_detached) {
             if (self.app_context) |ctx| ctx.deinit();
@@ -919,40 +875,4 @@ test "app: App TX retry FIFO restores a failed batch before its unconsumed suffi
         try std.testing.expectEqual(expected.flags, dequeued.flags);
     }
     try std.testing.expect(!app.dequeueTxRetry(&dequeued));
-}
-
-test "app: UDP ownership prepare is idempotent and failure leaves no mapping" {
-    const header = try std.testing.allocator.create(shm_pool.ShmPoolHeader);
-    defer std.testing.allocator.destroy(header);
-    header.* = std.mem.zeroes(shm_pool.ShmPoolHeader);
-    var app: App = undefined;
-    app.udp_ownership_mutex = .{};
-    app.udp_ownership_mapping = null;
-    app.udp_ownership_active = .init(false);
-    app.pool_closed = false;
-    app.shm_pool = undefined;
-    app.shm_pool.header = header;
-    header.buffer_count = 1;
-    try std.testing.expectError(error.InvalidEntryCount, app.prepareUdpOwnership());
-    try std.testing.expect(app.udp_ownership_mapping == null);
-    header.buffer_count = 8;
-    const first = try app.prepareUdpOwnership();
-    defer if (app.udp_ownership_mapping) |*mapping| mapping.deinit();
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-    const second = try app.prepareUdpOwnership();
-    try std.testing.expectEqual(first.fd, second.fd);
-    try std.testing.expectEqual(first.bytes, second.bytes);
-    try std.testing.expectEqualSlices(u8, &first.incarnation, &second.incarnation);
-    try std.testing.expectEqual(@as(u32, 8), second.count);
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-
-    const bogus: [16]u8 = [_]u8{0xFF} ** 16;
-    try std.testing.expectError(error.InvalidIncarnation, app.activateUdpOwnership(bogus));
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-
-    try app.activateUdpOwnership(first.incarnation);
-    try std.testing.expect(app.udp_ownership_active.load(.acquire));
-    // 重复 activate 成功（幂等）
-    try app.activateUdpOwnership(first.incarnation);
-    try std.testing.expect(app.udp_ownership_active.load(.acquire));
 }

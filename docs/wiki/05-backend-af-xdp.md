@@ -22,7 +22,7 @@ AF_XDP（Address Family XDP）让用户态程序绕过内核协议栈，直接�
 | `bpf.zig` | XDP 程序挂载与 XSK map（pin 于 `/sys/fs/bpf`） |
 | `port_registry.zig` / `port_registry_helpers.zig` | 端口注册（监听映射到队列） |
 | `numa_manager.zig` | NUMA 感知内存/队列放置 |
-| `xsk_poll_driver.zig` / `engine_driver.zig` | XSK 轮询与引擎驱动 |
+| `xsk_poll_driver.zig` | XSK 轮询（原 `engine_driver.zig` 已随 NicQueueEngine 退役，2026-12-21） |
 | `checksum.zig` | 校验和卸载处理 |
 | `flow_ctrl.zig` | 流控 |
 | `counters.zig` / `telemetry.zig` / `debug.zig` / `debug_accessors.zig` | 计数、遥测、调试访问器 |

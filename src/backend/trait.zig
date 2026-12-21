@@ -6,9 +6,7 @@ const std = @import("std");
 const util = @import("../common/util.zig");
 const zabi = @import("zlstack_abi");
 
-pub const engine = @import("engine.zig");
 pub const mempool = @import("mempool.zig");
-pub const NicQueueEngine = engine.NicQueueEngine;
 pub const PacketDesc = zabi.backend_desc.PacketDesc;
 pub const PacketFlags = zabi.backend_desc.PacketFlags;
 pub const PacketMemPool = mempool.PacketMemPool;

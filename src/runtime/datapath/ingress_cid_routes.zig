@@ -4,7 +4,7 @@
 //! 健康世代查询直接复用 ingress_runtime_table。
 
 const std = @import("std");
-const bootstrap = @import("../core/bootstrap.zig");
+const config_mod = @import("../../config.zig");
 const ingress_cid = @import("ingress_cid.zig");
 const CidShard = ingress_cid.CidShard;
 pub const CidRouteStats = ingress_cid.CidRouteStats;
@@ -75,8 +75,8 @@ pub fn registerCidRoute(self: anytype, target: AppRuntimeHandle, shard_index: u1
         _ = shard.expireIdleLocked(
             self,
             now_ns,
-            @as(u64, (self.cfg orelse bootstrap.config()).cid_route_idle_ms) * std.time.ns_per_ms,
-            (self.cfg orelse bootstrap.config()).cid_route_expire_budget,
+            @as(u64, config_mod.rtCidRouteIdleMs()) * std.time.ns_per_ms,
+            config_mod.rtCidRouteExpireBudget(),
         );
         first_tombstone = shard.findFirstTombstoneLocked();
         _ = self.cid_table_full.fetchAdd(1, .monotonic);

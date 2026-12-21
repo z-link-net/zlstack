@@ -56,18 +56,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
         ) bool {
             const count = len.*;
             if (count == 0) return true;
-            const UdpPushRes = @TypeOf(app_ref.shm_pool.udpPushShardBatch(0, &.{}));
-            const ownership_active = app_ref.udp_ownership_active.load(.acquire);
-            var states: [16]zabi.udp_ownership.BatchItemState = @splat(.quarantined);
-            const res = if (ownership_active) blk: {
-                const mapping = if (app_ref.udp_ownership_mapping) |*value| value else break :blk UdpPushRes{ .pushed = 0, .status = .ok };
-                const pub_res = zabi.udp_ownership.publishOwnedBatch(&app_ref.shm_pool, mapping.table, s_idx, batch[0..count], states[0..count]) catch |err| {
-                    std.log.warn("publishOwnedBatch failed: {any}", .{err});
-                    @memset(states[0..count], .quarantined);
-                    break :blk UdpPushRes{ .pushed = 0, .status = .ok };
-                };
-                break :blk UdpPushRes{ .pushed = pub_res.pushed, .status = pub_res.ring_status orelse .ok };
-            } else app_ref.shm_pool.udpPushShardBatch(s_idx, batch[0..count]);
+            const res = app_ref.shm_pool.udpPushShardBatch(s_idx, batch[0..count]);
             if (res.pushed > 0) {
                 ctx.recordUdpPushBatch(s_idx, true, res.pushed);
                 _ = ctx.path_delivery_committed.fetchAdd(res.pushed, .monotonic);
@@ -98,11 +87,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 ctx.recordUdpPushBatch(s_idx, false, fail_count);
                 var u_idx = res.pushed;
                 while (u_idx < count) : (u_idx += 1) {
-                    if (app_context_mod.canRecycleUnpublishedUdp(ownership_active, states[u_idx])) {
-                        allocBuf.put(&app_ref.shm_pool, cache, cache_count, batch[u_idx].slot_id);
-                    } else {
-                        std.log.warn("UDP slot {} retained after ambiguous publication state {any}", .{ batch[u_idx].slot_id, states[u_idx] });
-                    }
+                    allocBuf.put(&app_ref.shm_pool, cache, cache_count, batch[u_idx].slot_id);
                 }
                 len.* = 0;
                 return false;

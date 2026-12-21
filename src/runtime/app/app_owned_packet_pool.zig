@@ -4,12 +4,14 @@
 //! 收敛在此。调用方仍需持有 protocol lock，池本身不加锁。
 
 const std = @import("std");
-const bootstrap = @import("../core/bootstrap.zig");
+const config_mod = @import("../../config.zig");
 const zlink = @import("zlink");
 
 pub const Pool = struct {
     free_list: std.ArrayList(*zlink.buffer.PacketBuf) = .empty,
     bytes: usize = 0,
+    /// 生效配置快照指针（由 AppProtocolRuntime 绑定到自身 cfg）。
+    cfg: ?*const config_mod.Config = null,
 
     pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
         while (self.free_list.pop()) |packet| {
@@ -76,7 +78,8 @@ pub const Pool = struct {
     }
 
     pub fn release(self: *Pool, allocator: std.mem.Allocator, packet: *zlink.buffer.PacketBuf) void {
-        if (self.bytes + packet.buf_len <= @as(usize, bootstrap.config().app_owned_packet_max_bytes)) {
+        const max_bytes: usize = if (self.cfg) |cfg| cfg.app_owned_packet_max_bytes else 0;
+        if (self.bytes + packet.buf_len <= max_bytes) {
             self.free_list.append(allocator, packet) catch {
                 allocator.free(packet.buf_addr[0..packet.buf_len]);
                 allocator.destroy(packet);

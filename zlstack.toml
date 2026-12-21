@@ -353,6 +353,23 @@ max_pending_accepts = 16384
 max_udp_sessions = 4096
 # 每分片支持的最大监听器数量（默认 2048）
 max_listeners = 4096
+# --- DoS 防护（映射到 zlink Config.dos）---
+# 每秒最大 SYN 数（默认 200000）
+# dos_max_syn_per_sec = 200000
+# 每秒最大 UDP 包数（默认 100000）
+# dos_max_udp_per_sec = 100000
+# 每秒最大 ICMP 包数（默认 10000）
+# dos_max_icmp_per_sec = 10000
+# 最大半开连接数（默认 1024）
+# dos_max_half_open_connections = 1024
+# 每源 IP 最大活跃 TCP 连接数（默认 100；0 表示不限制）
+# dos_max_connections_per_ip = 100
+# 是否启用 SYN Cookie（默认 true；关闭后监听器拒绝新 SYN，仅用于故障排查）
+# dos_enable_syn_cookie = true
+# 是否启用 UDP 速率限制（默认 true）
+# dos_enable_udp_limit = true
+# 是否启用 ICMP 速率限制（默认 true）
+# dos_enable_icmp_limit = true
 # 定时器容量（单分片 16384，4 分片合计 65536）
 timer_capacity = 16384
 # 最大事件队列长度（必须是 2 的幂）

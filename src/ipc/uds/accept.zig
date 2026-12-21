@@ -1,6 +1,6 @@
 //! UDS 连接接受（accept）路径：处理 accept_conn 请求、分配 eventfd 并安装连接状态。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const session_mod = @import("../../core/session.zig");
@@ -16,6 +16,20 @@ const util = @import("util.zig");
 const conn_install = @import("conn_install.zig");
 const close_conn = @import("close_conn.zig");
 const swallowed = @import("../../common/swallowed.zig");
+
+fn acceptConnRespLen(app_opt: ?*App) usize {
+    if (app_opt) |app| {
+        if (app.peer_passthrough_v2) return @sizeOf(zabi.ipc.AcceptConnResp);
+    }
+    return zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE;
+}
+
+fn acceptBatchRespLen(app_opt: ?*App) usize {
+    if (app_opt) |app| {
+        if (app.peer_passthrough_v2) return @sizeOf(zabi.ipc.AcceptBatchResp);
+    }
+    return zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE;
+}
 
 pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !void {
     var resp = zabi.ipc.AcceptConnResp{
@@ -51,6 +65,14 @@ pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !v
             }
         }
         resp.conn_id = conn_id;
+        {
+            const peer = zig_api.connPeerInfo(conn_id);
+            resp.peer_ip4 = peer.ip4;
+            resp.peer_port = peer.port;
+            resp.peer_family = peer.family;
+            resp.generation = peer.generation;
+            resp.peer_ip6 = peer.ip6;
+        }
 
         const t0 = pipeline.monotonicNowNs();
         // P2-OPT: 从 eventfd 池取，避免 syscall。
@@ -104,7 +126,7 @@ pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !v
 
         if (app_opt) |_| {
             const fds = [2]i32{ rx_efd, tx_efd };
-            io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .accept_conn, @ptrCast(&resp), @sizeOf(zabi.ipc.AcceptConnResp), &fds) catch |err| {
+            io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .accept_conn, @ptrCast(&resp), acceptConnRespLen(app_opt), &fds) catch |err| {
                 std.log.err("accept_conn writeIpcResponse failed: fd={} err={any}", .{ fd, err });
                 if (worker_id < state.UDS_WORKER_COUNT) {
                     eventfd_pool.eventfd_pools[worker_id].release(rx_efd, tx_efd);
@@ -185,7 +207,7 @@ pub fn handleAcceptConn(worker_id: u16, fd: i32, req: zabi.ipc.AcceptConnReq) !v
 
         // P2-OPT: 使用 fd→app 直接映射，无锁查找。
         const app_opt = state.findAppByFdOnWorker(worker_id, fd);
-        try io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn, @ptrCast(&resp), @sizeOf(zabi.ipc.AcceptConnResp));
+        try io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn, @ptrCast(&resp), acceptConnRespLen(app_opt));
     }
 }
 
@@ -344,16 +366,21 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
         // 把局部 conn_ids 拷入响应载荷（否则 resp.conn_ids 全为 0，
         // app 端 setOwner(0, ...) legacy 分支下溢崩溃）。
         @memcpy(resp.conn_ids[0..accepted], conn_ids[0..accepted]);
-        const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+        const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
         for (0..accepted) |i| {
             const cid = conn_ids[i];
             const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(cid)) |b| b.shard_index else 0;
             resp.queue_ids[i] = @intCast(shard_idx % queue_count);
+            const peer = zig_api.connPeerInfo(cid);
+            resp.peer_ip4[i] = peer.ip4;
+            resp.peer_port[i] = peer.port;
+            resp.generation[i] = peer.generation;
+            resp.peer_ip6[i] = peer.ip6;
         }
         if (use_shared_efd) {
             // P0-PERF: 共享通道模式下无需向 app 传递逐连接 eventfd（fd_count = 0）
             // 彻底消除 SCM_RIGHTS 开销与内核句柄表膨胀
-            io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), @sizeOf(zabi.ipc.AcceptBatchResp)) catch |err| {
+            io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), acceptBatchRespLen(app_opt)) catch |err| {
                 std.log.err("accept_conn_batch writeIpcResponse failed: fd={} err={any}, cleaning up {} shared-fd conns", .{ fd, err, accepted });
                 var cleanup_failed = false;
                 for (conn_ids[0..accepted]) |conn_id| {
@@ -367,7 +394,7 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
                 return err;
             };
         } else {
-            io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), @sizeOf(zabi.ipc.AcceptBatchResp), fds[0 .. 2 * accepted]) catch |err| {
+            io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), acceptBatchRespLen(app_opt), fds[0 .. 2 * accepted]) catch |err| {
                 std.log.err("accept_conn_batch writeIpcResponse failed: fd={} err={any}, cleaning up {} conns", .{ fd, err, accepted });
                 for (0..accepted) |i| {
                     if (worker_id < state.UDS_WORKER_COUNT) {
@@ -385,7 +412,7 @@ pub fn handleAcceptBatch(worker_id: u16, fd: i32, req: zabi.ipc.AcceptBatchReq) 
         }
     } else {
         // 无可用连接：仍需回一个响应（count=0），app 据此停止 drain。
-        try io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), @sizeOf(zabi.ipc.AcceptBatchResp));
+        try io.writeIpcResponseToAppOrFd(app_opt, fd, .accept_conn_batch, @ptrCast(&resp), acceptBatchRespLen(app_opt));
     }
 
     // 若批量耗尽后仍有 pending，仅做一次 re-notify（替代逐连接 ping-pong）。

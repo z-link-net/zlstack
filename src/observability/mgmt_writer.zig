@@ -1,6 +1,6 @@
 //! 管理面输出写出器：App/队列/运行时统计的文本与 JSON 渲染。
 const std = @import("std");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
+const config_access = @import("../config_access.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const stats_mod = @import("stats.zig");
 const os_compat = @import("../common/os_compat.zig");
@@ -48,7 +48,7 @@ pub fn writeFlowText(writer: anytype) void {
 }
 
 pub fn writeQueueText(writer: anytype) void {
-    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
     // capacity 字段与 occupancy 同帧下发：CLI 侧禁止再用假设容量计算水位百分比
     // （假设值与 TOML af_xdp.rx_entries 等覆盖值可能差 16 倍以上）。
     writer.print(
@@ -60,10 +60,10 @@ pub fn writeQueueText(writer: anytype) void {
             q.completion_ring_occupancy,
             q.mirror_ring_occupancy,
             q.free_ring_occupancy,
-            bootstrap.config().af_xdp_rx_entries,
-            bootstrap.config().af_xdp_tx_entries,
-            bootstrap.config().af_xdp_fill_entries,
-            bootstrap.config().af_xdp_comp_entries,
+            config_access.get().af_xdp_rx_entries,
+            config_access.get().af_xdp_tx_entries,
+            config_access.get().af_xdp_fill_entries,
+            config_access.get().af_xdp_comp_entries,
         },
     ) catch {
         swallowed.note(.mgmt_io);
@@ -320,9 +320,9 @@ pub fn writePipelineText(writer: anytype) void {
     writePipelineField(writer, "execution_duplicate_ingest", execution.duplicate_ingest);
     writePipelineField(writer, "execution_unaccounted_release", execution.unaccounted_release);
     writePipelineField(writer, "execution_tx_capability_degraded", execution.tx_capability_degraded);
-    writePipelineField(writer, "config_rx_spsc", if (bootstrap.config().rx_spsc) 1 else 0);
-    writePipelineField(writer, "config_app_shard_protocol_owner", if (bootstrap.config().app_shard_protocol_owner) 1 else 0);
-    writePipelineField(writer, "config_typed_tx_descriptor", if (bootstrap.config().typed_tx_descriptor) 1 else 0);
+    writePipelineField(writer, "config_rx_spsc", if (config_access.get().rx_spsc) 1 else 0);
+    writePipelineField(writer, "config_app_shard_protocol_owner", if (config_access.get().app_shard_protocol_owner) 1 else 0);
+    writePipelineField(writer, "config_typed_tx_descriptor", if (config_access.get().typed_tx_descriptor) 1 else 0);
     const schedule = rt.queueScheduleAccounting();
     writePipelineField(writer, "queue_schedule_rounds", schedule.rounds);
     writePipelineField(writer, "queue_schedule_ready_picks", schedule.ready_picks);
@@ -484,7 +484,7 @@ fn writeLentTxDispatchCountersText(writer: anytype, counters: LentTxDispatchCoun
 
 pub fn writeTxText(writer: anytype) void {
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
     const tx_copy = af_xdp.debugTxCopyTelemetry();
     const rt = @import("../runtime/core/init.zig").getOrInit();
     const app_tx = rt.appTxAccounting();
@@ -511,7 +511,7 @@ pub fn writeTxText(writer: anytype) void {
             tx_copy.copy_len_65_128,
             tx_copy.copy_len_129_512,
             tx_copy.copy_len_gt_512,
-            if (bootstrap.config().typed_tx_descriptor) "typed_descriptor" else "compat_copy",
+            if (config_access.get().typed_tx_descriptor) "typed_descriptor" else "compat_copy",
             app_tx.typed_enqueued,
             app_tx.typed_dequeued,
             app_tx.typed_pending,
@@ -709,7 +709,7 @@ pub fn writeFlowJson(writer: anytype) void {
 }
 
 fn writeQueueJsonBody(writer: anytype) void {
-    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
     writer.print(
         "{{\"schema_version\":{d},\"view\":\"queue\",\"rx_ring_occupancy\":{d},\"tx_ring_occupancy\":{d},\"fill_ring_occupancy\":{d},\"completion_ring_occupancy\":{d},\"mirror_ring_occupancy\":{d},\"free_ring_occupancy\":{d},\"rx_capacity\":{d},\"tx_capacity\":{d},\"fill_capacity\":{d},\"comp_capacity\":{d}}}",
         .{
@@ -720,10 +720,10 @@ fn writeQueueJsonBody(writer: anytype) void {
             q.completion_ring_occupancy,
             q.mirror_ring_occupancy,
             q.free_ring_occupancy,
-            bootstrap.config().af_xdp_rx_entries,
-            bootstrap.config().af_xdp_tx_entries,
-            bootstrap.config().af_xdp_fill_entries,
-            bootstrap.config().af_xdp_comp_entries,
+            config_access.get().af_xdp_rx_entries,
+            config_access.get().af_xdp_tx_entries,
+            config_access.get().af_xdp_fill_entries,
+            config_access.get().af_xdp_comp_entries,
         },
     ) catch {
         swallowed.note(.mgmt_io);
@@ -857,7 +857,7 @@ pub fn writeStageJson(writer: anytype) void {
 
 fn writeTxJsonBody(writer: anytype) void {
     const s = stats_mod.globalStats().snapshot();
-    const q = af_xdp.debugQueueTelemetry(bootstrap.config().af_xdp_queue);
+    const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
     const tx_copy = af_xdp.debugTxCopyTelemetry();
     const dq_sum = state_obs.counters.delivery_queue_depth_sum.load(.monotonic);
     const dq_samples = state_obs.counters.delivery_queue_depth_samples.load(.monotonic);
@@ -989,8 +989,8 @@ pub fn writeLendAuditJson(writer: anytype) void {
 
     var first = true;
     var covered_hardware_queues = std.bit_set.StaticBitSet(64).initEmpty();
-    const q_base = bootstrap.config().af_xdp_queue;
-    const q_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+    const q_base = config_access.get().af_xdp_queue;
+    const q_count = @max(config_access.get().af_xdp_queue_count, 1);
 
     // 1. 审计活跃 app
     for (app_registry.registry.global_apps.items) |app| {
@@ -1181,9 +1181,9 @@ pub fn estimateRxBatchP95(b: stats_mod.BatchStatsSnapshot) u64 {
 }
 
 test "mgmt_writer: prometheus text contains core metrics names" {
-    const old_backend = bootstrap.config().backend;
-    bootstrap.configMut().backend = .tap;
-    defer bootstrap.configMut().backend = old_backend;
+    const old_backend = config_access.get().backend;
+    config_access.getMut().backend = .tap;
+    defer config_access.getMut().backend = old_backend;
 
     var buf: [16384]u8 = undefined;
     var fbs = os_compat.io.FixedBufferStream.init(&buf);

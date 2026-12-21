@@ -1102,6 +1102,7 @@ pub const AppRuntime = struct {
     pub const udpPortForShard = __app_runtime_query.udpPortForShard;
     pub const shardMayHaveUdpConns = __app_runtime_query.shardMayHaveUdpConns;
     pub const shardHasPendingRecv = __app_runtime_query.shardHasPendingRecv;
+    pub const connPeerInfo = __app_runtime_query.connPeerInfo;
     pub const connConnectedAt = __app_runtime_query.connConnectedAt;
     pub const connIsClosed = __app_runtime_query.connIsClosed;
 

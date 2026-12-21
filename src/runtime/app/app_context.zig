@@ -1,6 +1,6 @@
 //! App 上下文：持有每 App 的协议运行时、收发队列、分片事件与诊断计数。
 const std = @import("std");
-const bootstrap = @import("../core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
 const app_runtime_mod = @import("app_runtime.zig");
 const app_handle_mod = @import("app_handle.zig");
 const ingress_router_mod = @import("../datapath/ingress_router.zig");
@@ -23,18 +23,6 @@ const app_context_rx_drain_mod = @import("app_context_rx_drain.zig");
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 const build_options = @import("build_options");
 const pipeline = @import("../../observability/pipeline_counters.zig");
-
-pub fn canRecycleUnpublishedUdp(ownership_active: bool, state: zabi.udp_ownership.BatchItemState) bool {
-    return !ownership_active or state == .caller_owned;
-}
-
-test "app_context: only caller-owned failed UDP slots may be recycled" {
-    try std.testing.expect(canRecycleUnpublishedUdp(false, .quarantined));
-    try std.testing.expect(canRecycleUnpublishedUdp(true, .caller_owned));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .published));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .pending));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .quarantined));
-}
 
 /// App shard 维度诊断分桶数：覆盖 app_shard_count 上限（16）。
 const APP_SHARD_DIAG_BUCKETS: usize = 16;
@@ -1182,7 +1170,7 @@ test "app_context: shard pending direct SHM preserves bytes across ring full and
         app.shm_pool.close();
     }
 
-    var cfg = bootstrap.config().*;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 801, 1000, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 801, runtime);
@@ -1257,7 +1245,7 @@ test "app_context: shard pending direct SHM counts lock contention separately an
         app.shm_pool.close();
     }
 
-    var cfg = bootstrap.config().*;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 802, 1001, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 802, runtime);
@@ -1303,7 +1291,7 @@ test "app_context: stopping or deinit releases shard pending direct SHM buffers"
         app.shm_pool.close();
     }
 
-    var cfg = bootstrap.config().*;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 803, 1002, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 803, runtime);

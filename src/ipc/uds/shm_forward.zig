@@ -1,6 +1,5 @@
 //! SHM 流量转发：RX 交付、TX 派发与完成事件回收。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const stats = @import("../../observability/stats.zig");
@@ -899,12 +898,12 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
 
     // 非 drain shard（shard 0）不触碰该 app：唤醒标志保持，ring 不被消费
-    try std.testing.expect(!tx_drain_mod.drainTxTraffic(0, bootstrap.config()));
+    try std.testing.expect(!tx_drain_mod.drainTxTraffic(0, cfg_injection.get()));
     try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
 
     // drain shard（shard 1）消费 ring；测试环境目标队列未初始化（ready_efd=-1），
     // 派发失败 → restoreTxSchedule 恢复 pending_head，条目不能丢失
-    try std.testing.expect(tx_drain_mod.drainTxTraffic(1, bootstrap.config()));
+    try std.testing.expect(tx_drain_mod.drainTxTraffic(1, cfg_injection.get()));
     try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
     const head = state.appPendingTxHead(&app) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(conn_id, head.desc.conn_id);

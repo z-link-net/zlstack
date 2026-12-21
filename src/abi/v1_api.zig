@@ -7,8 +7,8 @@
 //! 3. 错误用 Zig error!，由 SDK 层 fromZig() 翻译为 v1 ABI 错误码
 
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const config_mod = @import("../config.zig");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
 const zabi = @import("zlstack_abi");
 const runtime = @import("../runtime/core/init.zig");
 const lifecycle = @import("../runtime/core/lifecycle.zig");
@@ -71,7 +71,7 @@ pub fn engineCreate(config: ?*const zabi.Config) !void {
         return error.AlreadyExists;
     }
     if (config) |cfg| {
-        const g = bootstrap.configMut();
+        const g = config_access.getMut();
         config_mod.assertNotFrozen();
         g.workers = cfg.workers;
         abiConfigOverride().* = .{
@@ -87,7 +87,7 @@ pub fn engineCreate(config: ?*const zabi.Config) !void {
     _ = runtime.getOrInit();
 
     var caps: u64 = 0;
-    switch (bootstrap.config().backend) {
+    switch (config_access.get().backend) {
         .af_xdp => caps |= @intFromEnum(zabi.Capability.AF_XDP),
         .dpdk => caps |= @intFromEnum(zabi.Capability.DPDK),
         .tap => {},

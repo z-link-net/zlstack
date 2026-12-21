@@ -5,7 +5,8 @@
 // 带外统计采样，以固定间隔读取全局原子统计快照并通过回调通知消费者
 // 不侵入数据路径热代码
 const std = @import("std");
-const bootstrap = @import("../runtime/core/bootstrap.zig");
+const config_access = @import("../config_access.zig");
+const config_mod = @import("../config.zig");
 const stats_mod = @import("stats.zig");
 
 pub const Sampler = struct {
@@ -52,11 +53,12 @@ pub const Sampler = struct {
         var ts: std.os.linux.timespec = undefined;
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
-        if (self.last_sample_ns > 0 and now_ns - self.last_sample_ns < self.sample_interval_ns) return;
+        const interval_ns = @as(u64, config_mod.rtStatsSampleIntervalMs()) * std.time.ns_per_ms;
+        if (self.last_sample_ns > 0 and now_ns - self.last_sample_ns < interval_ns) return;
 
         // 低频堆内存修剪：间隔由 heap_trim_interval_ms 配置驱动，
         // 将空闲页通过 MADV_DONTNEED 归还 OS。
-        if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, bootstrap.config().heap_trim_interval_ms) * std.time.ns_per_ms) {
+        if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, config_mod.rtHeapTrimIntervalMs()) * std.time.ns_per_ms) {
             trimHeapMemory();
             self.last_trim_ns = now_ns;
         }
@@ -97,17 +99,18 @@ pub const Sampler = struct {
             const now_ns = @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 
             // 采样间隔检查
-            if (last_sample_ns > 0 and now_ns - last_sample_ns < self.sample_interval_ns) {
+            const interval_ns = @as(u64, config_mod.rtStatsSampleIntervalMs()) * std.time.ns_per_ms;
+            if (last_sample_ns > 0 and now_ns - last_sample_ns < interval_ns) {
                 // P0-CPU-FIX: 1ms → 10ms 空闲睡眠。
                 // 之前 1ms sleep 导致 1000 唤醒/s，仅检查时间戳就消耗 ~4.6% CPU。
                 // 10ms sleep → 100 唤醒/s → ~0.5% CPU，采样精度仍为 1s（误差 < 10ms）。
-                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(@as(u64, bootstrap.config().stats_idle_sleep_us) * std.time.ns_per_us) };
+                const sleep_ts = std.os.linux.timespec{ .sec = 0, .nsec = @intCast(@as(u64, config_mod.rtStatsIdleSleepUs()) * std.time.ns_per_us) };
                 _ = std.os.linux.nanosleep(&sleep_ts, null);
                 continue;
             }
 
             // 低频堆内存修剪：间隔由 heap_trim_interval_ms 配置驱动。
-            if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, bootstrap.config().heap_trim_interval_ms) * std.time.ns_per_ms) {
+            if (self.last_trim_ns == 0 or now_ns -| self.last_trim_ns >= @as(u64, config_mod.rtHeapTrimIntervalMs()) * std.time.ns_per_ms) {
                 trimHeapMemory();
                 self.last_trim_ns = now_ns;
             }
@@ -140,7 +143,7 @@ var g_sampler: ?Sampler = null;
 
 pub fn getSampler() *Sampler {
     if (g_sampler == null) {
-        g_sampler = Sampler.init(bootstrap.config().stats_sample_interval_ms);
+        g_sampler = Sampler.init(config_mod.rtStatsSampleIntervalMs());
     }
     return &g_sampler.?;
 }

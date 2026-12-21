@@ -536,6 +536,21 @@ pub const Config = struct {
     tcp_syn_cookie_slot_sec: u64 = 64,
     tcp_syn_cookie_accepted_slots: u32 = 2,
 
+    // ZLink DoS 防护（映射到 zlink Config.dos）：
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_syn_per_sec: u32 = 200_000,
+    // allow-hardcoded: 镜像 zlink RateLimitConfig 默认阈值
+    dos_max_udp_per_sec: u32 = 100_000,
+    // allow-hardcoded: 镜像 zlink RateLimitConfig 默认阈值
+    dos_max_icmp_per_sec: u32 = 10_000,
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_half_open_connections: u32 = 1024,
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_connections_per_ip: u32 = 100,
+    dos_enable_syn_cookie: bool = true,
+    dos_enable_udp_limit: bool = true,
+    dos_enable_icmp_limit: bool = true,
+
     queues: ?[]const QueueConfig = null,
     apps: ?[]const AppConfig = null,
 
@@ -547,6 +562,33 @@ pub const Config = struct {
     /// 这些字段不在 worker 热路径中直接读取（仅在 init 阶段拷贝到 worker 本地配置）
     rt_max_tcp_conn: std.atomic.Value(u32) = .init(16384),
     rt_tcp_msl_ms: std.atomic.Value(u32) = .init(100),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_stats_sample_interval_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_stats_idle_sleep_us: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_heap_trim_interval_ms: std.atomic.Value(u32) = .init(15000),
+    rt_flow_ctrl_enabled: std.atomic.Value(u8) = .init(1),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_flow_ctrl_sample_interval_ms: std.atomic.Value(u32) = .init(10),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_gc_budget: std.atomic.Value(u32) = .init(512),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_gc_scan_limit: std.atomic.Value(u32) = .init(4096),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_terminal_timeout_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_closed_force_timeout_ms: std.atomic.Value(u32) = .init(2000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_time_wait_reclaim_timeout_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_ingress_pressure_idle_ms: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_ingress_pressure_expire_budget: std.atomic.Value(u32) = .init(128),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_cid_route_idle_ms: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_cid_route_expire_budget: std.atomic.Value(u32) = .init(128),
 
     /// 提取结构化后端配置
     pub fn getBackendConfig(self: Config) BackendConfig {

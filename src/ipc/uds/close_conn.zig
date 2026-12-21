@@ -466,7 +466,7 @@ test "close_conn: UDP owner close reclaims every shard and permits rebind" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    bootstrap.configMut().app_shard_count = 3;
+    cfg_injection.getMut().app_shard_count = 3;
     const registered = try probe.registerApp(1012);
     var owner = closeTestApp(1012);
     defer deinitCloseTestApp(&owner);
@@ -492,7 +492,7 @@ test "close_conn: UDP secondary close failure retains primary for retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    bootstrap.configMut().app_shard_count = 3;
+    cfg_injection.getMut().app_shard_count = 3;
     const registered = try probe.registerApp(1013);
     _ = try probe.bindPort(registered, 28924);
     const router = probe.router orelse return error.TestUnexpectedResult;
@@ -577,7 +577,7 @@ test "close_conn: UDP primary close failure permits route cleanup retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    bootstrap.configMut().app_shard_count = 3;
+    cfg_injection.getMut().app_shard_count = 3;
     const registered = try probe.registerApp(1014);
     _ = try probe.bindPort(registered, 28926);
     const router = probe.router orelse return error.TestUnexpectedResult;
@@ -612,7 +612,7 @@ test "close_conn: UDP foreign route failure preserves primary for retry" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    bootstrap.configMut().app_shard_count = 2;
+    cfg_injection.getMut().app_shard_count = 2;
     const registered = try probe.registerApp(1015);
     const other = try probe.registerApp(1016);
     _ = try probe.bindPort(registered, 28928);

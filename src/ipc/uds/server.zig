@@ -1,6 +1,6 @@
 //! UDS 服务循环：epoll 事件处理、交付冲刷与 worker 启停。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const state = @import("state.zig");
 const conn_state = @import("state_conn.zig");
 const eventfd_pool = @import("eventfd_pool.zig");
@@ -205,7 +205,7 @@ fn udsServerLoop(worker_id: u16) void {
         // 停止的 IO plane 在 AppRuntime 仍活跃时被观察并重启。
         // 这在数据包/数据热路径之外；
         // eventfd 活动仍会立即唤醒循环。
-        const timeout: i32 = @intCast(bootstrap.config().uds_control_poll_timeout_ms);
+        const timeout: i32 = @intCast(cfg_injection.get().uds_control_poll_timeout_ms);
         const nfds = std.os.linux.syscall4(
             std.os.linux.SYS.epoll_wait,
             @intCast(epoll_fd),

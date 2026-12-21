@@ -272,6 +272,7 @@ pub const AppProtocolRuntime = struct {
             .command_lane = command_lane,
             .arp_probes = try ArpProbeTable.init(@intFromPtr(self), @as(u64, cfg.arp_probe_timeout_ms) * std.time.ns_per_ms),
         };
+        self.owned_packets.cfg = &self.cfg;
         // 预分配建立突发事件积压哈希表
         try self.deferred_events.ensureTotalCapacity(@max(cfg.deferred_event_capacity, 1));
         return self;
@@ -402,6 +403,22 @@ pub const AppProtocolRuntime = struct {
         const zconn = session.zlink_conn orelse return true;
         const engine = self.context.protocolEngine() orelse return true;
         return engine.hasReadablePackets(zconn);
+    }
+
+    pub fn connPeerInfo(self: *AppProtocolRuntime, handle: u64) @import("../../core/conn.zig").PeerInfo {
+        self.lockProtocol();
+        defer self.unlockProtocol();
+        const conn_id = self.decodeObject(handle, .conn) catch return .{};
+        const session = self.context.sessions.getConn(conn_id) orelse return .{};
+        var info = @import("../../core/conn.zig").PeerInfo{ .generation = session.generation };
+        if (session.zlink_conn) |zconn| {
+            if (self.context.protocolEngine()) |engine| {
+                if (engine.getPeerAddr(zconn)) |pn| {
+                    info = @import("../../core/conn.zig").peerInfoFromZlinkAddr(pn.family, pn.ip4, pn.ip6, pn.port, session.generation);
+                } else |_| {}
+            }
+        }
+        return info;
     }
 
     pub fn connConnectedAt(self: *AppProtocolRuntime, handle: u64) ?u64 {

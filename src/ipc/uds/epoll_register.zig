@@ -2,7 +2,7 @@
 //! 从 server.zig 拆分：epoll fd 增删、TX eventfd 注册、listener 重试定时器、
 //! 待处理 accept 重试。跨组调用 completion_scan 的 AppRuntime 排空。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const state = @import("state.zig");
 const conn_state = @import("state_conn.zig");
 const app_registry = @import("app_registry.zig");
@@ -35,7 +35,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
     }
 
     var pushed_count: usize = 0;
-    const queue_count = @max(bootstrap.config().af_xdp_queue_count, 1);
+    const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
     var done = false;
     var conn_batch: [64]u64 = undefined;
     var entry_batch: [64]zabi.shm_control.AppAcceptEntry = undefined;
@@ -65,7 +65,7 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
             const shard_idx = if (app_handle.resolve(conn_id)) |b| b.shard_index else Handle.decodeShard(conn_id);
             const queue_id: u8 = @intCast(shard_idx % queue_count);
 
-            entry_batch[entry_count] = zabi.shm_control.AppAcceptEntry{
+            var entry = zabi.shm_control.AppAcceptEntry{
                 .conn_id = conn_id,
                 .listener_id = listener_id,
                 .local_addr = std.mem.zeroes(zabi.net_addr.SocketAddr),
@@ -75,6 +75,14 @@ fn drainAcceptToShmRing(app: *App, listener_id: u64, max_accept: usize) struct {
                 .shard_id = @intCast(shard_idx),
                 .queue_id = queue_id,
             };
+            const peer = zig_api.connPeerInfo(conn_id);
+            if (peer.family == 2) {
+                entry.remote_addr = zabi.net_addr.SocketAddr.fromIpv4(peer.ip4, std.mem.bigToNative(u16, peer.port));
+            } else if (peer.family == 10) {
+                entry.remote_addr = zabi.net_addr.SocketAddr.fromIpv6(peer.ip6, std.mem.bigToNative(u16, peer.port));
+            }
+            entry.setPeerGeneration(peer.generation);
+            entry_batch[entry_count] = entry;
             entry_count += 1;
 
             if (pending_sessions) |sessions| {
@@ -414,7 +422,7 @@ pub fn armListenerRetryTimer(worker_id: u16, armed: bool) void {
     const fd = retry_wake.shared.per_worker_retry_timer_fds[worker_id];
     if (fd == -1) return;
     // P0-FIX: 保持常驻 20ms 心跳扫描，防止系统进入空闲后，异步推入的 completion 丢失唤醒陷入死锁。
-    const interval_ns: i64 = @intCast(@as(u64, bootstrap.config().uds_retry_timer_interval_ms) * std.time.ns_per_ms);
+    const interval_ns: i64 = @intCast(@as(u64, cfg_injection.get().uds_retry_timer_interval_ms) * std.time.ns_per_ms);
     const spec = std.os.linux.itimerspec{
         .it_interval = .{ .sec = 0, .nsec = interval_ns },
         .it_value = .{ .sec = 0, .nsec = interval_ns },

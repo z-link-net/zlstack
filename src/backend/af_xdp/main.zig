@@ -3,10 +3,10 @@
 //! 支持模拟模式和真实 AF_XDP 模式，管理队列、NUMA、端口注册等子系统
 const trait = @import("../trait.zig");
 const std = @import("std");
+const config_access = @import("../../config_access.zig");
 const util = @import("../../common/util.zig");
 const zlink = @import("zlink");
 const config_mod = @import("../../config.zig");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
 const ring_mod = @import("../../common/ring.zig");
 const event_flags = @import("../../core/event_flags.zig");
 const stats_mod = @import("../../observability/stats.zig");
@@ -280,8 +280,8 @@ fn initPacketBufs(
             .data_len = 0,
             .owner_core = @intCast(queue),
             .refcnt = 0,
-            .ol_flags = (if (disable_checksum or bootstrap.config().offload_rx_checksum) zlink.buffer.OL_RX_CSUM_OK else 0) |
-                (if (bootstrap.config().offload_rx_gro) zlink.buffer.OL_RX_GRO else 0),
+            .ol_flags = (if (disable_checksum or config_access.get().offload_rx_checksum) zlink.buffer.OL_RX_CSUM_OK else 0) |
+                (if (config_access.get().offload_rx_gro) zlink.buffer.OL_RX_GRO else 0),
             .next = null,
             .l2_len = 0,
             .l3_len = 0,
@@ -343,15 +343,15 @@ fn wakeupHook() void {
 fn allocUmem(fd: i32) ![]align(4096) u8 {
     const umem_bytes = current_ctx.?.umem_bytes;
     std.log.info("DEBUG allocUmem: fd={} umem_bytes={} ctx_queue={}", .{ fd, umem_bytes, current_ctx.?.queue });
-    const fill_entries: u32 = bootstrap.config().af_xdp_fill_entries;
-    const comp_entries: u32 = bootstrap.config().af_xdp_comp_entries;
+    const fill_entries: u32 = config_access.get().af_xdp_fill_entries;
+    const comp_entries: u32 = config_access.get().af_xdp_comp_entries;
     var umem_ctx = umem.UmemContext{
         .umem_fd = current_ctx.?.umem_fd,
         .umem_mem = current_ctx.?.umem_mem,
     };
     // 2026-09-09: 1GB (→2MB → plain) 巨页分配链 + NUMA mbind。
     // 巨页分配仅在 af_xdp_hugepages=true 时启用；否则走既有 plain mmap。
-    const result = if (bootstrap.config().af_xdp_hugepages)
+    const result = if (config_access.get().af_xdp_hugepages)
         try umem.allocUmemHuge(fd, umem_bytes, &umem_ctx, fill_entries, comp_entries)
     else
         try umem.allocUmem(fd, umem_bytes, &umem_ctx, fill_entries, comp_entries);
@@ -369,7 +369,7 @@ fn allocUmem(fd: i32) ![]align(4096) u8 {
 /// 探测网卡直连 NUMA 节点并对 UMEM 执行 mbind。返回成功绑定的节点，
 /// 无有效节点/绑定失败返回 null（回退 first-touch 策略）。
 fn probeNicNumaNodeAndBind(umem_mem: []align(4096) u8) ?i32 {
-    const iface = bootstrap.config().af_xdp_iface orelse {
+    const iface = config_access.get().af_xdp_iface orelse {
         umem.g_numa_topology.probe = .no_iface;
         umem.queryUmemPageNodes(umem_mem);
         return null;
@@ -407,13 +407,13 @@ fn setupXskRings() !void {
     }
     if (current_ctx.?.umem_bytes == 0) {
         current_ctx.?.umem_bytes = cfg_helpers.parseUmemBytes();
-        current_ctx.?.rx_entries = bootstrap.config().af_xdp_rx_entries;
-        current_ctx.?.tx_entries = bootstrap.config().af_xdp_tx_entries;
-        current_ctx.?.ifindex = lifecycle.resolveIfindex(bootstrap.config().af_xdp_iface orelse "") catch 0;
+        current_ctx.?.rx_entries = config_access.get().af_xdp_rx_entries;
+        current_ctx.?.tx_entries = config_access.get().af_xdp_tx_entries;
+        current_ctx.?.ifindex = lifecycle.resolveIfindex(config_access.get().af_xdp_iface orelse "") catch 0;
     }
 
-    const fill_entries: u32 = bootstrap.config().af_xdp_fill_entries;
-    const comp_entries: u32 = bootstrap.config().af_xdp_comp_entries;
+    const fill_entries: u32 = config_access.get().af_xdp_fill_entries;
+    const comp_entries: u32 = config_access.get().af_xdp_comp_entries;
     const rx_entries = current_ctx.?.rx_entries;
     const tx_entries = current_ctx.?.tx_entries;
 
@@ -453,7 +453,7 @@ fn setupXskRings() !void {
         std.log.err("setupXskRings: D-4 reclaim reservoir(ring+pending+overflow={d}) < num_chunks={d} — UMEM 超过 free-ring 寄存容量，队列聚集/属主停滞下 UMEM 地址回收可能触底泄漏；请缩小 af_xdp umem_bytes 或增大 types.zig FreeRing pending/overflow", .{ free_reservoir, num_chunks });
     }
     // Phase 8 / Task 12.1: carve上限由 num_chunks/4 提升至 num_chunks/2
-    const lend_chunks: u32 = @intCast(@min(@as(usize, bootstrap.config().af_xdp_lend_chunks), num_chunks / 2));
+    const lend_chunks: u32 = @intCast(@min(@as(usize, config_access.get().af_xdp_lend_chunks), num_chunks / 2));
     const lend_base_chunk: u32 = @intCast(num_chunks - lend_chunks);
     current_ctx.?.lend_chunk_base = lend_base_chunk;
     current_ctx.?.lend_chunk_count = lend_chunks;
@@ -482,7 +482,7 @@ fn setupXskRings() !void {
     current_ctx.?.tx_region_chunks = tx_region_chunks;
     const bufs = std.heap.c_allocator.alignedAlloc(zlink.buffer.PacketBuf, std.mem.Alignment.fromByteUnits(@alignOf(zlink.buffer.PacketBuf)), num_chunks) catch return error.OutOfMemory;
     current_ctx.?.packet_bufs = bufs;
-    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), bootstrap.config().af_xdp_disable_checksum);
+    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), config_access.get().af_xdp_disable_checksum);
     // 借出 chunk 从不经 RX 回收。用受保护的
     // 空操作覆盖其默认释放回调（该回调会把缓冲归还到 Fill Ring）；
     // FLAG_LENT 提交路径会在数据包进入 TX ring 之前
@@ -497,11 +497,11 @@ fn setupXskRings() !void {
 
         // Phase 8 / Task 12.2: 初始化 LendArbiter 双水位迟滞仲裁器
         const lend_arb_mod = @import("../../io/lend_arbiter.zig");
-        const is_arb_active = bootstrap.config().tx_zero_copy_mode == .auto;
+        const is_arb_active = config_access.get().tx_zero_copy_mode == .auto;
         current_ctx.?.lend_arbiter = lend_arb_mod.LendArbiter.init(
             lend_chunks,
-            bootstrap.config().lend_high_watermark,
-            bootstrap.config().lend_low_watermark,
+            config_access.get().lend_high_watermark,
+            config_access.get().lend_low_watermark,
             is_arb_active,
         );
 
@@ -654,11 +654,11 @@ pub fn registerUdpPort(port: u16) !void {
 pub fn checkAndRestoreXskMapEntries() void {
     if (debug.init_stage.load(.acquire) != .real_ready) return;
 
-    const queue_count = bootstrap.config().af_xdp_queue_count;
-    const map_pin = bootstrap.config().af_xdp_xskmap_pin orelse return;
+    const queue_count = config_access.get().af_xdp_queue_count;
+    const map_pin = config_access.get().af_xdp_xskmap_pin orelse return;
     if (!util.pathExists(map_pin)) return;
 
-    const base_queue = bootstrap.config().af_xdp_queue;
+    const base_queue = config_access.get().af_xdp_queue;
     var restored: u32 = 0;
     for (0..queue_count) |offset| {
         const q = @as(usize, @intCast(base_queue)) + offset;
@@ -749,18 +749,18 @@ pub fn unregisterAllPorts() void {
 pub fn init() !void {
     std.log.info("af_xdp.init: starting...", .{});
     std.log.info("af_xdp.init: config use_need_wakeup={} bind_flags={} umem_bytes={} iface={s} tx_kick_threshold={d}", .{
-        bootstrap.config().af_xdp_use_need_wakeup,
-        bootstrap.config().af_xdp_bind_flags,
-        bootstrap.config().af_xdp_umem_bytes,
-        bootstrap.config().af_xdp_iface orelse "<none>",
-        bootstrap.config().af_xdp_tx_kick_threshold,
+        config_access.get().af_xdp_use_need_wakeup,
+        config_access.get().af_xdp_bind_flags,
+        config_access.get().af_xdp_umem_bytes,
+        config_access.get().af_xdp_iface orelse "<none>",
+        config_access.get().af_xdp_tx_kick_threshold,
     });
 
     // P2 阶段 A：offload_rx_gro 为真时 RX buffer 会标记 OL_RX_GRO（大段单段交付）。
     // 网卡 RSC/GRO 硬件能力须事先经 `ethtool -K <iface> rx-gro-hw on rx-checksum on` 开启，
     // 能力探测/兼容性诊断并入 scripts/diag/zlstack_doctor.sh；此处仅记录运行期提示，非致命。
     // 若驱动不支持硬件 RSC/GRO，回退阶段 B（zlink ingestBatch 栈内软聚合，同经 rx_gro 门控）。
-    if (bootstrap.config().offload_rx_gro) {
+    if (config_access.get().offload_rx_gro) {
         std.log.info("af_xdp.init: offload_rx_gro=on, RX bufs tagged OL_RX_GRO; ensure NIC rx-gro-hw via 'ethtool -K <iface> rx-gro-hw on rx-checksum on' (see zlstack_doctor.sh)", .{});
     }
 
@@ -777,7 +777,7 @@ pub fn init() !void {
     else
         false;
 
-    const sim_mode = bootstrap.config().af_xdp_sim or (if (std.c.getenv("ZLSTACK_AF_XDP_SIM")) |val| blk: {
+    const sim_mode = config_access.get().af_xdp_sim or (if (std.c.getenv("ZLSTACK_AF_XDP_SIM")) |val| blk: {
         const text = std.mem.span(val);
         break :blk std.ascii.eqlIgnoreCase(text, "1") or
             std.ascii.eqlIgnoreCase(text, "true") or
@@ -807,12 +807,12 @@ pub fn init() !void {
     }
 
     // 初始化队列管理器
-    const queue_count = bootstrap.config().af_xdp_queue_count;
-    try initQueueManager(std.heap.c_allocator, queue_count, bootstrap.config().af_xdp_queue);
-    std.log.info("af_xdp.init: initialized queue manager with {} queues (base={})", .{ queue_count, bootstrap.config().af_xdp_queue });
+    const queue_count = config_access.get().af_xdp_queue_count;
+    try initQueueManager(std.heap.c_allocator, queue_count, config_access.get().af_xdp_queue);
+    std.log.info("af_xdp.init: initialized queue manager with {} queues (base={})", .{ queue_count, config_access.get().af_xdp_queue });
 
     // 设置所有 RealCtx 的 TX kick 阈值
-    const kick_threshold = bootstrap.config().af_xdp_tx_kick_threshold;
+    const kick_threshold = config_access.get().af_xdp_tx_kick_threshold;
     for (real_contexts[0..]) |*ctx| {
         ctx.tx_kick_threshold = kick_threshold;
     }
@@ -842,7 +842,7 @@ pub fn init() !void {
         std.log.err("af_xdp.init: FreeRing residual before context reset: {any}", .{init_flush});
     }
     lifecycle.closeRealCtx(real_contexts[0..]);
-    if (!bootstrap.config().enable_af_xdp) {
+    if (!config_access.get().enable_af_xdp) {
         std.log.info("af_xdp.init: disabled by config", .{});
         init_ok = false;
         debug.init_stage.store(.unavailable, .release);
@@ -870,7 +870,7 @@ pub fn init() !void {
     const num_chunks = sim_bytes / umem.UMEM_CHUNK_SIZE;
     const sim_bufs = std.heap.c_allocator.alloc(zlink.buffer.PacketBuf, num_chunks) catch return error.OutOfMemory;
     current_ctx.?.packet_bufs = sim_bufs;
-    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), bootstrap.config().af_xdp_disable_checksum);
+    initPacketBufs(current_ctx.?.packet_bufs.?, current_ctx.?.umem_map_ptr.?, @intCast(current_ctx.?.queue), config_access.get().af_xdp_disable_checksum);
 
     debug.init_stage.store(.sim_ready, .release);
     std.log.info("af_xdp.init: success (sim mode)", .{});
@@ -1100,7 +1100,7 @@ test "main: txCopyBucketIndex classifies payload length ranges" {
 pub fn capabilities() trait.BackendCapabilities {
     return .{
         .contiguous_frame = .{ .build_supported = true, .runtime_enabled = true },
-        .checksum_offload = .{ .build_supported = true, .runtime_enabled = bootstrap.config().offload_tx_tcp_checksum },
+        .checksum_offload = .{ .build_supported = true, .runtime_enabled = config_access.get().offload_tx_tcp_checksum },
         .external_memory = .{ .build_supported = true, .runtime_enabled = true },
         .completion = .async_completion_ring,
     };

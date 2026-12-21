@@ -104,6 +104,117 @@ pub fn rtSetTcpMslMs(v: u32) void {
     global.rt_tcp_msl_ms.store(v, .release);
 }
 
+pub fn rtStatsSampleIntervalMs() u32 {
+    return global.rt_stats_sample_interval_ms.load(.acquire);
+}
+pub fn rtSetStatsSampleIntervalMs(v: u32) bool {
+    if (v < 10 or v > 60_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_stats_sample_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtStatsIdleSleepUs() u32 {
+    return global.rt_stats_idle_sleep_us.load(.acquire);
+}
+pub fn rtSetStatsIdleSleepUs(v: u32) bool {
+    if (v < 100 or v > 1_000_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_stats_idle_sleep_us.store(v, .release);
+    return true;
+}
+pub fn rtHeapTrimIntervalMs() u32 {
+    return global.rt_heap_trim_interval_ms.load(.acquire);
+}
+pub fn rtSetHeapTrimIntervalMs(v: u32) bool {
+    if (v < 100 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_heap_trim_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtFlowCtrlEnabled() bool {
+    return global.rt_flow_ctrl_enabled.load(.acquire) != 0;
+}
+pub fn rtSetFlowCtrlEnabled(v: bool) void {
+    global.rt_flow_ctrl_enabled.store(if (v) 1 else 0, .release);
+}
+pub fn rtFlowCtrlSampleIntervalMs() u32 {
+    return global.rt_flow_ctrl_sample_interval_ms.load(.acquire);
+}
+pub fn rtSetFlowCtrlSampleIntervalMs(v: u32) bool {
+    if (v < 1 or v > 10_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_flow_ctrl_sample_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtReclaimGcBudget() u32 {
+    return global.rt_reclaim_gc_budget.load(.acquire);
+}
+pub fn rtSetReclaimGcBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_gc_budget.store(v, .release);
+    return true;
+}
+pub fn rtReclaimGcScanLimit() u32 {
+    return global.rt_reclaim_gc_scan_limit.load(.acquire);
+}
+pub fn rtSetReclaimGcScanLimit(v: u32) bool {
+    if (v < 1 or v > 1_000_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_gc_scan_limit.store(v, .release);
+    return true;
+}
+pub fn rtReclaimTerminalTimeoutMs() u32 {
+    return global.rt_reclaim_terminal_timeout_ms.load(.acquire);
+}
+pub fn rtSetReclaimTerminalTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_terminal_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtReclaimClosedForceTimeoutMs() u32 {
+    return global.rt_reclaim_closed_force_timeout_ms.load(.acquire);
+}
+pub fn rtSetReclaimClosedForceTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_closed_force_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtTimeWaitReclaimTimeoutMs() u32 {
+    return global.rt_time_wait_reclaim_timeout_ms.load(.acquire);
+}
+pub fn rtSetTimeWaitReclaimTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_time_wait_reclaim_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtIngressPressureIdleMs() u32 {
+    return global.rt_ingress_pressure_idle_ms.load(.acquire);
+}
+pub fn rtSetIngressPressureIdleMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_ingress_pressure_idle_ms.store(v, .release);
+    return true;
+}
+pub fn rtIngressPressureExpireBudget() u32 {
+    return global.rt_ingress_pressure_expire_budget.load(.acquire);
+}
+pub fn rtSetIngressPressureExpireBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_ingress_pressure_expire_budget.store(v, .release);
+    return true;
+}
+pub fn rtCidRouteIdleMs() u32 {
+    return global.rt_cid_route_idle_ms.load(.acquire);
+}
+pub fn rtSetCidRouteIdleMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_cid_route_idle_ms.store(v, .release);
+    return true;
+}
+pub fn rtCidRouteExpireBudget() u32 {
+    return global.rt_cid_route_expire_budget.load(.acquire);
+}
+pub fn rtSetCidRouteExpireBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_cid_route_expire_budget.store(v, .release);
+    return true;
+}
+
 // 解析布尔值字符串（1/true/yes 为真，0/false/no 为假）
 pub fn parseBool(v: []const u8, default: bool) bool {
     if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes")) return true;
@@ -358,6 +469,14 @@ pub const TomlConfig = struct {
         tcp_tx_inline_payload_cap: ?u16 = null,
         tcp_icmp_rate_window_frames: ?u32 = null,
         tcp_icmp_rate_budget_frames: ?u32 = null,
+        dos_max_syn_per_sec: ?u32 = null,
+        dos_max_udp_per_sec: ?u32 = null,
+        dos_max_icmp_per_sec: ?u32 = null,
+        dos_max_half_open_connections: ?u32 = null,
+        dos_max_connections_per_ip: ?u32 = null,
+        dos_enable_syn_cookie: ?bool = null,
+        dos_enable_udp_limit: ?bool = null,
+        dos_enable_icmp_limit: ?bool = null,
         flow_ctrl_sample_interval_ms: ?u32 = null,
         flow_ctrl_enabled: ?bool = null,
         single_threaded: ?bool = null,
@@ -808,6 +927,14 @@ fn applyTomlZlink(cfg: *Config, z: anytype) void {
     if (z.tcp_tx_inline_payload_cap) |v| cfg.tcp_tx_inline_payload_cap = v;
     if (z.tcp_icmp_rate_window_frames) |v| cfg.tcp_icmp_rate_window_frames = v;
     if (z.tcp_icmp_rate_budget_frames) |v| cfg.tcp_icmp_rate_budget_frames = v;
+    if (z.dos_max_syn_per_sec) |v| cfg.dos_max_syn_per_sec = v;
+    if (z.dos_max_udp_per_sec) |v| cfg.dos_max_udp_per_sec = v;
+    if (z.dos_max_icmp_per_sec) |v| cfg.dos_max_icmp_per_sec = v;
+    if (z.dos_max_half_open_connections) |v| cfg.dos_max_half_open_connections = v;
+    if (z.dos_max_connections_per_ip) |v| cfg.dos_max_connections_per_ip = v;
+    if (z.dos_enable_syn_cookie) |v| cfg.dos_enable_syn_cookie = v;
+    if (z.dos_enable_udp_limit) |v| cfg.dos_enable_udp_limit = v;
+    if (z.dos_enable_icmp_limit) |v| cfg.dos_enable_icmp_limit = v;
     if (z.flow_ctrl_sample_interval_ms) |v| cfg.flow_ctrl_sample_interval_ms = v;
     if (z.flow_ctrl_enabled) |v| cfg.flow_ctrl_enabled = v;
     if (z.single_threaded) |v| cfg.single_threaded = v;
@@ -1392,6 +1519,20 @@ pub fn load(alloc: std.mem.Allocator) Config {
     // 同步运行时可变字段的初始值
     cfg.rt_max_tcp_conn = .init(cfg.max_tcp_conn);
     cfg.rt_tcp_msl_ms = .init(cfg.tcp_msl_ms);
+    cfg.rt_stats_sample_interval_ms = .init(cfg.stats_sample_interval_ms);
+    cfg.rt_stats_idle_sleep_us = .init(cfg.stats_idle_sleep_us);
+    cfg.rt_heap_trim_interval_ms = .init(cfg.heap_trim_interval_ms);
+    cfg.rt_flow_ctrl_enabled = .init(if (cfg.flow_ctrl_enabled) 1 else 0);
+    cfg.rt_flow_ctrl_sample_interval_ms = .init(cfg.flow_ctrl_sample_interval_ms);
+    cfg.rt_reclaim_gc_budget = .init(cfg.reclaim_gc_budget);
+    cfg.rt_reclaim_gc_scan_limit = .init(cfg.reclaim_gc_scan_limit);
+    cfg.rt_reclaim_terminal_timeout_ms = .init(cfg.reclaim_terminal_timeout_ms);
+    cfg.rt_reclaim_closed_force_timeout_ms = .init(cfg.reclaim_closed_force_timeout_ms);
+    cfg.rt_time_wait_reclaim_timeout_ms = .init(cfg.time_wait_reclaim_timeout_ms);
+    cfg.rt_ingress_pressure_idle_ms = .init(cfg.ingress_pressure_idle_ms);
+    cfg.rt_ingress_pressure_expire_budget = .init(cfg.ingress_pressure_expire_budget);
+    cfg.rt_cid_route_idle_ms = .init(cfg.cid_route_idle_ms);
+    cfg.rt_cid_route_expire_budget = .init(cfg.cid_route_expire_budget);
     global = cfg;
     return cfg;
 }

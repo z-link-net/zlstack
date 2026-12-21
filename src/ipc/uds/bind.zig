@@ -1,6 +1,6 @@
 //! UDS listener 绑定与解绑：发布 AppRuntime listener 及兼容投影。
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const state = @import("state.zig");
@@ -25,8 +25,8 @@ pub fn publishLendGeometry(app: *App) void {
     // 后续 bind 绝不能重建包含活跃借出的栈。
     if (app.lend_geometry_published) return;
     const af_xdp = @import("../../backend/af_xdp/main.zig");
-    const queue_count = bootstrap.config().af_xdp_queue_count;
-    const lend_queue = bootstrap.config().af_xdp_queue;
+    const queue_count = cfg_injection.get().af_xdp_queue_count;
+    const lend_queue = cfg_injection.get().af_xdp_queue;
     const base = af_xdp.getLendChunkBase(lend_queue);
     const count = af_xdp.getLendChunkCount(lend_queue);
     const umem_size = af_xdp.getUmemSize(lend_queue) orelse 0;
@@ -64,7 +64,7 @@ pub fn publishLendGeometry(app: *App) void {
     if (af_xdp.getLendArbiter(lend_queue)) |arb| {
         arb.evaluateAndPublish(pool.header);
     } else {
-        const is_active = bootstrap.config().tx_zero_copy_mode == .auto;
+        const is_active = cfg_injection.get().tx_zero_copy_mode == .auto;
         const initial_mode: zabi.shm_pool.LendTxMode = if (is_active and pool.header.lend_chunk_count > 0) .zero_copy else .copy;
         pool.header.lend_tx_mode.store(@intFromEnum(initial_mode), .release);
     }
@@ -295,7 +295,7 @@ pub fn closeAppListenerTransaction(app: *App, listener_id: u64, port: u16) !void
 }
 
 pub fn isPortBoundByOtherApp(port: u16, current_fd: i32) bool {
-    if (bootstrap.config().so_reuseport) return false;
+    if (cfg_injection.get().so_reuseport) return false;
 
     const manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
     const manager_owner = manager.getAppContextForPort(port);
@@ -357,12 +357,6 @@ pub fn handleBindUdpPort(worker_id: u16, fd: i32, req: zabi.ipc.BindPortReq) !vo
     const app_opt = state.retainAppByFdOnWorker(worker_id, fd);
     defer if (app_opt) |app| app.releaseProducer();
     if (app_opt) |app| {
-        if (app.udp_ownership_mapping != null and !app.udp_ownership_active.load(.acquire)) {
-            std.log.warn("[BIND_UDP_FAIL] app_id={} ownership mapping exists but NOT active", .{app.app_id});
-            resp.status = @intFromEnum(zabi.Error.INVALID);
-            try io.writeIpcResponseToAppOrFd(app, fd, .bind_udp_port, @ptrCast(&resp), @sizeOf(zabi.ipc.BindPortResp));
-            return;
-        }
         const bind_res = bindUdpApp(app, req.port);
 
         if (bind_res) |id| {
@@ -410,11 +404,6 @@ pub fn handleBindUdpAuto(worker_id: u16, fd: i32, req: zabi.ipc.BindUdpAutoReq) 
         return;
     };
     if (req.version != 1) {
-        const resp = zabi.ipc.BindUdpAutoResp{ .status = @intFromEnum(zabi.Error.INVALID) };
-        try io.writeIpcResponseToAppOrFd(app, fd, .bind_udp_auto, @ptrCast(&resp), @sizeOf(zabi.ipc.BindUdpAutoResp));
-        return;
-    }
-    if (app.udp_ownership_mapping != null and !app.udp_ownership_active.load(.acquire)) {
         const resp = zabi.ipc.BindUdpAutoResp{ .status = @intFromEnum(zabi.Error.INVALID) };
         try io.writeIpcResponseToAppOrFd(app, fd, .bind_udp_auto, @ptrCast(&resp), @sizeOf(zabi.ipc.BindUdpAutoResp));
         return;
@@ -476,47 +465,6 @@ test "udp: automatic bind response releases the app reference" {
     const stopped = try fixture.receiveDaemonRecord(zabi.ipc.BindUdpAutoResp, pair.client, .bind_udp_auto);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), stopped.status);
     app.waitForProducers();
-}
-
-test "udp: bind auto and port fail closed when ownership prepared but not activated" {
-    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
-    const pair = try fixture.UdsPair.open();
-    defer pair.close();
-    var mapping = try zabi.udp_ownership.Mapping.create(16);
-    defer mapping.deinit();
-
-    var app: App = undefined;
-    app.socket_fd = pair.server;
-    app.uds_worker_id = 0;
-    app.producer_refs = .init(0);
-    app.stopping = .init(false);
-    app.udp_ownership_mapping = mapping;
-    app.udp_ownership_active = .init(false);
-
-    app_registry.registry.global_apps_lock.lock();
-    app_registry.registry.global_apps.append(std.heap.c_allocator, &app) catch |err| {
-        app_registry.registry.global_apps_lock.unlock();
-        return err;
-    };
-    app_registry.registry.global_apps_lock.unlock();
-    defer {
-        app_registry.registry.global_apps_lock.lock();
-        for (app_registry.registry.global_apps.items, 0..) |entry, index| {
-            if (entry == &app) {
-                _ = app_registry.registry.global_apps.swapRemove(index);
-                break;
-            }
-        }
-        app_registry.registry.global_apps_lock.unlock();
-    }
-
-    try handleBindUdpAuto(0, pair.server, .{ .version = 1 });
-    const auto_resp = try fixture.receiveDaemonRecord(zabi.ipc.BindUdpAutoResp, pair.client, .bind_udp_auto);
-    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), auto_resp.status);
-
-    try handleBindUdpPort(0, pair.server, .{ .port = 8080 });
-    const port_resp = try fixture.receiveDaemonRecord(zabi.ipc.BindPortResp, pair.client, .bind_udp_port);
-    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), port_resp.status);
 }
 
 fn validateAutoBindReq(registered: bool, req: zabi.ipc.BindUdpAutoReq) i32 {
@@ -671,8 +619,8 @@ test "bind: duplicate UDP binding acquires one ingress reference" {
     const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
     var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
     defer probe.deinit();
-    bootstrap.configMut().app_shard_count = 3;
-    bootstrap.configMut().so_reuseport = false;
+    cfg_injection.getMut().app_shard_count = 3;
+    cfg_injection.getMut().so_reuseport = false;
     const registered = try probe.registerApp(1017);
     _ = try probe.bindPort(registered, 28930);
     var owner = App{

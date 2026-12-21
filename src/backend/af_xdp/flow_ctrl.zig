@@ -1,7 +1,8 @@
 //! AF_XDP 流量控制采样器
 //! 定期采样各环的占用率，动态调整流量控制参数以应对拥塞
 const std = @import("std");
-const bootstrap = @import("../../runtime/core/bootstrap.zig");
+const config_access = @import("../../config_access.zig");
+const config_mod = @import("../../config.zig");
 const af_xdp = @import("main.zig");
 const zlink = @import("zlink");
 
@@ -22,12 +23,12 @@ pub const FlowCtrlSampler = struct {
     // 采集环占用率样本，更新流量控制缩放因子。
     // 开关、采样间隔与环容量统一取自配置，避免与实际 AF_XDP 环大小脱节。
     pub fn samplerSample(sampler: *FlowCtrlSampler, queue_id: u32, now_ns: u64) void {
-        const cfg = bootstrap.config();
-        if (!cfg.flow_ctrl_enabled) {
+        const cfg = config_access.get();
+        if (!config_mod.rtFlowCtrlEnabled()) {
             sampler.inner.global_scale = 1.0;
             return;
         }
-        const interval_ns = @as(u64, cfg.flow_ctrl_sample_interval_ms) * std.time.ns_per_ms;
+        const interval_ns = @as(u64, config_mod.rtFlowCtrlSampleIntervalMs()) * std.time.ns_per_ms;
         if (now_ns < sampler.last_sample_ns + interval_ns) return;
         sampler.last_sample_ns = now_ns;
 

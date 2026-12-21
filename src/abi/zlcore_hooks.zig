@@ -37,6 +37,11 @@ const ConnectResp = extern struct {
 const AcceptConnResp = extern struct {
     status: i32,
     conn_id: u64,
+    peer_ip4: u32 = 0,
+    peer_port: u16 = 0,
+    peer_family: u16 = 0,
+    generation: u64 = 0,
+    peer_ip6: [16]u8 = [_]u8{0} ** 16,
 };
 
 export fn __zlstack_runtime_ready() callconv(.c) bool {
@@ -158,7 +163,16 @@ export fn zlstack_ipc_accept_conn(listener_id: u64) callconv(.c) AcceptConnResp 
     const cid = zig_api.accept(listener_id) catch {
         return AcceptConnResp{ .status = -1, .conn_id = 0 };
     };
-    return AcceptConnResp{ .status = 0, .conn_id = cid };
+    const peer = zig_api.connPeerInfo(cid);
+    return AcceptConnResp{
+        .status = 0,
+        .conn_id = cid,
+        .peer_ip4 = peer.ip4,
+        .peer_port = peer.port,
+        .peer_family = peer.family,
+        .generation = peer.generation,
+        .peer_ip6 = peer.ip6,
+    };
 }
 
 export fn zlstack_ipc_connect_req(remote_ip: u32, remote_port: u16) callconv(.c) ConnectResp {

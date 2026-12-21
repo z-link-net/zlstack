@@ -3,7 +3,6 @@
 //! 注册与投影、app worker 循环、全局单例。
 const std = @import("std");
 const config_mod = @import("../../config.zig");
-const bootstrap = @import("../core/bootstrap.zig");
 const app_runtime_mod = @import("app_runtime.zig");
 const app_handle_mod = @import("app_handle.zig");
 const completion = @import("../../core/completion.zig");
