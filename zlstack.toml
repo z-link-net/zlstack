@@ -28,8 +28,9 @@ workers = 8
 # 都会初始化独立的 RuntimeContext，无多 App 需求时保持默认 4。
 # max_apps = 4
 processing_workers = 4
-# 每个 App 的协议分片数。start_af_xdp/start_dpdk 会按 clamp(queue_count/app_count, 1, 4)
-# 自动通过 ZLSTACK_APP_SHARD_COUNT 覆盖（契约 max_shm_shards=4）；直接运行二进制时保留此默认值。
+# 每个 App 的协议分片数。start_af_xdp/start_dpdk 会按 clamp(queue_count/app_count, 1, 16)
+# 自动通过 ZLSTACK_APP_SHARD_COUNT 覆盖（契约 max_shm_shards=16，池按 shard 数动态分配子环表）；
+# 直接运行二进制时保留此默认值。
 app_shard_count = 2
 # QUIC 1-RTT 短头包的 DCID 定长（CID 路由表的键长）。短头不带长度字段，
 # 必须与 App 侧 SCID 生成长度严格一致（zlquic native = 8）。
@@ -443,6 +444,16 @@ tcp_enable_sack = true
 # tcp_enable_nagle = false
 # 是否开启 TCP 延迟/聚合 ACK (设为 true 开启自适应延迟与响应捎带 ACK，消除 50% 纯 ACK 报文)
 tcp_enable_delayed_ack = false
+# 强化捎带确认：抑制"TX 环为空即立即发独立纯 ACK"的自适应启发式。
+# 该启发式假设协议栈与应用同进程；在 user-direct（zlstackd + zlwebserver 跨进程）下，
+# ACK 决策点上响应仍在 SHM 管道内、TX 环必然为空，于是每请求都多发一个纯 ACK
+# （实测 0.573 个/请求、TX 包数 +57%）。开启后降为 0.000（与内核栈一致），
+# H1 QPS +16.5%、H2 +4.9%、H3 无影响。仍保留 RFC 1122 的"每 2 个满段必须 ACK"
+# 与零窗口探测立即 ACK；推迟的确认由 zlink 的 delayed_ack_timeout_ms 上限定时器
+# 兜底（默认 40ms，≤500ms，满足 RFC 1122 §4.2.3.2）。
+# 代码默认仍为 false 以限定行为变更范围；启动脚本已默认置 1，
+# 可用 ZLSTACK_TCP_DEFER_PURE_ACK=0 关闭。
+# tcp_defer_pure_ack = false
 # TCP 最大重传次数 (提升至 8 次，给予极端并发高排队充分重传容限)
 tcp_max_retrans = 8
 # TCP 控制报文默认窗口大小 (默认 65535)

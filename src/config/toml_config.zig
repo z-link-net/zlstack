@@ -232,6 +232,7 @@ pub const TomlConfig = struct {
         tcp_enable_sack: ?bool = null,
         tcp_enable_nagle: ?bool = null,
         tcp_enable_delayed_ack: ?bool = null,
+        tcp_defer_pure_ack: ?bool = null,
         tcp_max_retrans: ?u8 = null,
         tcp_default_ctrl_window: ?u16 = null,
         tcp_max_rx_window_bytes: ?u32 = null,

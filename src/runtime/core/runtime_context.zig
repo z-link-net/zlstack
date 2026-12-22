@@ -164,10 +164,36 @@ pub const RuntimeContext = struct {
         try self.configureExecutionOwner(owner_id, mode);
     }
 
+    const TlExecution = struct {
+        ctx: ?*RuntimeContext = null,
+        owner_key: u64 = 0,
+        mode: u8 = 0,
+        depth: u32 = 0,
+    };
+
+    const ExecutionTls = struct {
+        threadlocal var state: TlExecution = .{};
+    };
+
+    inline fn tlMatches(self: *const RuntimeContext) bool {
+        const st = &ExecutionTls.state;
+        if (st.depth == 0) return false;
+        const ctx = st.ctx orelse return false;
+        return @intFromPtr(ctx) == @intFromPtr(self);
+    }
+
     pub fn enterExecution(self: *RuntimeContext, owner_id: u64, mode: ExecutionMode) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
+        const mode_raw = @intFromEnum(mode);
+        const st = &ExecutionTls.state;
+        if (tlMatches(self)) {
+            if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
+            if (st.mode != mode_raw) return error.ExecutionModeMismatch;
+            st.depth += 1;
+            return;
+        }
         if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
-        if (self.execution_mode.load(.acquire) != @intFromEnum(mode)) return error.ExecutionModeMismatch;
+        if (self.execution_mode.load(.acquire) != mode_raw) return error.ExecutionModeMismatch;
         const thread_key = currentThreadKey();
         const depth = self.execution_depth.load(.acquire);
         if (depth == 0) {
@@ -177,10 +203,26 @@ pub const RuntimeContext = struct {
             return error.ExecutionOwnerBusy;
         }
         _ = self.execution_depth.fetchAdd(1, .acq_rel);
+        if (st.depth == 0) {
+            st.ctx = self;
+            st.owner_key = owner_key;
+            st.mode = mode_raw;
+            st.depth = 1;
+        }
     }
 
     pub fn leaveExecution(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
+        const st = &ExecutionTls.state;
+        var tl_outer = false;
+        if (tlMatches(self)) {
+            if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
+            if (st.depth > 1) {
+                st.depth -= 1;
+                return;
+            }
+            tl_outer = true;
+        }
         if (self.execution_owner.load(.acquire) != owner_key)
             return error.ExecutionOwnerMismatch;
         const thread_key = currentThreadKey();
@@ -189,9 +231,11 @@ pub const RuntimeContext = struct {
         if (depth == 0) return error.ExecutionNotEntered;
         if (depth == 1) self.execution_thread.store(0, .release);
         _ = self.execution_depth.fetchSub(1, .release);
+        if (tl_outer) st.* = .{};
     }
 
     pub fn executionThreadOwnsCurrent(self: *const RuntimeContext) bool {
+        if (tlMatches(self)) return true;
         return self.execution_depth.load(.acquire) != 0 and
             self.execution_thread.load(.acquire) == currentThreadKey();
     }
@@ -206,10 +250,17 @@ pub const RuntimeContext = struct {
     }
 
     pub fn executionDepth(self: *const RuntimeContext) u32 {
+        if (tlMatches(self)) return ExecutionTls.state.depth;
         return self.execution_depth.load(.acquire);
     }
 
     pub fn enterConfiguredExecution(self: *RuntimeContext) ExecutionError!u64 {
+        if (tlMatches(self)) {
+            const st = &ExecutionTls.state;
+            const owner_id = st.owner_key - 1;
+            try self.enterExecution(owner_id, @enumFromInt(st.mode));
+            return owner_id;
+        }
         const owner_id = self.executionOwner();
         if (self.execution_owner.load(.acquire) == 0) return error.ExecutionOwnerUnbound;
         try self.enterExecution(owner_id, self.executionMode());
@@ -539,6 +590,11 @@ pub const RuntimeContext = struct {
     /// 引擎推进长时间独占 IO worker。
     pub fn advanceWithTimeBudget(self: *RuntimeContext, now_ns: u64, timer_budget: usize, time_budget_ns: u64) !void {
         const engine = self.engine orelse return error.RuntimeNotReady;
+        if (tlMatches(self)) {
+            if (ExecutionTls.state.mode == @intFromEnum(ExecutionMode.draining)) return error.ExecutionModeMismatch;
+            try engine.advanceWithTimeBudget(now_ns, timer_budget, time_budget_ns);
+            return;
+        }
         if (self.execution_owner.load(.acquire) == 0) return error.ExecutionOwnerUnbound;
         const owner_id = self.executionOwner();
         const mode = self.executionMode();
@@ -698,6 +754,45 @@ test "runtime_context: runtime context accepts worker zero through namespaced ow
     try context.enterExecution(0, .app_worker);
     try context.leaveExecution(0);
     try context.revokeExecutionOwner(0);
+}
+
+test "runtime_context: nested execution fast path preserves cross-thread busy and multi-runtime state" {
+    var first = try RuntimeContext.init(std.testing.allocator, 12);
+    defer first.deinit();
+    var second = try RuntimeContext.init(std.testing.allocator, 13);
+    defer second.deinit();
+
+    try first.configureExecutionOwner(12, .app_worker);
+    try first.enterExecution(12, .app_worker);
+    try first.enterExecution(12, .app_worker);
+    try std.testing.expectEqual(@as(u32, 2), first.executionDepth());
+
+    const Probe = struct {
+        fn run(ctx: *RuntimeContext, blocked: *std.atomic.Value(bool)) void {
+            ctx.enterExecution(12, .app_worker) catch |err| {
+                blocked.store(err == error.ExecutionOwnerBusy, .release);
+                return;
+            };
+            ctx.leaveExecution(12) catch |err| {
+                std.log.err("unexpected leave failure {any}", .{err});
+            };
+        }
+    };
+    var blocked = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &first, &blocked });
+    thread.join();
+    try std.testing.expect(blocked.load(.acquire));
+
+    try second.configureExecutionOwner(13, .colocated_queue_owner);
+    try second.enterExecution(13, .colocated_queue_owner);
+    try std.testing.expectEqual(@as(u32, 1), second.executionDepth());
+    try second.leaveExecution(13);
+    try std.testing.expectEqual(@as(u32, 0), second.executionDepth());
+
+    try first.leaveExecution(12);
+    try std.testing.expectEqual(@as(u32, 1), first.executionDepth());
+    try first.leaveExecution(12);
+    try std.testing.expectEqual(@as(u32, 0), first.executionDepth());
 }
 
 test "runtime_context: runtime context recovery resets engine while preserving lanes" {

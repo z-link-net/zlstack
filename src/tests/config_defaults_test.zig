@@ -657,3 +657,45 @@ test "config_defaults: af_xdp preflight validates queue count and ring power-of-
     cfg.af_xdp_fill_entries = 0;
     try std.testing.expectError(error.InvalidRingEntries, config.checkAfXdpRingBudget(cfg));
 }
+
+test "config_defaults: tcp_defer_pure_ack 默认关闭" {
+    // 默认必须 false：保持既有"TX 环为空即立即发独立纯 ACK"的行为不变。
+    const cfg_default = Config{};
+    try std.testing.expectEqual(false, cfg_default.tcp_defer_pure_ack);
+    try std.testing.expectEqual(true, cfg_default.tcp_enable_delayed_ack);
+}
+
+test "config_defaults: tcp_defer_pure_ack 可经 [zlink] TOML 双向设置" {
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        \\[zlink]
+        \\tcp_defer_pure_ack = true
+        \\
+    ,
+        &cfg,
+    );
+    try std.testing.expectEqual(true, cfg.tcp_defer_pure_ack);
+
+    // 也能显式关闭（覆盖先前已为 true 的值）。
+    var cfg_off = Config{};
+    cfg_off.tcp_defer_pure_ack = true;
+    try parseToml(
+        std.testing.allocator,
+        \\[zlink]
+        \\tcp_defer_pure_ack = false
+        \\
+    ,
+        &cfg_off,
+    );
+    try std.testing.expectEqual(false, cfg_off.tcp_defer_pure_ack);
+}
+
+test "config_defaults: tcp_defer_pure_ack 可经 ZLSTACK_TCP_DEFER_PURE_ACK 覆盖" {
+    // 环境变量优先级高于 TOML：applyEnvFieldOverrides 按字段名程序化拼出
+    // ZLSTACK_<字段名大写>，因此新增字段无需手写 env 解析即自动可覆盖。
+    _ = setenv("ZLSTACK_TCP_DEFER_PURE_ACK", "1", 1);
+    defer _ = unsetenv("ZLSTACK_TCP_DEFER_PURE_ACK");
+    const cfg_env = load(std.testing.allocator);
+    try std.testing.expectEqual(true, cfg_env.tcp_defer_pure_ack);
+}

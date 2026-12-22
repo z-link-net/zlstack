@@ -978,13 +978,25 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
         if (lent_retry) state.setAppTxScheduled(app, true);
     }
     // 如果用尽了 budget，或者 ring 中仍有数据未消费/重试，立即重新调度
-    const ring_has_pending = app.shm_pool.header.tx_read_index.load(.monotonic) != app.shm_pool.header.tx_write_index.load(.monotonic);
+    const header = app.shm_pool.header;
+    const ring_has_pending = header.tx_read_index.load(.monotonic) != header.tx_write_index.load(.monotonic);
     // 冷段（非 per-descriptor，每次 flush 一次）外提，主流程只剩调度裁决：
     if (popped >= budget or ring_has_pending or app.hasTxRetry()) {
         state.setAppTxScheduled(app, true);
         const drain_shard = app.drain_shard;
         if (drain_shard < state.MAX_SHARDS) {
             sched.flags.tx_work_pending[drain_shard].store(true, .release);
+        }
+    }
+    if (!ring_has_pending) {
+        _ = header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+        if (header.tx_read_index.load(.acquire) != header.tx_write_index.load(.acquire)) {
+            _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+            state.setAppTxScheduled(app, true);
+            const drain_shard = app.drain_shard;
+            if (drain_shard < state.MAX_SHARDS) {
+                sched.flags.tx_work_pending[drain_shard].store(true, .release);
+            }
         }
     }
     // 记录本次 flush 的 dispatch 有效批量
@@ -1093,7 +1105,8 @@ pub fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     const due = deadline != std.math.maxInt(u64) and now_ns >= deadline;
     if (due) _ = sched.flags.udp_arp_retry_deadline[shard_idx].swap(std.math.maxInt(u64), .acq_rel);
     const has_work = takeTxWork(work_flag, force_scan);
-    if (!has_work and !due) return false;
+    const poll_pending = !has_work and !due and (tlr.tick & 15) == 0 and state.drainShardHasPendingTx(shard_idx);
+    if (!has_work and !due and !poll_pending) return false;
 
     // ── 批量锁获取：只在本 drain shard 的固定槽位表上做快照 ──
     // P10.5: TX drain 不再扫描全局 App 注册表。固定槽位由 App 发布/摘除

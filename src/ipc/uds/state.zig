@@ -36,6 +36,10 @@ pub const UdsState = struct {
     /// 条目在 shard 本地锁下发布/移除；消费者在取快照时保留生产者引用，然后在锁外排空。
     drain_apps: [MAX_SHARDS][MAX_DRAIN_APPS]?*App = [_][MAX_DRAIN_APPS]?*App{[_]?*App{null} ** MAX_DRAIN_APPS} ** MAX_SHARDS,
     drain_apps_locks: [MAX_SHARDS]app_mod.Mutex = [_]app_mod.Mutex{.{}} ** MAX_SHARDS,
+    drain_app_scan_slots: [MAX_SHARDS][MAX_DRAIN_APPS]std.atomic.Value(?*App) = [_][MAX_DRAIN_APPS]std.atomic.Value(?*App){[_]std.atomic.Value(?*App){std.atomic.Value(?*App).init(null)} ** MAX_DRAIN_APPS} ** MAX_SHARDS,
+    drain_app_scan_count: [MAX_SHARDS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_SHARDS,
+    drain_app_readers: [MAX_SHARDS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_SHARDS,
+    drain_app_retiring: [MAX_SHARDS]std.atomic.Value(bool) = [_]std.atomic.Value(bool){std.atomic.Value(bool).init(false)} ** MAX_SHARDS,
     delivery_acks: [MAX_SHARDS]DeliveryAckQueue = [_]DeliveryAckQueue{.{}} ** MAX_SHARDS,
     /// 无 TX eventfd 通知部署的兼容模式。它默认有意关闭；正常 IPC 操作由 eventfd 驱动。
     ipc_tx_poll_fallback: bool = build_options.ipc_tx_poll_fallback,
@@ -93,7 +97,7 @@ pub const txScheduleLockFor = ts.txScheduleLockFor;
 // ============================================================================
 // B0（P0）生产者测量：将 push_lock 争用从混计的 delivery_flush_shm_full 中分离，
 // 并补部分成功批次与 retry backlog 最大排队年龄，供固定配置 A/B 基线。
-// B1（P1）批量发布容量测量：连续同 Sub-Ring（projectedShard % MAX_SHM_SHARDS）可批量占比。
+// B1（P1）批量发布容量测量：连续同 Sub-Ring（projectedShard % header.shard_count）可批量占比。
 // 顺序危害（notify/ACK 早退会重复回退已发布项）致 flushAppDelivery 保留逐项路径，
 // 此计数仅供容量侧 A/B 判定（累积型不 reset，与 B0 同口径）。
 
@@ -399,6 +403,11 @@ pub fn addDrainApp(app: *App) !void {
     for (&shared.drain_apps[shard]) |*entry| {
         if (entry.* == null) {
             entry.* = app;
+            const scan_count = shared.drain_app_scan_count[shard].load(.monotonic);
+            if (scan_count < MAX_DRAIN_APPS) {
+                shared.drain_app_scan_slots[shard][scan_count].store(app, .release);
+                shared.drain_app_scan_count[shard].store(scan_count + 1, .release);
+            }
             return;
         }
     }
@@ -411,11 +420,100 @@ pub fn removeDrainApp(app: *App) void {
     const lock = &shared.drain_apps_locks[shard];
     lock.lock();
     defer lock.unlock();
+    const retiring = &shared.drain_app_retiring[shard];
+    const readers = &shared.drain_app_readers[shard];
+    retiring.store(true, .seq_cst);
+    while (readers.load(.acquire) != 0) std.atomic.spinLoopHint();
     for (&shared.drain_apps[shard]) |*entry| {
         if (entry.* == app) {
             entry.* = null;
-            return;
         }
+    }
+    const scan_count = shared.drain_app_scan_count[shard].load(.monotonic);
+    var i: u32 = 0;
+    while (i < scan_count) : (i += 1) {
+        if (shared.drain_app_scan_slots[shard][i].load(.acquire) == app) break;
+    }
+    if (i < scan_count) {
+        const last = scan_count - 1;
+        if (i != last) {
+            shared.drain_app_scan_slots[shard][i].store(shared.drain_app_scan_slots[shard][last].load(.acquire), .release);
+        }
+        shared.drain_app_scan_slots[shard][last].store(null, .release);
+        shared.drain_app_scan_count[shard].store(last, .release);
+    }
+    retiring.store(false, .release);
+}
+
+pub fn drainShardHasPendingTx(shard_idx: u16) bool {
+    if (shard_idx >= MAX_SHARDS) return false;
+    const scan_count = shared.drain_app_scan_count[shard_idx].load(.acquire);
+    if (scan_count == 0) return false;
+    const retiring = &shared.drain_app_retiring[shard_idx];
+    const readers = &shared.drain_app_readers[shard_idx];
+    while (true) {
+        if (retiring.load(.acquire)) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        _ = readers.fetchAdd(1, .seq_cst);
+        if (retiring.load(.seq_cst)) {
+            _ = readers.fetchSub(1, .release);
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        break;
+    }
+    defer _ = readers.fetchSub(1, .release);
+    var i: u32 = 0;
+    while (i < scan_count) : (i += 1) {
+        const app = shared.drain_app_scan_slots[shard_idx][i].load(.acquire) orelse continue;
+        if (!app.has_shm_pool or app.pool_closed) continue;
+        const flags = app.shm_pool.header.flags.load(.seq_cst);
+        if ((flags & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0) return true;
+    }
+    return false;
+}
+
+pub fn appHasTxPending(app: *const App) bool {
+    if (!app.has_shm_pool or app.pool_closed) return false;
+    const flags = app.shm_pool.header.flags.load(.seq_cst);
+    return (flags & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0;
+}
+
+pub fn prepareDrainShardSleep(shard_idx: u16) bool {
+    if (shard_idx >= MAX_SHARDS) return false;
+    const lock = &shared.drain_apps_locks[shard_idx];
+    lock.lock();
+    defer lock.unlock();
+    var pending = false;
+    for (shared.drain_apps[shard_idx]) |entry| {
+        const app = entry orelse continue;
+        if (!app.has_shm_pool or app.pool_closed) continue;
+        _ = app.shm_pool.header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING, .seq_cst);
+        if ((app.shm_pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0) pending = true;
+    }
+    return pending;
+}
+
+pub fn clearDrainShardSleep(shard_idx: u16) void {
+    if (shard_idx >= MAX_SHARDS) return;
+    const lock = &shared.drain_apps_locks[shard_idx];
+    lock.lock();
+    defer lock.unlock();
+    for (shared.drain_apps[shard_idx]) |entry| {
+        const app = entry orelse continue;
+        if (!app.has_shm_pool or app.pool_closed) continue;
+        _ = app.shm_pool.header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING, .seq_cst);
+    }
+}
+
+pub fn syncDrainAppSleeping(app: *App) void {
+    const shard = app.drain_shard;
+    if (shard >= MAX_SHARDS) return;
+    if (!app.has_shm_pool or app.pool_closed) return;
+    if (sched.flags.shard_sleeping[shard].load(.seq_cst)) {
+        _ = app.shm_pool.header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING, .seq_cst);
     }
 }
 
@@ -441,7 +539,14 @@ pub fn retainDrainApps(shard: u16, out: []*App) usize {
 pub fn clearDrainApps() void {
     for (0..MAX_SHARDS) |shard| {
         shared.drain_apps_locks[shard].lock();
+        const retiring = &shared.drain_app_retiring[shard];
+        const readers = &shared.drain_app_readers[shard];
+        retiring.store(true, .seq_cst);
+        while (readers.load(.acquire) != 0) std.atomic.spinLoopHint();
         shared.drain_apps[shard] = [_]?*App{null} ** MAX_DRAIN_APPS;
+        for (&shared.drain_app_scan_slots[shard]) |*slot| slot.store(null, .release);
+        shared.drain_app_scan_count[shard].store(0, .release);
+        retiring.store(false, .release);
         shared.drain_apps_locks[shard].unlock();
     }
 }
@@ -593,6 +698,27 @@ pub fn initAdaptivePollWake() void {
 pub fn appIsAwake(app: *App) bool {
     if (!shared.g_adaptive_poll_wake.load(.acquire)) return false;
     return app.shm_pool.header.app_sleeping_count.load(.acquire) == 0;
+}
+
+pub fn appIsAwakeForShard(app: *App, shard_idx: usize) bool {
+    if (!shared.g_adaptive_poll_wake.load(.acquire)) return false;
+    const header = app.shm_pool.header;
+    const shard_count: usize = header.shard_count;
+    const worker_count: usize = app.worker_count;
+    if (worker_count == 0 or shard_count == 0 or worker_count > shard_count or
+        worker_count > zabi.shm_pool.ShmWakeFlags.MAX_SLEEP_WORKERS)
+    {
+        return appIsAwake(app);
+    }
+    const sub_ring = shard_idx % shard_count;
+    const target_worker = sub_ring % worker_count;
+    const bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(target_worker) orelse return appIsAwake(app);
+    return (header.flags.load(.seq_cst) & bit) == 0;
+}
+
+pub fn appDeliveryAwake(app: *App, shard_idx: usize, rx_efd: i32) bool {
+    if (app.rx_efd >= 0 and rx_efd == app.rx_efd) return appIsAwakeForShard(app, shard_idx);
+    return appIsAwake(app);
 }
 
 // drainEventFd 见 tx_schedule.zig。

@@ -76,7 +76,9 @@ pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trai
         std.log.err("AppRuntimeWorker execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
     };
 
-    self.processPendingFreePacketsBudgeted(self.cfg.reclaim_budget);
+    if (self.hasPendingReclaimWork()) {
+        self.processPendingFreePacketsBudgeted(self.cfg.reclaim_budget);
+    }
     if (self.tx_owner_commands.depth() != 0) {
         _ = self.drainTxOwnerCommands(self.cfg.tx_submit_budget) catch |err| {
             std.log.err("AppRuntimeWorker TX owner command drain failed queue={} err={}", .{ self.queue_id, err });
@@ -87,7 +89,7 @@ pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trai
         // pop/reclaim 路径；下一次 owner
         // 迭代仍会观察到本次检查之后发布的命令。
         if (queue_runtime.rxOwnerCommandDepth() != 0) {
-            _ = queue_runtime.drainRxOwnerCommands(self.worker_id, self.cfg.rx_route_budget) catch |err| {
+            _ = queue_runtime.drainRxOwnerCommands(self.worker_id, std.math.maxInt(usize)) catch |err| {
                 std.log.err("AppRuntimeWorker RX owner command drain failed queue={} err={}", .{ self.queue_id, err });
             };
         }

@@ -796,6 +796,13 @@ pub const AppRuntimeWorker = struct {
     const processPendingPhysicalRx = __worker_physical_rx.processPendingPhysicalRx;
     const destroyRetiredPhysicalRx = __worker_physical_rx.destroyRetiredPhysicalRx;
 
+    pub fn hasPendingReclaimWork(self: *AppRuntimeWorker) bool {
+        return !self.pending_frees.isEmpty() or
+            !self.pending_frees_overflow.isEmpty() or
+            !self.pending_physical_rx.isEmpty() or
+            !self.physicalRxOverflowEmpty();
+    }
+
     pub fn processPendingFreePackets(self: *AppRuntimeWorker) void {
         self.processPendingFreePacketsBudgeted(std.math.maxInt(usize));
     }
@@ -974,6 +981,7 @@ pub const AppRuntimeWorker = struct {
         }
         zcfg.tcp.enable_nagle = cfg.tcp_enable_nagle;
         zcfg.tcp.enable_delayed_ack = cfg.tcp_enable_delayed_ack;
+        zcfg.tcp.defer_pure_ack = cfg.tcp_defer_pure_ack;
         zcfg.tcp.max_retrans = cfg.tcp_max_retrans;
         zcfg.tcp.default_ctrl_window = cfg.tcp_default_ctrl_window;
         zcfg.tcp.max_rx_window_bytes = cfg.tcp_max_rx_window_bytes;

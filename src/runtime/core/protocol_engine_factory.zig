@@ -74,6 +74,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtim
     }
     zcfg.tcp.enable_nagle = cfg.tcp_enable_nagle;
     zcfg.tcp.enable_delayed_ack = cfg.tcp_enable_delayed_ack;
+    zcfg.tcp.defer_pure_ack = cfg.tcp_defer_pure_ack;
     zcfg.tcp.max_retrans = cfg.tcp_max_retrans;
     zcfg.tcp.default_ctrl_window = cfg.tcp_default_ctrl_window;
     zcfg.tcp.max_rx_window_bytes = cfg.tcp_max_rx_window_bytes;

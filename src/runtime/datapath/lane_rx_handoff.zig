@@ -465,7 +465,13 @@ pub fn drainRxOwnerCommands(self: *AppIoLane, owner_id: u64, budget: usize) !usi
         processed += try drainRxReclaimRequests(self, owner_id, &remaining);
     }
     if (stale_rejected != 0) {
-        std.log.debug("stale RX owner commands rejected queue={} owner={} count={}", .{ self.backend_queue_id, owner_id, stale_rejected });
+        const stale_sample = struct {
+            var logged: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+        };
+        const n = stale_sample.logged.fetchAdd(1, .monotonic);
+        if (n < 8) {
+            std.log.warn("stale RX owner commands rejected queue={} owner={} count={} pending={} cmd_depth={}", .{ self.backend_queue_id, owner_id, stale_rejected, pending_rx_count(self), self.rx_owner_commands.depth() });
+        }
     }
     return processed;
 }

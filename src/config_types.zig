@@ -494,6 +494,9 @@ pub const Config = struct {
     tcp_enable_sack: bool = true,
     tcp_enable_nagle: bool = false,
     tcp_enable_delayed_ack: bool = true,
+    /// 强化捎带确认：抑制"TX 环空即立即发独立纯 ACK"启发式（跨进程部署专用）。
+    /// 详见 zlink config.tcp.defer_pure_ack。env: ZLSTACK_TCP_DEFER_PURE_ACK。
+    tcp_defer_pure_ack: bool = false,
     tcp_max_retrans: u8 = 5,
     tcp_default_ctrl_window: u16 = 65535,
     /// TCP 最大接收窗口上限（字节），默认 1MB (1048576)，解耦于 max_rx_frames_per_conn

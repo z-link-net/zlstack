@@ -222,7 +222,7 @@ pub fn poll(timeout_ms: i32) !usize {
     // 让 NAPI 有机会被调度。
     //
     // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
-    // 活跃流量时（idle_count < 64）：每 256 次 poll yield 一次（低开销，高吞吐）
+    // 活跃流量时（idle_count < 64）：每 1024 次 poll yield 一次（低开销，高吞吐）
     // 空闲时（idle_count >= 64）：每 32 次 poll yield 一次（给 softirq 更多调度机会）
     // 这解决了压测冷却期 NAPI 饥饿导致的 AF_XDP stall，同时不影响活跃期吞吐。
     // 同时降低空闲期 CPU 使用率（yield 让出 CPU 给其他任务）。
@@ -241,7 +241,7 @@ pub fn poll(timeout_ms: i32) !usize {
                 tlr_idle.idle_count = 0;
             }
         }
-        const yield_mask: u32 = if (tlr_idle.idle_count >= 64) 31 else 255;
+        const yield_mask: u32 = if (tlr_idle.idle_count >= 64) 31 else 0x3ff;
         if ((main.current_ctx.?.poll_fd_calls & yield_mask) == 0) {
             _ = std.os.linux.sched_yield();
         }

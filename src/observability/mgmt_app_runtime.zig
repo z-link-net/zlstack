@@ -235,6 +235,7 @@ pub const AppResourceSnapshot = struct {
     tx_work_pending: bool,
     tx_write_index: u64,
     tx_read_index: u64,
+    rx_subring_count: usize,
     rx_subrings: [shm_pool_mod.MAX_SHM_SHARDS]RxSubringSnapshot,
 };
 
@@ -257,7 +258,8 @@ fn snapshotAppResourceLocked(apps: []*uds_app.App, pid: i32) ?AppResourceSnapsho
         app.conns_lock.unlock();
 
         var rx_subrings: [shm_pool_mod.MAX_SHM_SHARDS]RxSubringSnapshot = undefined;
-        for (&app.shm_pool.header.rx_sub_rings, 0..) |*ring, idx| {
+        const ring_count = @min(app.shm_pool.rx_sub_rings.len, shm_pool_mod.MAX_SHM_SHARDS);
+        for (app.shm_pool.rx_sub_rings[0..ring_count], 0..) |*ring, idx| {
             // 这些是独立的 acquire 加载，刻意不构成
             // 同步对，也不代表 App 侧处理已完成。
             rx_subrings[idx] = .{
@@ -277,6 +279,7 @@ fn snapshotAppResourceLocked(apps: []*uds_app.App, pid: i32) ?AppResourceSnapsho
             .tx_work_pending = if (app.drain_shard < uds_state.MAX_SHARDS) sched.flags.tx_work_pending[app.drain_shard].load(.acquire) else false,
             .tx_write_index = app.shm_pool.header.tx_write_index.load(.acquire),
             .tx_read_index = app.shm_pool.header.tx_read_index.load(.acquire),
+            .rx_subring_count = ring_count,
             .rx_subrings = rx_subrings,
         };
     }
@@ -296,7 +299,7 @@ pub fn writeAppResourceSnapshot(writer: anytype, pid: i32, snapshot: ?AppResourc
         }) catch {
             swallowed.note(.mgmt_io);
         };
-        for (value.rx_subrings, 0..) |ring, idx| {
+        for (value.rx_subrings[0..value.rx_subring_count], 0..) |ring, idx| {
             if (idx != 0) writer.writeAll(",") catch {
                 swallowed.note(.mgmt_io);
             };

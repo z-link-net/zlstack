@@ -73,6 +73,9 @@ pub const AppContext = struct {
 
     pub const DEFAULT_DEFERRED_BACKLOG_CAPACITY: usize = 16384;
     pub const SHARD_PENDING_DIRECT_SHM_CAP: usize = 64;
+    /// 每分片常驻的 Direct SHM RX buffer 缓存容量。跨 drain 调用复用，
+    /// 避免每次小批量物化都从全局 pool 分配/归还一批 buffer。
+    pub const SHARD_RX_BUF_CACHE_CAP: usize = 16;
 
     const ShardRxEvents = struct {
         queue: MpscQueue(?completion.Completion),
@@ -161,6 +164,8 @@ pub const AppContext = struct {
     direct_shm_tcp_batch_enabled: bool = true,
     shm_rx_batch_stats_enabled: bool = false,
     shm_rx_batch_stats: [zabi.shm_pool.MAX_SHM_SHARDS]ShmRxBatchStats = @splat(.{}),
+    rx_buf_cache: [zabi.shm_pool.MAX_SHM_SHARDS][SHARD_RX_BUF_CACHE_CAP]u32 = [_][SHARD_RX_BUF_CACHE_CAP]u32{[_]u32{0} ** SHARD_RX_BUF_CACHE_CAP} ** zabi.shm_pool.MAX_SHM_SHARDS,
+    rx_buf_cache_count: [zabi.shm_pool.MAX_SHM_SHARDS]usize = [_]usize{0} ** zabi.shm_pool.MAX_SHM_SHARDS,
 
     // 处理 worker 线程（每分片一个）
     worker_threads: []std.Thread = &.{},
@@ -461,6 +466,11 @@ pub const AppContext = struct {
             if (self.app_opaque) |ptr| {
                 const app: *App = @ptrCast(@alignCast(ptr));
                 self.releaseShardPendingDirectShm(idx, app);
+                if (!app.pool_closed) {
+                    self.releaseShardRxBufCache(idx, app);
+                } else if (idx < self.rx_buf_cache_count.len) {
+                    self.rx_buf_cache_count[idx] = 0;
+                }
             } else {
                 sr.pending_head = 0;
                 sr.pending_tail = 0;
@@ -751,6 +761,15 @@ pub const AppContext = struct {
         srx.pending_tail = (srx.pending_tail + 1) % SHARD_PENDING_DIRECT_SHM_CAP;
         srx.pending_count += 1;
         return .queued;
+    }
+
+    pub fn releaseShardRxBufCache(self: *AppContext, shard_index: usize, app: *App) void {
+        if (shard_index >= self.rx_buf_cache_count.len) return;
+        const count = @min(self.rx_buf_cache_count[shard_index], SHARD_RX_BUF_CACHE_CAP);
+        if (count > 0) {
+            app.shm_pool.releaseBufferBatch(self.rx_buf_cache[shard_index][0..count]);
+        }
+        self.rx_buf_cache_count[shard_index] = 0;
     }
 
     pub fn releaseShardPendingDirectShm(self: *AppContext, shard_index: usize, app: *App) void {
@@ -1105,7 +1124,7 @@ pub const AppContext = struct {
                                 if (push_res == .ok) {
                                     _ = self.path_delivery_committed.fetchAdd(1, .monotonic);
                                     const efd = app.runtimeRxEventFd(conn_id) orelse app.rx_efd;
-                                    if (efd != -1) {
+                                    if (efd != -1 and !uds_state.appDeliveryAwake(app, @as(usize, shard_index), efd)) {
                                         var val: u64 = 1;
                                         _ = std.os.linux.write(efd, @ptrCast(&val), @sizeOf(u64));
                                         _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
@@ -1265,9 +1284,9 @@ test "app_context: shard pending direct SHM counts lock contention separately an
     const lock_before = state_obs.counters.delivery_flush_lock_contended.load(.acquire);
 
     // 模拟另一生产者持有分片 push 自旋锁。
-    app.shm_pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    app.shm_pool.rx_sub_rings[0].push_lock.store(true, .release);
     try std.testing.expectEqual(@as(usize, 0), ctx.drainRuntimeRxEventsDirectShm(&app, 0, 8));
-    app.shm_pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+    app.shm_pool.rx_sub_rings[0].push_lock.store(false, .release);
 
     try std.testing.expectEqual(full_before, state_obs.counters.delivery_flush_shm_full.load(.acquire));
     try std.testing.expectEqual(lock_before + 1, state_obs.counters.delivery_flush_lock_contended.load(.acquire));
@@ -1312,4 +1331,35 @@ test "app_context: stopping or deinit releases shard pending direct SHM buffers"
     try std.testing.expectEqual(@as(usize, 0), ctx.drainRuntimeRxEvents(0, 8));
     try std.testing.expect(ctx.peekShardPendingDirectShm(0) == null);
     try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_idx].load(.acquire));
+}
+
+test "app_context: shard RX buffer cache releases on stopping" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 804, 1003, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 804, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+
+    const got = app.shm_pool.allocBufferBatch(ctx.rx_buf_cache[0][0..], false);
+    try std.testing.expect(got > 0);
+    ctx.rx_buf_cache_count[0] = got;
+    var cached: [AppContext.SHARD_RX_BUF_CACHE_CAP]u32 = undefined;
+    @memcpy(cached[0..got], ctx.rx_buf_cache[0][0..got]);
+
+    app.stopping.store(true, .release);
+    _ = ctx.drainRuntimeRxEvents(0, 8);
+    try std.testing.expectEqual(@as(usize, 0), ctx.rx_buf_cache_count[0]);
+    for (cached[0..got]) |buf_idx| {
+        try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_idx].load(.acquire));
+    }
 }

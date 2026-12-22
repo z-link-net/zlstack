@@ -199,7 +199,7 @@ fn flushAppDelivery(app: *App) void {
     // 若 >100ms 说明 RX→App 交付路径存在秒级排队延迟。
     const t_now = monotonicNowNs();
     var oldest_age: u64 = 0;
-    // B1：测量连续同 Sub-Ring（projectedShard % MAX_SHM_SHARDS）可批量占比，为「整批预发布
+    // B1：测量连续同 Sub-Ring（projectedShard % header.shard_count）可批量占比，为「整批预发布
     // 是否值得」提供容量侧数据。顺序危害（notify/ACK 早退重复回退已发布项）见 findings.md B1，
     // 故保留逐项 push；此统计折叠进既有全批次年龄循环，不新增遍历、不干扰 push 热路径。
     var ring_adjacent: u64 = 0;
@@ -209,7 +209,7 @@ fn flushAppDelivery(app: *App) void {
             const age = t_now -% item.enqueue_ns;
             if (age > oldest_age) oldest_age = age;
         }
-        const sub_ring = @as(usize, item.route.projectedShard()) % zabi.shm_pool.MAX_SHM_SHARDS;
+        const sub_ring = @as(usize, item.route.projectedShard()) % @max(@as(usize, 1), app.shm_pool.header.shard_count);
         if (sub_ring == prev_sub_ring) ring_adjacent += 1;
         prev_sub_ring = sub_ring;
     }
@@ -280,7 +280,7 @@ fn flushAppDelivery(app: *App) void {
             // write(eventfd)；其 epoll/drainRxRing 自行消费已 commit 的 desc。
             // 睡眠 app 必须写 eventfd（唤醒），否则会睡满退避超时。
             // 注意：ring 非空不能作为跳过条件：Worker 可能在还有积压时已入睡眠。
-            const skip_write = state.appIsAwake(app);
+            const skip_write = state.appDeliveryAwake(app, @as(usize, shard_idx), item.rx_efd);
             if (skip_write) {
                 _ = state_obs.counters.delivery_efd_skipped.fetchAdd(1, .monotonic);
                 notifiedEfdMark(&notified_efds, item.rx_efd);

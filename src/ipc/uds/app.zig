@@ -147,6 +147,8 @@ pub const App = struct {
     /// 替代旧的"所有 app 都由 shard 0 独占 drain"架构单点；
     /// 多 app 时 TX drain 负载按 shard 分布，单 app 时保持 shard 0 语义。
     drain_shard: u16 = 0,
+    /// 注册时协商的 App worker 数（用于 per-worker sleeping 位图映射）。
+    worker_count: u32 = 1,
     /// 交接协议使用的旧式客户端提供 PID。
     pid: i32,
     /// 注册时内核报告的 PID。这标识 socket 对端，

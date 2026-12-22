@@ -152,11 +152,16 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             // busy→sleep 切换窗口内丢失唤醒（见 state.zig shard_sleeping）。
             // 覆盖跨 shard TX dispatch（全部 shard）与 app SHM TX
             // （按 app.drain_shard 分布，每个 shard 检查自己的标志）。
+            const app_pending = if (shard_idx_u < uds_state.MAX_SHARDS)
+                uds_state.prepareDrainShardSleep(shard_idx_u)
+            else
+                false;
             if (sched.flags.tx_dispatch_has_work[shard_idx_u].load(.seq_cst) or
                 sched.flags.tx_work_pending[shard_idx_u].load(.seq_cst) or
-                shard.app_lent_mailbox.depth() != 0)
+                shard.app_lent_mailbox.depth() != 0 or app_pending)
             {
                 uds_state.setShardSleeping(shard_idx_u, false);
+                if (shard_idx_u < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard_idx_u);
                 effective_timeout = 0;
             }
         }
@@ -166,12 +171,20 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
                 af_xdp.setBlockingExtraFd(txd.tables.tx_dispatches[shard_idx_u].ready_efd);
             }
         }
-        const work = try rt.driveQueueLocalShard(worker_id, effective_timeout);
+        const work = rt.driveQueueLocalShard(worker_id, effective_timeout) catch |err| {
+            if (effective_timeout > 0) {
+                if (config_access.get().backend == .af_xdp) af_xdp.setBlockingExtraFd(-1);
+                uds_state.setShardSleeping(shard_idx_u, false);
+                if (shard_idx_u < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard_idx_u);
+            }
+            return err;
+        };
         if (effective_timeout > 0) {
             if (config_access.get().backend == .af_xdp) {
                 af_xdp.setBlockingExtraFd(-1);
             }
             uds_state.setShardSleeping(shard_idx_u, false);
+            if (shard_idx_u < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard_idx_u);
         }
 
         if (work > 0) {
@@ -256,10 +269,15 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         if (config_access.get().backend != .af_xdp and effective_timeout > @as(i32, @intCast(config_access.get().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
         if (effective_timeout > 0) {
             uds_state.setShardSleeping(shard.shard_idx, true);
+            const app_pending = if (shard.shard_idx < uds_state.MAX_SHARDS)
+                uds_state.prepareDrainShardSleep(shard.shard_idx)
+            else
+                false;
             if (shard.shard_idx < uds_state.MAX_SHARDS and
-                (sched.flags.tx_work_pending[shard.shard_idx].load(.seq_cst) or sched.flags.tx_dispatch_has_work[shard.shard_idx].load(.seq_cst)))
+                (app_pending or sched.flags.tx_work_pending[shard.shard_idx].load(.seq_cst) or sched.flags.tx_dispatch_has_work[shard.shard_idx].load(.seq_cst)))
             {
                 uds_state.setShardSleeping(shard.shard_idx, false);
+                uds_state.clearDrainShardSleep(shard.shard_idx);
                 effective_timeout = 0;
             }
         }
@@ -271,13 +289,19 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         }
         _ = shard.driveCompletions(rt.backend, effective_timeout) catch |err| {
             if (config_access.get().backend == .af_xdp and effective_timeout > 0) af_xdp.setBlockingExtraFd(-1);
-            if (effective_timeout > 0) uds_state.setShardSleeping(shard.shard_idx, false);
+            if (effective_timeout > 0) {
+                uds_state.setShardSleeping(shard.shard_idx, false);
+                if (shard.shard_idx < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard.shard_idx);
+            }
             return err;
         };
         if (config_access.get().backend == .af_xdp and effective_timeout > 0) {
             af_xdp.setBlockingExtraFd(-1);
         }
-        if (effective_timeout > 0) uds_state.setShardSleeping(shard.shard_idx, false);
+        if (effective_timeout > 0) {
+            uds_state.setShardSleeping(shard.shard_idx, false);
+            if (shard.shard_idx < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard.shard_idx);
+        }
     } else {
         if (timeout_ms > 0) {
             _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = @as(i64, timeout_ms) * 1_000_000 }, null);

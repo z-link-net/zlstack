@@ -70,17 +70,28 @@ fn newPoolSuffix(app_id: u32, buf: []u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "zlstack_shm_pool_{d}_{x:0>16}{x:0>16}", .{ app_id, first, second });
 }
 
+/// 计算池需要分配的子环表长度：>= max(app_shard_count, worker_count) 的 2 的幂，
+/// 上限由 ABI MAX_SHM_SHARDS 约束。App shard i 始终独占 sub-ring i。
+fn poolShardRingCount(app_shard_count: u16, worker_count: u32) !usize {
+    if (app_shard_count == 0 or app_shard_count > shm_pool.MAX_SHM_SHARDS) return error.InvalidShardCount;
+    const workers: usize = @min(@as(usize, worker_count), shm_pool.MAX_SHM_SHARDS);
+    const active: usize = @max(@as(usize, app_shard_count), workers);
+    var count: usize = 1;
+    while (count < active) count <<= 1;
+    return count;
+}
+
 /// 创建独占 app pool；hugetlbfs 不可用时回退到 tmpfs。
-fn openAppShmPool(app_id: u32, control_capacity: u32, control_version: u32) !shm_pool.ShmPool {
+fn openAppShmPool(app_id: u32, control_capacity: u32, control_version: u32, shard_count: usize) !shm_pool.ShmPool {
     var suffix_buf: [80]u8 = undefined;
     const suffix = try newPoolSuffix(app_id, &suffix_buf);
     var path_buf: [128]u8 = undefined;
     var path = try std.fmt.bufPrint(&path_buf, os_paths.dev_hugepages_fmt, .{suffix});
-    return shm_pool.ShmPool.createExclusiveWithControlCapacity(path, 65536, 2048, 65536, control_capacity, control_version) catch |err| blk: {
+    return shm_pool.ShmPool.createExclusiveWithControlCapacityAndShards(path, 65536, 2048, 65536, control_capacity, control_version, shard_count) catch |err| blk: {
         if (err == error.AlreadyExists) return err;
         std.log.warn("Hugetlbfs mount not accessible: {any}. Falling back to /dev/shm.", .{err});
         path = try std.fmt.bufPrint(&path_buf, os_paths.dev_shm_fmt, .{suffix});
-        break :blk try shm_pool.ShmPool.createExclusiveWithControlCapacity(path, 65536, 2048, 65536, control_capacity, control_version);
+        break :blk try shm_pool.ShmPool.createExclusiveWithControlCapacityAndShards(path, 65536, 2048, 65536, control_capacity, control_version, shard_count);
     };
 }
 
@@ -167,12 +178,14 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     const max_apps: u32 = @max(@as(u32, cfg_global.max_apps), 1);
     const drain_shard = App.computeDrainShard(app_id, io_worker_count);
     const negotiated = negotiateControlRing(req);
-    var pool = try openAppShmPool(app_id, negotiated.cap, negotiated.ver);
+    const shard_count = try poolShardRingCount(cfg_global.app_shard_count, req.worker_count);
+    var pool = try openAppShmPool(app_id, negotiated.cap, negotiated.ver, shard_count);
     var pool_in_app = false;
     errdefer if (!pool_in_app) {
         pool.unlink();
         pool.close();
     };
+    _ = pool.header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.DAEMON_WAKE_AWARE, .seq_cst);
 
     // 配置 Direct UMEM Chunk Lending 借出区（几何发布与空闲栈预填充，见 configureAppLendRing）。
     configureAppLendRing(&pool);
@@ -229,6 +242,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .uds_worker_id = uds_worker_id,
         .client_worker_id = client_worker_id,
         .drain_shard = drain_shard,
+        .worker_count = @max(req.worker_count, 1),
         .pid = req.pid,
         .peer_pid = util.peerPid(fd),
         .pidfd = client_pidfd,
@@ -271,6 +285,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // 调用方持有；在所有私有资源构造留在锁外时，
     // 保持最后这段短小代码原子。
     try publishApp(app, fd, &publication);
+    state.syncDrainAppSleeping(app);
     return app;
 }
 
@@ -315,12 +330,13 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         return err;
     };
     state.markTxEpollRegistryDirty();
-    std.log.warn("App app_id={} pid={} registered, runtime_slot={} generation={} pool_size={} MB control_ring abi=v{} cap={} caps=0x{x}", .{
+    std.log.warn("App app_id={} pid={} registered, runtime_slot={} generation={} pool_size={} MB shards={} control_ring abi=v{} cap={} caps=0x{x}", .{
         app.app_id,
         req.pid,
         app.app_runtime_handle.?.slot,
         app.app_runtime_handle.?.generation,
         app.shm_pool.header.pool_size / (1024 * 1024),
+        app.shm_pool.header.shard_count,
         ctrl_ver,
         ctrl_cap,
         ctrl_caps,

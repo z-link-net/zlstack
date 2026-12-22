@@ -634,6 +634,7 @@ fn applyTomlZlink(cfg: *Config, z: anytype) void {
     if (z.tcp_enable_sack) |v| cfg.tcp_enable_sack = v;
     if (z.tcp_enable_nagle) |v| cfg.tcp_enable_nagle = v;
     if (z.tcp_enable_delayed_ack) |v| cfg.tcp_enable_delayed_ack = v;
+    if (z.tcp_defer_pure_ack) |v| cfg.tcp_defer_pure_ack = v;
     if (z.tcp_max_retrans) |v| cfg.tcp_max_retrans = v;
     if (z.tcp_default_ctrl_window) |v| cfg.tcp_default_ctrl_window = v;
     if (z.tcp_max_rx_window_bytes) |v| cfg.tcp_max_rx_window_bytes = v;
@@ -788,6 +789,10 @@ fn applyTestEnvOverrides(cfg: *Config) void {
         if (std.ascii.eqlIgnoreCase(v, "fast_slots")) cfg.ooo_mode = .fast_slots;
         if (std.ascii.eqlIgnoreCase(v, "bitmap_segmented")) cfg.ooo_mode = .bitmap_segmented;
     }
+    // 跨进程部署的强化捎带确认开关。生产路径由 applyEnvFieldOverrides 的通用
+    // 字段循环自动覆盖；但测试构建下 load() 会提前返回、只走本白名单，
+    // 因此必须在此显式登记，否则单测无法覆盖 env 优先级。
+    if (getEnv("ZLSTACK_TCP_DEFER_PURE_ACK")) |v| cfg.tcp_defer_pure_ack = parseBool(v, cfg.tcp_defer_pure_ack);
     return;
 }
 

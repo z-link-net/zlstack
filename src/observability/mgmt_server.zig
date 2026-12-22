@@ -1184,10 +1184,12 @@ test "writeFdWatermark: 输出契约键与分级" {
 test "mgmt_server: app-resource-json snapshots PID under app-list then connection lock" {
     const shm_pool = @import("zlstack_abi").shm_pool;
     var header: shm_pool.ShmPoolHeader = undefined;
+    header.shard_count = 4;
     header.sub_ring_capacity = 8;
     header.tx_write_index = .init(12);
     header.tx_read_index = .init(10);
-    for (&header.rx_sub_rings, 0..) |*ring, idx| {
+    var subrings = std.mem.zeroes([4]shm_pool.ShmSubRing);
+    for (&subrings, 0..) |*ring, idx| {
         ring.write_index = .init(if (idx == 0) 5 else if (idx == 1) 9 else 0);
         ring.read_index = .init(if (idx == 0) 2 else if (idx == 1) 4 else 0);
         ring.drain_lock = .init(false);
@@ -1196,6 +1198,8 @@ test "mgmt_server: app-resource-json snapshots PID under app-list then connectio
 
     var pool: shm_pool.ShmPool = undefined;
     pool.header = &header;
+    pool.rx_sub_rings = &subrings;
+    pool.udp_rx_sub_rings = &subrings;
     pool.sub_ring_capacity = header.sub_ring_capacity;
     pool.sub_ring_mask = header.sub_ring_capacity - 1;
     var app: uds_app.App = undefined;

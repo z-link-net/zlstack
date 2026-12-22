@@ -294,29 +294,54 @@ pub const AppStackManager = struct {
     fn appWorkerLoop(ctx: *AppContext, shard_id: u16, shard_index: u16) void {
         const cfg = &ctx.stack_runtime.cfg;
         if (cfg.af_xdp_pin_cores) {
-            const base_cpu: u32 = if (std.c.getenv("ZLSTACK_SHARD_CPU_BASE")) |v| blk: {
-                const span = std.mem.span(v);
-                break :blk std.fmt.parseInt(u32, span, 10) catch 4;
-            } else blk: {
-                const io_base: u32 = if (std.c.getenv("ZLSTACK_IO_CPU_BASE")) |v|
-                    (std.fmt.parseInt(u32, std.mem.span(v), 10) catch 1)
-                else
-                    1;
-                const queue_count: u32 = if (cfg.af_xdp_queue_count > 0) cfg.af_xdp_queue_count else 4;
-                break :blk io_base + queue_count;
-            };
-            const raw_target = base_cpu + shard_index;
-            // 确保 Daemon/Shard 线程严格约束在 NUMA Node 0 (CPU 0-7)，绝不侵入 WebWorker 专用的 CPU 8-15。
-            // 4 个 shard 时优先使用 CPU5/6/7/0，避免 shard2/3 同时挤在 CPU7；若 daemon
-            // 的 taskset/cpuset 未放开 CPU0，则回退到旧的 CPU7 共享映射。
-            // base_cpu >= 8 表示显式把 shard 放到 NUMA1（CPU8-15）；否则默认
-            // base_cpu=5 的 4 shard 映射为 5/6/7/0（NUMA0，CPU0 需 taskset 放行）。
-            var target_core = if (raw_target >= 8 and base_cpu < 8)
-                (raw_target - 8)
-            else if (raw_target >= 16)
-                (raw_target % 16)
+            const explicit_base = std.c.getenv("ZLSTACK_SHARD_CPU_BASE");
+            const io_base: u32 = if (std.c.getenv("ZLSTACK_IO_CPU_BASE")) |v|
+                (std.fmt.parseInt(u32, std.mem.span(v), 10) catch 1)
             else
-                raw_target;
+                1;
+            const queue_count: u32 = if (cfg.af_xdp_queue_count > 0) cfg.af_xdp_queue_count else 4;
+            const io_end = io_base +| queue_count;
+            // 确保 Daemon/Shard 线程严格约束在 NUMA Node 0 (CPU 0-7)，绝不侵入 WebWorker 专用的 CPU 8-15。
+            // 默认把 App shard 绑定到 NUMA0 上 **未被 IO worker 占用** 的核心环：
+            //   io_base=1, queue_count=4 -> 5,6,7,0（4 shard 各占一核；
+            //   8 shard 按同环回绕共享 4 核，避免与忙轮询的 IO worker 抢同核导致
+            //   app shard 得不到调度、RxHandoffLedger 塞满与 QUIC 超时）。
+            // 显式 ZLSTACK_SHARD_CPU_BASE 仍保留旧 raw_target 语义。
+            var target_core: u32 = 0;
+            if (explicit_base) |v| {
+                const base_cpu = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4;
+                const raw_target = base_cpu + shard_index;
+                target_core = if (raw_target >= 8 and base_cpu < 8)
+                    (raw_target - 8)
+                else if (raw_target >= 16)
+                    (raw_target % 16)
+                else
+                    raw_target;
+            } else if (io_base < 8 and queue_count > 0) {
+                var avail: [8]u32 = undefined;
+                var avail_count: usize = 0;
+                const lower: u32 = @min(io_base, 8);
+                const upper: u32 = @min(io_end, 8);
+                for (0..8) |offset| {
+                    const core: u32 = @intCast((upper + offset) % 8);
+                    if (core >= lower and core < upper) continue;
+                    avail[avail_count] = core;
+                    avail_count += 1;
+                }
+                if (avail_count > 0) {
+                    target_core = avail[shard_index % avail_count];
+                } else {
+                    target_core = 4 + (shard_index % 4);
+                }
+            } else {
+                const raw_target = io_end + shard_index;
+                target_core = if (raw_target >= 8 and io_end < 8)
+                    (raw_target - 8)
+                else if (raw_target >= 16)
+                    (raw_target % 16)
+                else
+                    raw_target;
+            }
             @import("../../common/util.zig").pinThreadToCore(target_core) catch {
                 target_core = 4 + (shard_index % 4);
                 @import("../../common/util.zig").pinThreadToCore(target_core) catch {

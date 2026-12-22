@@ -206,7 +206,10 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
     if (shard.queue_runtime) |queue_runtime| {
         if (queue_runtime.rxOwnerCommandDepth() != 0) {
-            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, self.config.rx_route_budget) catch |err| {
+            // 必须把已入队的源 owner 命令尽量排空：单次 RX ingest 可能产生
+            // protocol_ingest_budget（自适应上限 2048）条 commit，固定 256
+            // 预算会让待处理账本累积至 8192 满载并开始丢包（高频队列先暴露）。
+            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, std.math.maxInt(usize)) catch |err| {
                 std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
                 return 0;
             };
@@ -275,7 +278,7 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
         const runtime_entry = self.runningRuntimeEntry(shard.runtime_context.runtime_id) orelse continue;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
         if (shard.queue_runtime) |queue_runtime| {
-            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, self.config.rx_route_budget) catch |err| {
+            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, std.math.maxInt(usize)) catch |err| {
                 std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
                 continue;
             };

@@ -16,8 +16,13 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
     var wake_app_rx = false;
     var custom_efds: [16]i32 = undefined;
     var custom_efds_len: usize = 0;
-    var local_buf_cache: [16]u32 = undefined;
-    var local_buf_count: usize = 0;
+    var fallback_buf_cache: [AppContext.SHARD_RX_BUF_CACHE_CAP]u32 = undefined;
+    const cache_slot_valid = shard_index < self.rx_buf_cache.len;
+    const local_buf_cache: []u32 = if (cache_slot_valid)
+        self.rx_buf_cache[shard_index][0..]
+    else
+        fallback_buf_cache[0..];
+    var local_buf_count: usize = if (cache_slot_valid) self.rx_buf_cache_count[shard_index] else 0;
 
     const allocBuf = struct {
         fn get(pool: *zabi.shm_pool.ShmPool, cache: []u32, count: *usize) ?u32 {
@@ -98,21 +103,27 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
     };
 
     defer {
-        if (local_buf_count > 0) {
+        if (cache_slot_valid) {
+            self.rx_buf_cache_count[shard_index] = local_buf_count;
+        } else if (local_buf_count > 0) {
             app.shm_pool.releaseBufferBatch(local_buf_cache[0..local_buf_count]);
         }
-        if (wake_app_rx and app.rx_efd != -1) {
-            if (!uds_state.appIsAwake(app)) {
-                var val: u64 = 1;
-                _ = std.os.linux.write(app.rx_efd, @ptrCast(&val), @sizeOf(u64));
-                _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
-            }
+        // need_wakeup 闭环：目标 worker/共享环睡眠时才需要 eventfd 唤醒；
+        // 全部忙轮询时跳过所有 rx eventfd 写，由 App 侧自行排空 SHM 环。
+        if (wake_app_rx and app.rx_efd != -1 and
+            !uds_state.appIsAwakeForShard(app, shard_index))
+        {
+            var val: u64 = 1;
+            _ = std.os.linux.write(app.rx_efd, @ptrCast(&val), @sizeOf(u64));
+            _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
         }
-        for (custom_efds[0..custom_efds_len]) |efd| {
-            if (efd != -1 and efd != app.rx_efd) {
-                var val: u64 = 1;
-                _ = std.os.linux.write(efd, @ptrCast(&val), @sizeOf(u64));
-                _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
+        if (custom_efds_len > 0 and !uds_state.appIsAwake(app)) {
+            for (custom_efds[0..custom_efds_len]) |efd| {
+                if (efd != -1 and efd != app.rx_efd) {
+                    var val: u64 = 1;
+                    _ = std.os.linux.write(efd, @ptrCast(&val), @sizeOf(u64));
+                    _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
+                }
             }
         }
     }
@@ -125,7 +136,10 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
             self.popShardPendingDirectShm(shard_index);
             _ = self.path_delivery_committed.fetchAdd(1, .monotonic);
             AppContext.noteDirectShmWakeTarget(app, pending_desc.conn_id, &wake_app_rx, &custom_efds, &custom_efds_len);
-            if (pending_desc.flags != 0) {
+            const terminal_mask = zabi.ipc.ShmDescriptor.FLAG_FIN |
+                zabi.ipc.ShmDescriptor.FLAG_RST |
+                zabi.ipc.ShmDescriptor.FLAG_ERR;
+            if (pending_desc.flags & terminal_mask != 0) {
                 self.finalizeTerminalDescriptor(pending_desc.conn_id);
             }
             processed += 1;
@@ -149,23 +163,23 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
             var udp_batch_len: usize = 0;
 
             while (true) {
-                const buf_idx = allocBuf.get(&app.shm_pool, &local_buf_cache, &local_buf_count) orelse {
-                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {}
+                const buf_idx = allocBuf.get(&app.shm_pool, local_buf_cache, &local_buf_count) orelse {
+                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {}
                     _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                     _ = self.pushShardRxEvent(shard_index, event);
                     return processed;
                 };
 
                 const dst = app.shm_pool.getBufferSlice(buf_idx) orelse {
-                    allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
-                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {}
+                    allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
+                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {}
                     _ = self.pushShardRxEvent(shard_index, event);
                     return processed;
                 };
 
                 const meta = self.stack_runtime.shardRecvUdpCopyForPendingEvent(shard_index, conn_id, dst) catch |err| {
-                    allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
-                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
+                    allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
+                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
                         _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                         _ = self.pushShardRxEvent(shard_index, event);
                         return processed;
@@ -184,8 +198,8 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 };
 
                 if (meta.bytes_copied == 0) {
-                    allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
-                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
+                    allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
+                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
                         _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                         _ = self.pushShardRxEvent(shard_index, event);
                         return processed;
@@ -209,7 +223,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 udp_batch_len += 1;
 
                 if (udp_batch_len == udp_batch.len) {
-                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
+                    if (!flushUdpBatch.run(self, app, shard_index, conn_id, &udp_batch, &udp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
                         _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                         _ = self.pushShardRxEvent(shard_index, event);
                         return processed;
@@ -278,23 +292,23 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
         var tcp_batch: [16]zabi.ipc.ShmDescriptor = undefined;
         var tcp_batch_len: usize = 0;
         while (true) {
-            const buf_idx = allocBuf.get(&app.shm_pool, &local_buf_cache, &local_buf_count) orelse {
-                _ = flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len);
+            const buf_idx = allocBuf.get(&app.shm_pool, local_buf_cache, &local_buf_count) orelse {
+                _ = flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len);
                 _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                 _ = self.pushShardRxEvent(shard_index, event);
                 return processed;
             };
 
             const dst = app.shm_pool.getBufferSlice(buf_idx) orelse {
-                allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
-                _ = flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len);
+                allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
+                _ = flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len);
                 _ = self.pushShardRxEvent(shard_index, event);
                 return processed;
             };
 
             const n = self.stack_runtime.shardRecvCopyForPendingEvent(shard_index, conn_id, dst) catch |err| {
-                allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
-                if (!flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
+                allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
+                if (!flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
                     _ = self.pushShardRxEvent(shard_index, event);
                     return processed;
                 }
@@ -334,7 +348,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
 
             packets_consumed += 1;
             if (n == 0) {
-                allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
+                allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
                 continue;
             }
             tcp_processed += 1;
@@ -353,7 +367,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 tcp_batch[tcp_batch_len] = desc;
                 tcp_batch_len += 1;
                 if (tcp_batch_len == tcp_batch.len) {
-                    if (!flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, &local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
+                    if (!flushTcpBatch.run(self, app, shard_index, &tcp_batch, &tcp_batch_len, local_buf_cache, &local_buf_count, &wake_app_rx, &custom_efds, &custom_efds_len)) {
                         _ = self.pushShardRxEvent(shard_index, event);
                         return processed;
                     }
@@ -367,7 +381,7 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
                 } else {
                     AppContext.recordDirectShmPushFailure(push_res);
                     if (!self.pushShardPendingDirectShm(shard_index, desc)) {
-                        allocBuf.put(&app.shm_pool, &local_buf_cache, &local_buf_count, buf_idx);
+                        allocBuf.put(&app.shm_pool, local_buf_cache, &local_buf_count, buf_idx);
                     }
                     _ = self.pushShardRxEvent(shard_index, event);
                     return processed;
@@ -391,6 +405,11 @@ pub fn drainRuntimeRxEvents(self: *AppContext, shard_index: usize, budget: usize
             return self.drainRuntimeRxEventsDirectShm(app, shard_index, budget);
         }
         self.releaseShardPendingDirectShm(shard_index, app);
+        if (!app.pool_closed) {
+            self.releaseShardRxBufCache(shard_index, app);
+        } else if (shard_index < self.rx_buf_cache_count.len) {
+            self.rx_buf_cache_count[shard_index] = 0;
+        }
     }
     var processed: usize = 0;
     var wake_pending = false;

@@ -62,10 +62,10 @@ daemon 周期性把同一份渲染结果写入 `{proc_path}/<name>`。2026-12-06
 ```text
 schema=zlstack.contract-proc/v1
 abi_version=0.1.0
-pool_layout_version=5
+pool_layout_version=6
 mgmt_version=1
 shm_control_version=1
-layout_hash=7002059228566075174
+layout_hash=15488981634538804591
 app_ipc_path=/var/run/zlstack.sock
 mgmt_path=/var/run/zlstack-mgmt.sock
 proc_path=/var/run/zlstack/

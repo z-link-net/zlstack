@@ -588,12 +588,14 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         };
         if (now_ns -| detach_diag.last_ns >= std.time.ns_per_s) {
             detach_diag.last_ns = now_ns;
-            std.log.warn("DETACH_DIAG queue={} shard={} err={s} buffer_id={} lease_id={}", .{
+            std.log.warn("DETACH_DIAG queue={} shard={} err={s} buffer_id={} lease_id={} pending={} cmd_depth={}", .{
                 self.queue_id,
                 target_shard,
                 @errorName(err),
                 item.descriptor.buffer_id,
                 item.descriptor.lease_id,
+                source.pending_rx_count(),
+                source.rxOwnerCommandDepth(),
             });
         }
         if (spsc_reservation) |reservation| {

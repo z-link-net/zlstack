@@ -251,7 +251,7 @@ pub fn tryDirectDelivery(app: *App, conn: *conn_mod.Conn, item: DeliveryItem) bo
     // 已 commit 的 desc，此处跳过 write(eventfd) 内核调用。
     // 睡眠 app 必须写 eventfd（唤醒），否则会睡满退避超时。
     // 注意：ring 非空不能作为跳过条件：Worker 可能在还有积压时已入睡眠。
-    if (state.appIsAwake(app)) {
+    if (state.appDeliveryAwake(app, @as(usize, shard_idx), item.rx_efd)) {
         _ = state_obs.counters.delivery_efd_skipped.fetchAdd(1, .monotonic);
         conn.markQueuedWakeDelivered();
         _ = state_obs.counters.direct_delivery_success.fetchAdd(1, .monotonic);
@@ -348,7 +348,8 @@ pub fn drainRetainedApps(
             // retainProducer 成功意味着 stopping=false，无需重复检查
             // force_scan=true 时 drainTxTrafficForApp 绕过 schedule 检查，
             // 直接检查 SHM TX ring，修复连接关闭后 TX eventfd 失效导致的 drain stall。
-            tx_drain_mod.drainTxTrafficForApp(app, force_scan, cfg);
+            const app_force = force_scan or state.appHasTxPending(app);
+            tx_drain_mod.drainTxTrafficForApp(app, app_force, cfg);
             any_dispatch = true;
         }
         if (do_sample) {
@@ -892,6 +893,7 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     // app 向 SHM TX ring 写入一条 TX descriptor（目标 shard 0）
     const conn_id = zabi.Handle.encode(.conn, 1, 0);
     try std.testing.expect(pool.txPush(.{ .conn_id = conn_id, .buf_index = 1, .offset = 0, .len = 10, .flags = 0 }));
+    _ = pool.header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
     // 生产路径：noteAppTxReady 创建 schedule 条目并设置 drain shard 唤醒标志
     state.noteAppTxReady(&app);
     try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
@@ -908,4 +910,36 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     const head = state.appPendingTxHead(&app) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(conn_id, head.desc.conn_id);
     try std.testing.expectEqual(@as(u16, 0), zabi.Handle.decodeShard(head.desc.conn_id));
+
+    const saved_adaptive = state.shared.g_adaptive_poll_wake.swap(true, .acq_rel);
+    defer state.shared.g_adaptive_poll_wake.store(saved_adaptive, .release);
+    app.worker_count = 2;
+    _ = pool.header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK, .seq_cst);
+    try std.testing.expect(state.appIsAwakeForShard(&app, 0));
+    const worker_bit_0 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(0).?;
+    _ = pool.header.flags.fetchOr(worker_bit_0, .seq_cst);
+    try std.testing.expect(!state.appIsAwakeForShard(&app, 0));
+    try std.testing.expect(state.appIsAwakeForShard(&app, 1));
+    try std.testing.expect(!state.appIsAwakeForShard(&app, 2));
+
+    try std.testing.expect((pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0);
+    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(state.drainShardHasPendingTx(1));
+    var sampled_drain = false;
+    for (0..16) |_| {
+        if (tx_drain_mod.drainTxTraffic(1, cfg_injection.get())) {
+            sampled_drain = true;
+            break;
+        }
+    }
+    try std.testing.expect(sampled_drain);
+    try std.testing.expect(state.prepareDrainShardSleep(1));
+    try std.testing.expect((pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING) != 0);
+    state.clearDrainShardSleep(1);
+    try std.testing.expect((pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING) == 0);
+    _ = pool.header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+    try std.testing.expect(!state.drainShardHasPendingTx(1));
+    try std.testing.expect(!state.prepareDrainShardSleep(1));
+    try std.testing.expect((pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.DAEMON_SLEEPING) != 0);
+    state.clearDrainShardSleep(1);
 }
