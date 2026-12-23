@@ -232,6 +232,9 @@ pub const App = struct {
     producer_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pool_closed: bool = false,
+    /// Stage1 LENT 异步完成通道状态(仅 AF_XDP + lent_async_tx 且注册期分配
+    /// 成功时非 null;分配失败保持 null 并自动退化同步路径)。
+    lent_async: ?*@import("../../runtime/app/lent_async_lane.zig").LentAsyncState = null,
 
     pub fn appGeneration(self: *const App) u16 {
         if (self.app_runtime_handle) |h| return @truncate(h.generation);
@@ -682,6 +685,15 @@ pub const App = struct {
         }
         _ = self.drainTxRetryBuffers();
         _ = self.closePool();
+        if (self.lent_async) |la| {
+            // 全部在途 slot 已收割才释放池与 done 队列;残留(执行器仍可能
+            // 迟发 push)时刻意保留内存,由 chunk quarantine 兜底回收。
+            if (la.pending == 0) {
+                la.deinit(std.heap.c_allocator);
+                std.heap.c_allocator.destroy(la);
+                self.lent_async = null;
+            }
+        }
         self.delivery_queue.deinit(std.heap.c_allocator);
         self.conns.deinit(std.heap.c_allocator);
         self.conn_indices.deinit(std.heap.c_allocator);

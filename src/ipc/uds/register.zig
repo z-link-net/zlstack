@@ -264,6 +264,19 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     pool_in_app = true;
     delivery_queue_in_app = true;
 
+    // Stage1:LENT 异步完成通道仅在 AF_XDP 后端且配置开启时创建;
+    // 分配失败保持 null,数据面自动退化到同步路径(fail-soft,不阻断注册)。
+    const cfg_now = cfg_injection.get();
+    if (cfg_now.lent_async_tx and cfg_now.backend == .af_xdp) {
+        if (std.heap.c_allocator.create(@import("../../runtime/app/lent_async_lane.zig").LentAsyncState)) |la| {
+            la.* = .{};
+            if (la.init(std.heap.c_allocator)) {
+                app.lent_async = la;
+                std.log.warn("Stage1 async TX lane enabled app_id={}", .{app_id});
+            } else |_| std.heap.c_allocator.destroy(la);
+        } else |_| {}
+    }
+
     // runtime 创建是注册的一部分，但不启动 IoPlane。
     // manager 拥有完整的 slot+generation 预留，工厂
     // 执行 Engine/RuntimeContext/SessionTable/worker 构造。

@@ -17,6 +17,7 @@ const tx_envelope = @import("../../io/tx_envelope.zig");
 const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const zlink = @import("zlink");
 const execution_paths = @import("../../observability/execution_path_counters.zig");
+const uds_obs = @import("../../ipc/uds/state_observability.zig");
 const app_shard_mod = @import("app_shard.zig");
 const __app_runtime_shard = @import("app_runtime_shard.zig");
 const __app_runtime_spsc = @import("app_runtime_spsc.zig");
@@ -122,8 +123,10 @@ pub const AppRuntime = struct {
             packet.completion_cb == queue_runtime.physicalRxCallbackRegistrationMarker)
         {
             _ = self.rx_adoptions.fetchAdd(1, .monotonic);
+            _ = uds_obs.counters.rx_adopted_total.fetchAdd(1, .monotonic);
             return .{ .cargo = packet, .adopted = true };
         }
+        _ = uds_obs.counters.rx_clone_total.fetchAdd(1, .monotonic);
         const copy_len = packet.data_len;
         if (packet.data_off > packet.buf_len or copy_len > packet.buf_len - packet.data_off)
             return error.InvalidLease;
@@ -397,6 +400,7 @@ pub const AppRuntime = struct {
     // Task 拆分：typed RX drain 移至 app_runtime_rx_drain.zig（纯搬移）。
     pub const drainTypedRx = __app_runtime_rx_drain.drainTypedRx;
     pub const shardDrainTypedRx = __app_runtime_rx_drain.shardDrainTypedRx;
+    pub const shardHasTypedRxPending = __app_runtime_rx_drain.shardHasTypedRxPending;
     const shardDrainTypedRxSpsc = __app_runtime_rx_drain.shardDrainTypedRxSpsc;
 
     /// 同址 owner 循环入口。Router 决策与源绑定
@@ -687,9 +691,15 @@ pub const AppRuntime = struct {
         return self.shardProtocolEventPressure(0, high_watermark);
     }
 
+    /// 分片 Engine 事件队列深度(单次读取,供调用方一次比较多个水位)。
+    pub inline fn shardProtocolEventDepth(self: *const AppRuntime, shard_index: usize) usize {
+        if (shard_index >= self.app_shards.len) return 0;
+        const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return 0;
+        return engine.eventQueueDepth();
+    }
+
     pub fn shardProtocolEventPressure(self: *const AppRuntime, shard_index: usize, high_watermark: usize) bool {
-        const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return false;
-        return engine.eventQueueDepth() >= high_watermark;
+        return self.shardProtocolEventDepth(shard_index) >= high_watermark;
     }
 
     pub fn shardHasPendingAccept(self: *const AppRuntime, shard_index: usize) bool {
@@ -706,7 +716,7 @@ pub const AppRuntime = struct {
     /// App worker 调度器使用的 O(1) 协议工作探测。它有意排除
     /// 仅定时器的工作；那种情况调用方用 shardHasConnections()
     /// 配合自身的定时器节奏。
-    pub fn shardProtocolWorkPending(self: *const AppRuntime, shard_index: usize) bool {
+    pub inline fn shardProtocolWorkPending(self: *const AppRuntime, shard_index: usize) bool {
         if (shard_index >= self.app_shards.len) return false;
         const shard = &self.app_shards[shard_index];
         const context = shard.protocol.context;
@@ -729,7 +739,7 @@ pub const AppRuntime = struct {
     /// 更新。App worker 睡前据此截断退避睡眠，精确触发 RTO/TLP/persist，不睡过
     /// deadline。良性竞态：生产者新定时器经命令通道 bump wake_seq 提前唤醒，
     /// 下轮 drive 刷新；lost-wakeup guard 仍由调用方睡前重查队列负责。
-    pub fn shardNextDeadline(self: *const AppRuntime, shard_index: usize) ?u64 {
+    pub inline fn shardNextDeadline(self: *const AppRuntime, shard_index: usize) ?u64 {
         if (shard_index >= self.app_shards.len) return null;
         const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return null;
         return engine.nextDeadline();
@@ -903,7 +913,7 @@ pub const AppRuntime = struct {
     pub fn sendLentBatch(self: *AppRuntime, app: *@import("../../ipc/uds/app.zig").App, items: []app_protocol.SendLentBatchItem) !void {
         return __app_runtime_send.sendLentBatchForDispatch(self, app, items);
     }
-    const protocolForHandle = __app_runtime_send.protocolForHandle;
+    pub const protocolForHandle = __app_runtime_send.protocolForHandle;
     const resolveUdpProtocolForFlow = __app_runtime_send.resolveUdpProtocolForFlow;
 
     pub fn recv(self: *AppRuntime, conn_handle: u64, out: []u8) !usize {

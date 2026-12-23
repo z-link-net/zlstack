@@ -60,6 +60,9 @@ pub const ObservabilityState = struct {
     delivery_queue_depth_max: std.atomic.Value(u64) = .init(0),
     tx_flush_items: std.atomic.Value(u64) = .init(0),
     tx_flush_lent_ok: std.atomic.Value(u64) = .init(0),
+    /// Typed-RX 观测:物理缓冲收养次数与 engine-pool 克隆回退次数。
+    rx_adopted_total: std.atomic.Value(u64) = .init(0),
+    rx_clone_total: std.atomic.Value(u64) = .init(0),
     tx_flush_lent_failed: std.atomic.Value(u64) = .init(0),
     tx_udp_dispatched: std.atomic.Value(u64) = .init(0),
     g_apps_lock_calls: std.atomic.Value(u64) = .init(0), // lock 调用次数（采样）

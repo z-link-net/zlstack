@@ -120,6 +120,12 @@ pub const Config = struct {
     /// 缓冲区自身的物理回收回调将最终的 pool.free 路由
     /// 回 QueueOwner。零拷贝（true）是默认生产姿态。
     typed_rx_zero_copy: bool = true,
+    /// Stage1 LENT TX 异步提交（SHM Ring Dataplane V2 方案）：true 时
+    /// send_lent_batch 提交即返回，结果经 App done 队列批量收割，
+    /// 不再逐批 waitProtocolCommand 同步往返；false 回退既有同步路径。
+    /// 仅 AF_XDP 后端生效；需重启生效。
+    /// 环境变量 ZLSTACK_LENT_TX_ASYNC 可覆盖。
+    lent_async_tx: bool = true,
     /// TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。
     tx_zero_copy_mode: TxZeroCopyMode = .auto,
     /// 直接 UMEM 块借出高水位百分比（0..100）。空闲块 >= high 时切换到 zero_copy。

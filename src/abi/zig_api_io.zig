@@ -195,6 +195,201 @@ pub fn sendLentBatchMultiForApp(app: *@import("../ipc/uds/app.zig").App, items: 
     try ctx.stack_runtime.sendLentBatch(app, items);
 }
 
+/// Stage1 异步 LENT 批次提交结果。`submitted_mask[i]` 为 true 表示
+/// items[i] 已作为槽位命令进入 lane FIFO(由 done 队列收割路径收尾);
+/// 未提交项由调用方按原顺序退回 retry FIFO,保持连接内字节序。
+/// `lane_unready` 表示本批完全不可异步(runtime 未就绪),调用方应整批
+/// 回退同步路径。
+pub const LentAsyncSubmitResult = struct {
+    submitted: usize = 0,
+    submitted_mask: [32]bool = [_]bool{false} ** 32,
+    lane_unready: bool = false,
+};
+
+/// Stage1:异步提交一批 LENT 描述符。按目标 AppShard 对连续同 shard 段
+/// 分组,每组占一个 App 静态槽位与该 shard 的 in-flight gate:
+/// - 提交即返回,不等待协议执行(消灭 waitProtocolCommand 逐批同步往返);
+/// - 每组独立 retain ingress 引用,由收割 finalize 释放;
+/// - gate 忙 / 无空闲槽 / lane 拒绝入队 → 该组保持未提交,退回 retry。
+/// 顺序性:同 shard 同时至多 1 个在途批次,lane FIFO 保证组间执行顺序;
+/// 被拒组整组连续退回,组内相对顺序不变。
+pub fn submitLentBatchAsync(app: *@import("../ipc/uds/app.zig").App, entries: []const @import("zlstack_abi").ipc.ShmDescriptor, items: []const @import("../runtime/app/app_protocol_runtime.zig").SendLentBatchItem, retry_prefix: bool) LentAsyncSubmitResult {
+    var res = LentAsyncSubmitResult{};
+    const lent_lane = @import("../runtime/app/lent_async_lane.zig");
+    if (items.len == 0 or items.len > lent_lane.LENT_ASYNC_BATCH_CAPACITY) return res;
+    const la = app.lent_async orelse {
+        res.lane_unready = true;
+        return res;
+    };
+    if (la.closing.load(.acquire)) {
+        res.lane_unready = true;
+        return res;
+    }
+    const queue = if (la.done) |*q| q else {
+        res.lane_unready = true;
+        return res;
+    };
+    const ctx0 = retainLentAppContext(app, items[0].handle) catch {
+        res.lane_unready = true;
+        return res;
+    };
+    defer ctx0.releaseIngress();
+    const stack_rt = ctx0.stack_runtime;
+    if (!stack_rt.protocol_command_lane_enabled.load(.acquire)) {
+        res.lane_unready = true;
+        return res;
+    }
+    var start: usize = 0;
+    while (start < items.len) {
+        const proto = stack_rt.protocolForHandle(items[start].handle) orelse stack_rt.protocol;
+        var end = start + 1;
+        while (end < items.len) : (end += 1) {
+            const p2 = stack_rt.protocolForHandle(items[end].handle) orelse stack_rt.protocol;
+            if (p2 != proto) break;
+        }
+        const n = end - start;
+        const gate = lent_lane.LentAsyncState.gateForShard(@as(usize, proto.shard_index));
+        const slot = la.acquireSlot() orelse {
+            start = end;
+            continue;
+        };
+        if (!la.tryGateAcquire(gate, slot)) {
+            la.releaseSlot(slot);
+            start = end;
+            continue;
+        }
+        slot.gate_index = gate;
+        const gctx = retainLentAppContext(app, items[start].handle) catch {
+            la.gateRelease(gate);
+            la.releaseSlot(slot);
+            start = end;
+            continue;
+        };
+        slot.retry_prefix = retry_prefix;
+        slot.ingress = gctx;
+        slot.count = n;
+        @memcpy(slot.entries[0..n], entries[start..end]);
+        @memcpy(slot.items[0..n], items[start..end]);
+        slot.command = .{
+            .kind = .send_lent_batch,
+            .handle = 0,
+            .data = &.{},
+            .lent_batch = slot.items[0..n],
+            .app = app,
+            .async_done = true,
+            .done_queue = queue,
+        };
+        proto.enqueueProtocolCommand(&slot.command) catch {
+            gctx.releaseIngress();
+            la.gateRelease(gate);
+            la.releaseSlot(slot);
+            start = end;
+            continue;
+        };
+        la.pending += 1;
+        _ = la.counters.submitted_batches.fetchAdd(1, .monotonic);
+        _ = la.counters.submitted_items.fetchAdd(@intCast(n), .monotonic);
+        for (start..end) |i| res.submitted_mask[i] = true;
+        res.submitted += n;
+        start = end;
+    }
+    return res;
+}
+
+/// Stage1:异步提交一批拷贝 TX(send_batch)描述符。分组/gate/退避逻辑与
+/// submitLentBatchAsync 对称,共享同一 done 队列与 gate 表,kind 为
+/// .send_batch;buffer 释放与 retry 由收割 finalize(uds 层)执行。
+pub fn submitCopyBatchAsync(app: *@import("../ipc/uds/app.zig").App, descs: []const @import("zlstack_abi").ipc.ShmDescriptor, items: []const @import("../runtime/app/app_protocol_runtime.zig").SendBatchItem, retry_prefix: bool) LentAsyncSubmitResult {
+    var res = LentAsyncSubmitResult{};
+    const lent_lane = @import("../runtime/app/lent_async_lane.zig");
+    if (items.len == 0 or items.len > lent_lane.LENT_ASYNC_BATCH_CAPACITY or descs.len != items.len) return res;
+    const la = app.lent_async orelse {
+        res.lane_unready = true;
+        return res;
+    };
+    if (la.closing.load(.acquire)) {
+        res.lane_unready = true;
+        return res;
+    }
+    const queue = if (la.done) |*q| q else {
+        res.lane_unready = true;
+        return res;
+    };
+    const ctx0 = resolveAppContextForHandle(items[0].handle) catch {
+        res.lane_unready = true;
+        return res;
+    } orelse {
+        res.lane_unready = true;
+        return res;
+    };
+    defer ctx0.releaseIngress();
+    const stack_rt = ctx0.stack_runtime;
+    if (!stack_rt.protocol_command_lane_enabled.load(.acquire)) {
+        res.lane_unready = true;
+        return res;
+    }
+    var start: usize = 0;
+    while (start < items.len) {
+        const proto = stack_rt.protocolForHandle(items[start].handle) orelse stack_rt.protocol;
+        var end = start + 1;
+        while (end < items.len) : (end += 1) {
+            const p2 = stack_rt.protocolForHandle(items[end].handle) orelse stack_rt.protocol;
+            if (p2 != proto) break;
+        }
+        const n = end - start;
+        const gate = lent_lane.LentAsyncState.gateForShard(@as(usize, proto.shard_index));
+        const slot = la.acquireTxbSlot() orelse {
+            start = end;
+            continue;
+        };
+        if (!la.tryGateAcquire(gate, slot)) {
+            la.releaseTxbSlot(slot);
+            start = end;
+            continue;
+        }
+        slot.gate_index = gate;
+        const gctx = resolveAppContextForHandle(items[start].handle) catch {
+            la.gateRelease(gate);
+            la.releaseTxbSlot(slot);
+            start = end;
+            continue;
+        } orelse {
+            la.gateRelease(gate);
+            la.releaseTxbSlot(slot);
+            start = end;
+            continue;
+        };
+        slot.retry_prefix = retry_prefix;
+        slot.ingress = gctx;
+        slot.count = n;
+        @memcpy(slot.entries[0..n], descs[start..end]);
+        @memcpy(slot.items[0..n], items[start..end]);
+        slot.command = .{
+            .kind = .send_batch,
+            .handle = 0,
+            .data = &.{},
+            .batch = slot.items[0..n],
+            .app = app,
+            .async_done = true,
+            .done_queue = queue,
+        };
+        proto.enqueueProtocolCommand(&slot.command) catch {
+            gctx.releaseIngress();
+            la.gateRelease(gate);
+            la.releaseTxbSlot(slot);
+            start = end;
+            continue;
+        };
+        la.pending += 1;
+        _ = la.counters.submitted_batches.fetchAdd(1, .monotonic);
+        _ = la.counters.submitted_items.fetchAdd(@intCast(n), .monotonic);
+        for (start..end) |i| res.submitted_mask[i] = true;
+        res.submitted += n;
+        start = end;
+    }
+    return res;
+}
+
 test "zig_api: lent batch context retains and releases direct ingress ownership" {
     const context_mod = @import("../runtime/app/app_context.zig");
     const app_runtime = @import("../runtime/app/app_runtime.zig");

@@ -42,6 +42,9 @@ pub const ShardGc = struct {
     head: u32 = 0,
     tail: u32 = 0,
     count: u32 = 0,
+    /// 与 count 同点位更新的原子镜像(锁内写,release):空队列时
+    /// runIncrementalGc 免锁快返回,避免每轮空转加锁(instructions 画像热点)。
+    pending_hint: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     pub fn init(shard_id: u16) ShardGc {
         return .{
@@ -71,12 +74,15 @@ pub const ShardGc = struct {
         self.closed_timestamps[self.tail] = now_ns;
         self.tail = (self.tail + 1) & PENDING_MASK;
         self.count += 1;
+        self.pending_hint.store(self.count, .release);
     }
 
     /// 在 Worker 主驱动循环中平摊执行增量回收
     /// budget: 单轮最大回收槽位数 (通常 <= 32)
     /// 返回实际回收的槽位数
     pub fn runIncrementalGc(self: *ShardGc, session_table: *SessionTable, budget: u32, now_ns: u64, time_wait_reclaim_timeout_ms: u64) u32 {
+        // STAGE3: 空队列免锁快路径(每轮调用;原空轮也取 mutex 自旋)。
+        if (self.pending_hint.load(.acquire) == 0) return 0;
         self.mutex.lock();
         defer self.mutex.unlock();
 
@@ -111,6 +117,7 @@ pub const ShardGc = struct {
     inline fn advanceHead(self: *ShardGc) void {
         self.head = (self.head + 1) & PENDING_MASK;
         self.count -= 1;
+        self.pending_hint.store(self.count, .release);
     }
 };
 

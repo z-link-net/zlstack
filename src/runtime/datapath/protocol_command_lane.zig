@@ -67,6 +67,27 @@ pub fn submitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolComman
     try waitProtocolCommand(self, command);
 }
 
+/// Stage1:命令完成的两种归宿。同步命令走 futex done_seq 发布唤醒等待者;
+/// 异步 LENT 命令推入 App done 队列由 IO drain 线程批量收割。
+/// done 队列容量 ≥ slot 总数且 slot 未收割不会重投递,push 仅可能因 MP
+/// 锁瞬时竞争失败,自旋/yield 重试直至成功——命令绝不可丢(丢失即 chunk
+/// 泄漏与 pending 计数失真)。
+pub fn dispatchCommandCompletion(command: *ProtocolCommand) void {
+    if (command.async_done) {
+        const queue = command.done_queue orelse {
+            completeProtocolCommand(command);
+            return;
+        };
+        var spins: usize = 0;
+        while (!queue.push(command)) {
+            spins += 1;
+            if (spins < 1024) std.atomic.spinLoopHint() else _ = std.os.linux.sched_yield();
+        }
+        return;
+    }
+    completeProtocolCommand(command);
+}
+
 pub fn completeProtocolCommand(command: *ProtocolCommand) void {
     // 等待者拥有命令存储，一旦 done 可见即可销毁它。
     // 在发布该最终标志前完成所有 futex 访问。
@@ -149,7 +170,7 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
             if (maybe_command) |command| {
                 command.result_error = err;
                 _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
-                completeProtocolCommand(command);
+                dispatchCommandCompletion(command);
                 _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
             }
         }
@@ -247,7 +268,7 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
             },
         }
         _ = self.command_lane.executed.fetchAdd(1, .monotonic);
-        completeProtocolCommand(command);
+        dispatchCommandCompletion(command);
         _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
     }
     self.unlockProtocol();
@@ -269,7 +290,7 @@ pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {
             const command = maybe_command orelse continue;
             command.result_error = error.RuntimeNotReady;
             _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
-            completeProtocolCommand(command);
+            dispatchCommandCompletion(command);
         }
     }
 }

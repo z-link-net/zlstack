@@ -144,7 +144,10 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
             @intCast(config_access.get().io_idle_poll_timeout_s);
         var effective_timeout: i32 = if (timeout_ms > 0) timeout_ms else (if (idle_since_ns >= idle_block_ns) idle_block_timeout else 0);
         const shard_idx_u = shard.shard_idx;
-        effective_timeout = uds_state.capUdpArpPollTimeout(shard_idx_u, effective_timeout, monotonicNowNs());
+        // STAGE3:timeout<=0(忙轮询常态)时 cap 恒返回入参,跳过取钟。
+        if (effective_timeout > 0) {
+            effective_timeout = uds_state.capUdpArpPollTimeout(shard_idx_u, effective_timeout, monotonicNowNs());
+        }
         if (config_access.get().backend != .af_xdp and effective_timeout > @as(i32, @intCast(config_access.get().io_idle_deep_poll_timeout_s))) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
         if (effective_timeout > 0) {
             uds_state.setShardSleeping(shard_idx_u, true);
@@ -260,7 +263,10 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
 
     // one_to_one Reactor 模式：每个 Worker 拥有自己的 Engine
     if (shard.is_io_worker) {
-        var effective_timeout = uds_state.capUdpArpPollTimeout(shard.shard_idx, timeout_ms, monotonicNowNs());
+        var effective_timeout = if (timeout_ms > 0)
+            uds_state.capUdpArpPollTimeout(shard.shard_idx, timeout_ms, monotonicNowNs())
+        else
+            timeout_ms;
         // 新入队的截止时间也必须唤醒请求无限
         // 等待的调用方，包括没有额外唤醒 fd 的后端。
         if (effective_timeout < 0) effective_timeout = @intCast(config_access.get().io_idle_deep_poll_timeout_s);
@@ -308,14 +314,16 @@ pub noinline fn waitOn(worker_id: u16, timeout_ms: i32) !usize {
         }
     }
     _ = shm_forward.forwardShmTraffic(@intCast(shard.shard_idx), config_access.get());
+    // STAGE3:advance 与 cleanup 共用一次取钟(原每轮两次 vdso 调用)。
+    const tail_now_ns = monotonicNowNs();
     if (shard.protocolEngine()) |engine| {
-        shard.runtime_context.advance(monotonicNowNs()) catch {
+        shard.runtime_context.advance(tail_now_ns) catch {
             swallowed.note(.abi_best_effort);
         };
         flushShardTx(rt, engine);
     }
     {
-        const cleanup_now_ns = monotonicNowNs();
+        const cleanup_now_ns = tail_now_ns;
         if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, config_access.get().io_cleanup_interval_ms) * std.time.ns_per_ms) {
             shard.last_cleanup_ns = cleanup_now_ns;
             rt.cleanupClosedConns(shard);

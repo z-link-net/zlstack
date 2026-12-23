@@ -131,7 +131,10 @@ pub const PipelineCounterBatch = struct {
             _ = pipeline.g_pipeline.arp_fast_path_dropped.fetchAdd(self.arp_fast_path_dropped, .monotonic);
             self.arp_fast_path_dropped = 0;
         }
-        if (self.app_shard_protocol_drives > 0) {
+        // 每次 drive 迭代执行一次全局原子 RMW 会让 4 个 IO worker 在
+        // 同一 cache line 上争用（指令画像中 ~8% 停顿）；诊断计数允许
+        // 最多滞后 63 轮，累积到阈值再发布。
+        if (self.app_shard_protocol_drives >= 64) {
             @import("../../observability/execution_path_counters.zig").recordAppShardProtocolDriveBatch(self.app_shard_protocol_drives);
             self.app_shard_protocol_drives = 0;
         }

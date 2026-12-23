@@ -317,7 +317,7 @@ pub const AppRuntimeBackendBindings = struct {
         return self.rx_spsc_ready_depth.load(.acquire);
     }
 
-    pub fn rxSpscReadyDepthForShard(self: *const Self, shard_index: usize) usize {
+    pub inline fn rxSpscReadyDepthForShard(self: *const Self, shard_index: usize) usize {
         if (!self.rx_spsc_enabled) return 0;
         if (shard_index < self.rx_spsc_ready_depth_by_shard.len)
             return self.rx_spsc_ready_depth_by_shard[shard_index].load(.acquire);

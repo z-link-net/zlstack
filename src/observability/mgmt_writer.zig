@@ -553,6 +553,13 @@ pub fn writeTxText(writer: anytype) void {
             swallowed.note(.mgmt_io);
         };
     }
+    // Stage2 观测:typed-RX 收养/克隆比例(数据面零拷贝生效性)。
+    writer.print("rx_adopted_total={d}\nrx_clone_total={d}\n", .{
+        state_obs.counters.rx_adopted_total.load(.monotonic),
+        state_obs.counters.rx_clone_total.load(.monotonic),
+    }) catch {
+        swallowed.note(.mgmt_io);
+    };
 }
 
 pub fn writeZlinkText(writer: anytype) void {

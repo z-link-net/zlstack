@@ -197,26 +197,39 @@ pub fn physicalRxCallbackWrapperDone(buf: *zlink.buffer.Buffer, ctx: *anyopaque)
     _ = owner.physical_rx_callback_refs.fetchSub(1, .acq_rel);
 }
 
+/// owner 本地 physical RX 溢出队列:lock/head 由 enqueue/pop 持锁维护,
+/// hint 为无锁空判定提示(热路径免锁读取,避免每轮 drive 加锁)。
+pub const PhysicalRxOverflowQueue = struct {
+    lock: @import("../../ipc/uds/app.zig").Mutex = .{},
+    head: ?*PhysicalRxReclaim = null,
+    hint: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
 pub fn enqueuePhysicalRxOverflow(self: *worker_mod.AppRuntimeWorker, work: *PhysicalRxReclaim) void {
-    self.physical_rx_overflow_lock.lock();
-    work.next = self.physical_rx_overflow;
-    self.physical_rx_overflow = work;
-    self.physical_rx_overflow_lock.unlock();
+    self.physical_rx_overflow.lock.lock();
+    work.next = self.physical_rx_overflow.head;
+    self.physical_rx_overflow.head = work;
+    self.physical_rx_overflow.hint.store(true, .release);
+    self.physical_rx_overflow.lock.unlock();
 }
 
 pub fn popPhysicalRxOverflow(self: *worker_mod.AppRuntimeWorker) ?*PhysicalRxReclaim {
-    self.physical_rx_overflow_lock.lock();
-    defer self.physical_rx_overflow_lock.unlock();
-    const work = self.physical_rx_overflow orelse return null;
-    self.physical_rx_overflow = work.next;
+    self.physical_rx_overflow.lock.lock();
+    defer self.physical_rx_overflow.lock.unlock();
+    const work = self.physical_rx_overflow.head orelse return null;
+    self.physical_rx_overflow.head = work.next;
+    self.physical_rx_overflow.hint.store(self.physical_rx_overflow.head != null, .release);
     work.next = null;
     return work;
 }
 
 pub fn physicalRxOverflowEmpty(self: *worker_mod.AppRuntimeWorker) bool {
-    self.physical_rx_overflow_lock.lock();
-    defer self.physical_rx_overflow_lock.unlock();
-    return self.physical_rx_overflow == null;
+    if (!self.physical_rx_overflow.hint.load(.acquire)) return true;
+    self.physical_rx_overflow.lock.lock();
+    defer self.physical_rx_overflow.lock.unlock();
+    const empty = self.physical_rx_overflow.head == null;
+    if (empty) self.physical_rx_overflow.hint.store(false, .release);
+    return empty;
 }
 
 pub fn appendRetiredPhysicalRxLocked(self: *worker_mod.AppRuntimeWorker, work: *PhysicalRxReclaim) void {

@@ -70,7 +70,7 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
         ready[index] = false;
         selected[index] = true;
         const shard = &self.shards[index];
-        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context.runtime_id) orelse continue;
+        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse continue;
 
         const shard_timeout = if (index == 0) timeout_ms else 0;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);

@@ -399,23 +399,41 @@ pub const AppStackManager = struct {
             }
             const now_ns = local_now_ns;
 
-            const command_count = shard.protocol.drainProtocolCommands(@max(@as(usize, cfg.tx_submit_budget), 1)) catch |err| blk: {
-                if (err != error.ExecutionOwnerUnbound and err != error.RuntimeNotReady) {
-                    std.log.warn("App Runtime protocol command drain failed app_id={} shard={} err={any}", .{ ctx.app_id, shard_index, err });
+            const command_count = if (shard.protocol.hasPendingProtocolCommands())
+                shard.protocol.drainProtocolCommands(@max(@as(usize, cfg.tx_submit_budget), 1)) catch |err| blk: {
+                    if (err != error.ExecutionOwnerUnbound and err != error.RuntimeNotReady) {
+                        std.log.warn("App Runtime protocol command drain failed app_id={} shard={} err={any}", .{ ctx.app_id, shard_index, err });
+                    }
+                    break :blk @as(usize, 0);
                 }
-                break :blk @as(usize, 0);
-            };
+            else
+                0;
+            // STAGE3 空轮快路径:实测 99.3% 轮次为空轮(4s 采样 34.86M 轮 vs 0.25M 忙轮)。
+            // 先做廉价待处理探测;空轮下引擎探针(事件深度/workPending/nextDeadline)
+            // 降到每 8 轮一次,有任一廉价工作信号时立即做完整探针(与原行为一致)。
+            const typed_pending = ctx.stack_runtime.shardHasTypedRxPending(shard_index);
+            const ingress_pending = !ctx.ingress_queue.isEmpty();
+            const runtime_rx_pending = ctx.runtimeRxEventDepthForShard(shard_index) != 0;
+            const cheap_work = command_count != 0 or typed_pending or ingress_pending or runtime_rx_pending;
+            const engine_probe_now = cheap_work or idle_streak == 0 or (local_tick & 7) == 0;
             const configured_events = @max(@as(usize, cfg.max_events), 1);
             const event_high_watermark = @max((configured_events * 3) / 4, 1);
             const event_low_watermark = @max(configured_events / 2, 1);
             var priority_driven = false;
-            if (ctx.stack_runtime.shardProtocolEventPressure(shard_index, event_high_watermark)) {
-                priority_driven = true;
-                _ = ctx.stack_runtime.shardDriveBounded(shard_index, now_ns, @max(@as(usize, cfg.engine_event_budget), 1)) catch {
-                    swallowed.note(.runtime_best_effort);
-                };
+            // STAGE3:事件深度单次读取并比较双水位(原每轮两次 engine 查询);
+            // 高压驱动后重读一次以保持与原语义一致。
+            var protocol_event_depth: usize = 0;
+            if (engine_probe_now) {
+                protocol_event_depth = ctx.stack_runtime.shardProtocolEventDepth(shard_index);
+                if (protocol_event_depth >= event_high_watermark) {
+                    priority_driven = true;
+                    _ = ctx.stack_runtime.shardDriveBounded(shard_index, now_ns, @max(@as(usize, cfg.engine_event_budget), 1)) catch {
+                        swallowed.note(.runtime_best_effort);
+                    };
+                    protocol_event_depth = ctx.stack_runtime.shardProtocolEventDepth(shard_index);
+                }
             }
-            const rx_admission_blocked = ctx.stack_runtime.shardProtocolEventPressure(shard_index, event_low_watermark);
+            const rx_admission_blocked = protocol_event_depth >= event_low_watermark;
             if (rx_admission_blocked) local_event_pressure_yields += 1;
             var typed_count: usize = 0;
             var drain_passes: u32 = 0;
@@ -426,34 +444,36 @@ pub const AppStackManager = struct {
             // 消费前直接灌爆 zlink 的 conn_rx_queues（默认容量 64）。
             const step_budget = @min(rx_budget, @max(@as(usize, cfg.max_rx_frames_per_conn) / 2, 16));
             const rx_t0 = if (comptime build_options.enable_stage_profiling) runtime_tx.monotonicNowNs() else 0;
-            while (!rx_admission_blocked and drain_passes < @max(cfg.app_rx_drain_max_passes, 1)) : (drain_passes += 1) {
-                const drained = ctx.stack_runtime.shardDrainTypedRx(shard_index, now_ns, step_budget) catch |err| switch (err) {
-                    error.RuntimeNotReady, error.ExecutionOwnerUnbound => 0,
-                    else => blk: {
-                        // ExecutionOwnerBusy 意味着本 shard 的一整轮排空被丢弃（owner 正被
-                        // 另一线程持有），必须计数；但逐轮打日志会把每秒数十行 stderr 写入
-                        // 压进数据面线程，污染 A/B 的尾延迟口径，故限流到每秒一行，精确
-                        // 分布由 completion_scan 的 UDP_PUSH 行附带给出。
-                        ctx.recordTypedRxDrainBusy(shard_index);
-                        const busy_now_ns = runtime_tx.monotonicNowNs();
-                        if (busy_now_ns -| last_drain_busy_warn_ns >= std.time.ns_per_s) {
-                            last_drain_busy_warn_ns = busy_now_ns;
-                            std.log.warn("App Runtime typed RX drain failed app_id={} shard={} err={any} (throttled 1/s)", .{ ctx.app_id, shard_index, err });
-                        }
-                        break :blk 0;
-                    },
-                };
-                typed_count += drained;
-                if (drained > 0) {
-                    _ = ctx.drainRuntimeRxEvents(shard_index, rx_budget);
-                }
-                if (drained < step_budget or ctx.stack_runtime.shardRxBacklog(shard_index) == 0) break;
-                // 惰性启动突发时钟：只有真正需要
-                // 第二次满预算轮次时它才有意义。
-                if (rx_burst_t0 == 0) {
-                    rx_burst_t0 = runtime_tx.monotonicNowNs();
-                } else if (runtime_tx.monotonicNowNs() -| rx_burst_t0 >= @as(u64, cfg.app_rx_drain_budget_us) * std.time.ns_per_us) {
-                    break;
+            if (!rx_admission_blocked and typed_pending) {
+                while (drain_passes < @max(cfg.app_rx_drain_max_passes, 1)) : (drain_passes += 1) {
+                    const drained = ctx.stack_runtime.shardDrainTypedRx(shard_index, now_ns, step_budget) catch |err| switch (err) {
+                        error.RuntimeNotReady, error.ExecutionOwnerUnbound => 0,
+                        else => blk: {
+                            // ExecutionOwnerBusy 意味着本 shard 的一整轮排空被丢弃（owner 正被
+                            // 另一线程持有），必须计数；但逐轮打日志会把每秒数十行 stderr 写入
+                            // 压进数据面线程，污染 A/B 的尾延迟口径，故限流到每秒一行，精确
+                            // 分布由 completion_scan 的 UDP_PUSH 行附带给出。
+                            ctx.recordTypedRxDrainBusy(shard_index);
+                            const busy_now_ns = runtime_tx.monotonicNowNs();
+                            if (busy_now_ns -| last_drain_busy_warn_ns >= std.time.ns_per_s) {
+                                last_drain_busy_warn_ns = busy_now_ns;
+                                std.log.warn("App Runtime typed RX drain failed app_id={} shard={} err={any} (throttled 1/s)", .{ ctx.app_id, shard_index, err });
+                            }
+                            break :blk 0;
+                        },
+                    };
+                    typed_count += drained;
+                    if (drained > 0) {
+                        _ = ctx.drainRuntimeRxEvents(shard_index, rx_budget);
+                    }
+                    if (drained < step_budget or ctx.stack_runtime.shardRxBacklog(shard_index) == 0) break;
+                    // 惰性启动突发时钟：只有真正需要
+                    // 第二次满预算轮次时它才有意义。
+                    if (rx_burst_t0 == 0) {
+                        rx_burst_t0 = runtime_tx.monotonicNowNs();
+                    } else if (runtime_tx.monotonicNowNs() -| rx_burst_t0 >= @as(u64, cfg.app_rx_drain_budget_us) * std.time.ns_per_us) {
+                        break;
+                    }
                 }
             }
             if (comptime build_options.enable_stage_profiling) {
@@ -466,7 +486,7 @@ pub const AppStackManager = struct {
             var raw_count: usize = 0;
             var packet_count: usize = 0;
             const route_budget = @min(packets.len, @max(@as(usize, cfg.rx_route_budget), 1));
-            if (!rx_admission_blocked and !ctx.ingress_queue.isEmpty()) {
+            if (!rx_admission_blocked and ingress_pending) {
                 const route_t0 = if (comptime build_options.enable_stage_profiling) runtime_tx.monotonicNowNs() else 0;
                 packet_count = ctx.ingress_queue.popBatch(packets[0..route_budget]);
                 if (packet_count != 0) {
@@ -490,20 +510,28 @@ pub const AppStackManager = struct {
             }
 
             const drive_t0 = if (comptime build_options.enable_stage_profiling) runtime_tx.monotonicNowNs() else 0;
-            const runtime_rx_pending = ctx.runtimeRxEventDepthForShard(shard_index) != 0;
-            const protocol_work_pending = ctx.stack_runtime.shardProtocolWorkPending(shard_index);
             const timer_due = last_protocol_drive_ns == 0 or
                 now_ns -| last_protocol_drive_ns >= std.time.ns_per_ms;
-            const pre_drive_deadline = ctx.stack_runtime.shardNextDeadline(shard_index);
-            const deadline_due = if (pre_drive_deadline) |d| d <= now_ns else false;
             const did_pressure_drive = priority_driven;
+            // STAGE3:base 触发(命令/RX 已有工作)时短路,不再每轮无条件查询
+            // engine 的 work-pending 深度与 next-deadline(指令画像 2.0-3.0%)。
+            var protocol_work_pending = false;
+            const base_should_drive = command_count != 0 or typed_count != 0 or packet_count != 0 or runtime_rx_pending or rx_admission_blocked;
             // 一条命令可能在不产生 RX 项
             // 或尚不可见的 protocol-work 提示的情况下排入 Engine 工作。在
             // 命令边沿驱动该 owner，使同步 send/close 不必等
             // 后续 timer 或 RX 轮次才冲刷其结果。
-            const should_drive = command_count != 0 or typed_count != 0 or packet_count != 0 or runtime_rx_pending or rx_admission_blocked or
-                (!did_pressure_drive and (protocol_work_pending or deadline_due or
-                    (timer_due and ctx.stack_runtime.shardHasConnections(shard_index))));
+            const should_drive = if (!engine_probe_now)
+                false
+            else
+                (base_should_drive or blk: {
+                    if (did_pressure_drive) break :blk false;
+                    protocol_work_pending = ctx.stack_runtime.shardProtocolWorkPending(shard_index);
+                    const pre_drive_deadline = ctx.stack_runtime.shardNextDeadline(shard_index);
+                    const deadline_due = if (pre_drive_deadline) |d| d <= now_ns else false;
+                    break :blk protocol_work_pending or deadline_due or
+                        (timer_due and ctx.stack_runtime.shardHasConnections(shard_index));
+                });
             if (should_drive) {
                 _ = ctx.stack_runtime.shardDriveBounded(shard_index, now_ns, @max(@as(usize, cfg.engine_event_budget), 1)) catch {
                     swallowed.note(.runtime_best_effort);

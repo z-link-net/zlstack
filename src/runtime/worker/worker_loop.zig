@@ -54,7 +54,26 @@ pub fn enterExecutionLoop(self: *AppRuntimeWorker) !void {
         try self.runtime_context.enterExecution(self.worker_id, self.runtime_context.executionMode());
         return;
     }
-    self.refreshTxBindingCapability();
+    // 稳态快路径：绑定戳未变化时跳过 BindingCapability(48B) 复制与
+    // selectedExecutionMode 重算（指令画像中本函数 self 5.3%）。
+    if (self.queue_runtime) |queue_runtime| {
+        const stamp = queue_runtime.bindingCapabilityStamp();
+        if (stamp == self.tx_binding_stamp) {
+            self.runtime_context.enterExecution(self.worker_id, self.runtime_context.executionMode()) catch |err| switch (err) {
+                error.ExecutionOwnerMismatch, error.ExecutionModeMismatch => {
+                    const configured = self.selectedExecutionMode();
+                    try self.runtime_context.ensureExecutionOwner(self.worker_id, configured);
+                    try self.runtime_context.enterExecution(self.worker_id, configured);
+                },
+                else => return err,
+            };
+            return;
+        }
+        self.refreshTxBindingCapability();
+        self.tx_binding_stamp = stamp;
+    } else {
+        self.refreshTxBindingCapability();
+    }
     const mode = self.selectedExecutionMode();
     // 稳态下 owner/mode 已配置：直接进入，省掉 configure 的 depth/owner 原子读与
     // 每轮 mode store；仅首次或重新配置（mismatch）时走完整 ensure 路径。
@@ -75,7 +94,13 @@ pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trai
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
     };
+    return self.driveEngineInExecution(backend, now_ns);
+}
 
+/// STAGE3: driveEngine 的内层实现——调用方须已通过 enterExecutionLoop 持有
+/// 执行上下文(owner 保护由外层承担)。供 driveCompletions 消除每轮嵌套的
+/// enter/leave(TLS+原子守卫第二次进入);外部单调用方仍走 driveEngine。
+pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
     if (self.hasPendingReclaimWork()) {
         self.processPendingFreePacketsBudgeted(self.cfg.reclaim_budget);
     }

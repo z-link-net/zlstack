@@ -49,20 +49,16 @@ pub fn popRuntimeData(self: *AppContext) ?RuntimeDataItem {
 pub fn runtimeRxEventDepth(self: *AppContext) usize {
     var total: usize = 0;
     for (self.shard_rx_events) |srx| {
-        srx.lock.lock();
-        const deferred = srx.count;
-        srx.lock.unlock();
-        total += deferred + srx.queue.len();
+        // 免锁近似深度:deferred_count_atomic 与 count 在锁内同点位更新,
+        // 读数仅用于待处理探测;真正的 pop 仍在锁内完成。
+        total += srx.deferred_count_atomic.load(.acquire) + srx.queue.len();
     }
     return total;
 }
 pub fn runtimeRxEventDepthForShard(self: *AppContext, shard_index: usize) usize {
     if (shard_index >= self.shard_rx_events.len) return 0;
     const srx = self.shard_rx_events[shard_index];
-    srx.lock.lock();
-    const deferred = srx.count;
-    srx.lock.unlock();
-    return deferred + srx.queue.len();
+    return srx.deferred_count_atomic.load(.acquire) + srx.queue.len();
 }
 /// 为一次 UDS 投递尝试认领一个已入队项。重复项会被
 /// 消费而不触碰其 PacketBuf，因此较早的释放不会
@@ -91,4 +87,43 @@ pub fn snapshotRuntimePacket(self: *const AppContext, packet: *PacketBuf) Runtim
         .enqueued_data_len = packet.data_len,
         .enqueued_buf_len = packet.buf_len,
     };
+}
+
+/// 分片 RX 事件入队（快路径免锁队列；溢出进锁内 deferred 环）。
+pub fn pushShardRxEvent(self: *AppContext, shard_index: usize, event: completion.Completion) bool {
+    if (shard_index >= self.shard_rx_events.len) return false;
+    const srx = self.shard_rx_events[shard_index];
+    if (srx.queue.push(event)) return true;
+    srx.lock.lock();
+    defer srx.lock.unlock();
+    if (srx.count < srx.deferred.len) {
+        srx.deferred[srx.tail] = event;
+        srx.tail = (srx.tail + 1) % srx.deferred.len;
+        srx.count += 1;
+        srx.deferred_count_atomic.store(srx.count, .release);
+        return true;
+    }
+    // 绝不将此事件送回 UDS 路径：那会使外部线程再次改动
+    // App Engine 池。
+    std.log.err("App Runtime recv event backlog full app_id={} shard={} conn_id={}", .{ self.app_id, shard_index, event.conn_id orelse 0 });
+    return false;
+}
+
+/// 分片 RX 事件出队（快路径免锁队列；deferred 非空才取锁）。
+pub fn popRuntimeRxEventForShard(self: *AppContext, shard_index: usize) ?completion.Completion {
+    if (shard_index >= self.shard_rx_events.len) return null;
+    const srx = self.shard_rx_events[shard_index];
+    if (srx.deferred_count_atomic.load(.acquire) > 0) {
+        srx.lock.lock();
+        if (srx.count > 0) {
+            const event = srx.deferred[srx.head];
+            srx.head = (srx.head + 1) % srx.deferred.len;
+            srx.count -= 1;
+            srx.deferred_count_atomic.store(srx.count, .release);
+            srx.lock.unlock();
+            return event;
+        }
+        srx.lock.unlock();
+    }
+    return srx.queue.pop() orelse null;
 }

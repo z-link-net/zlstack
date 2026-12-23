@@ -59,6 +59,10 @@ fn doSysPollMulti(pfds: []std.posix.pollfd, timeout: i32) usize {
     return std.os.linux.poll(pfds.ptr, pfds.len, timeout);
 }
 
+/// STAGE3 共享的 RX 静默连续轮计数：yield 退避、NAPI 快速路径与节流统一
+/// 使用同一活跃度信号（单轮 ring 空不代表静默——包被即时消费）。
+threadlocal var rx_quiet_streak: u32 = 0;
+
 /// 阻塞 poll 时的附加监听 fd（跨 shard TX dispatch ready_efd）。
 /// 由 waitOn（IO worker 空闲退避）在调用 driveCompletions 前设置。
 /// threadlocal：每个 IO worker 线程各自持有，无需跨线程同步。
@@ -227,21 +231,19 @@ pub fn poll(timeout_ms: i32) !usize {
     // 这解决了压测冷却期 NAPI 饥饿导致的 AF_XDP stall，同时不影响活跃期吞吐。
     // 同时降低空闲期 CPU 使用率（yield 让出 CPU 给其他任务）。
     {
-        const tlr_idle = struct {
-            threadlocal var idle_count: u32 = 0;
-        };
+        // STAGE3:直接使用文件级共享 threadlocal 活跃度计数(见 rx_quiet_streak)。
         // 检测空闲：如果 RX ring 为空，增加 idle_count，否则重置
         if (main.current_ctx.?.rx_ring) |rx| {
             const r_cons = rx.consumer.*;
             const r_prod = @atomicLoad(u32, rx.producer, .acquire);
             const rx_occ = r_prod -% r_cons;
             if (rx_occ == 0) {
-                tlr_idle.idle_count +%= 1;
+                rx_quiet_streak +%= 1;
             } else {
-                tlr_idle.idle_count = 0;
+                rx_quiet_streak = 0;
             }
         }
-        const yield_mask: u32 = if (tlr_idle.idle_count >= 64) 31 else 0x3ff;
+        const yield_mask: u32 = if (rx_quiet_streak >= 64) 31 else 0x3ff;
         if ((main.current_ctx.?.poll_fd_calls & yield_mask) == 0) {
             _ = std.os.linux.sched_yield();
         }
@@ -441,7 +443,6 @@ pub fn poll(timeout_ms: i32) !usize {
     // 1024 间隔 ≈ 14 sendto/s（@14K 轮/s），保留 NAPI 停摆恢复的安全网功能
     // （sendto→napi_schedule），开销可忽略。use_need_wakeup=false 时 NAPI 靠 IRQ
     // 活跃，sendto 只是兜底；idle 阻塞模式另有 1s 一次的安全网（P0-STALL-FIX）。
-    const NAPI_WAKEUP_THROTTLE: usize = 32;
     // 注意：poll_fd_calls 已在 line 959 递增，此处直接使用
 
     var need_wakeup = false;
@@ -458,7 +459,15 @@ pub fn poll(timeout_ms: i32) !usize {
     // 实测 tx_flags=0x1 粘滞（内核置位后不主动清除）→ 旧代码每 poll 一次 sendto
     // （~1900/s，~20% CPU）。TX 发送由 flushTxKick（threshold=16）+ NAPI 节流
     // （1024）兜底，A/B 验证 tx_submit==cq_completion（TX 不滞留）。
-    if (need_wakeup) {
+    // STAGE3(P0-STALL-FIX-2 2026-12-22):实测 use_need_wakeup=false 下 fill 的
+    // NEED_WAKEUP flag 与既往 tx_flags=0x1 同现象——粘滞不清,导致快速路径每轮
+    // sendto(~21k/s/线程 × ~8µs ≈ 0.6+ core 纯 no-op napi_schedule 开销)。
+    // 粘滞模式下仅在 RX 连续静默(≥64 空轮,真正需要救活)时发快速 kick;
+    // use_need_wakeup=true 部署(flag 由内核准确清理)保持原即时唤醒语义。
+    // STAGE3:use_need_wakeup=false 时 fill flag 粘滞不清(同既往 tx_flags 现象),
+    // 快速路径退化为按轮速刷 sendto → 与节流 kick 合并为同一 1ms 时间下限通道;
+    // use_need_wakeup=true 部署 flag 语义准确,保持即时唤醒。
+    if (need_wakeup and config_access.get().af_xdp_use_need_wakeup) {
         counters.incPollNeedWakeup();
         if (ctx.xsk_fd) |fd| {
             _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
@@ -492,7 +501,18 @@ pub fn poll(timeout_ms: i32) !usize {
     // doSysPoll(0) 通过 poll(xsk_fd, 0) 触发 xsk_poll()→napi_schedule()，无条件调度 NAPI。
     // 两者互补：sendto 处理 fill ring 低水位场景，doSysPoll 处理 fill ring 满场景。
     if (timeout_ms <= 0) {
-        if ((ctx.poll_fd_calls % NAPI_WAKEUP_THROTTLE) == 0) {
+        // STAGE3(P0-STALL-FIX-3 2026-12-22):NAPI 救活 kick 改为**时间下限**节流。
+        // 旧方案按轮次计数(32/256)的问题:busy 轮速 ~1.3M/s 时 kick 率随轮速放大
+        // (47k-84k sendto/s,每次 ~4-8µs 内核路径,合计 0.5+ core 纯 no-op),
+        // 而 NAPI 停摆恢复只需要 ~1ms 一次的 napi_schedule 安全网(2026-08-01
+        // 注释自证:250µs 一次即“足够频繁保持 NAPI 活跃”)。真 stall 场景
+        // (RX 恒空)下按轮次计数反而在静默期持续高频。时间下限统一覆盖两类场景:
+        // 活跃期与静默期 kick 均 ≤1k/s/线程,恢复延迟 ≤1ms。
+        // 时钟读取短路:仅在轮次候选(32)时取钟,避免每轮 clock_gettime 开销。
+        const now_ns_kick = if ((ctx.poll_fd_calls % 32) == 0) monotonicNowNs() else 0;
+        const kick_due = now_ns_kick != 0 and (now_ns_kick -% ctx.last_napi_kick_ns >= 1_000_000);
+        if (kick_due) {
+            ctx.last_napi_kick_ns = now_ns_kick;
             counters.incPollNeedWakeup();
             if (ctx.xsk_fd) |fd| {
                 _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);

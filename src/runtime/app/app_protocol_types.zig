@@ -77,7 +77,14 @@ pub const ProtocolCommand = struct {
     /// 供同步生产者等待者使用的独立对齐 futex 字。布尔值仍是 ABI 可见的
     /// 完成发布；该序号仅在短暂无争用自旋后避免固定 nanosleep。
     done_seq: std.atomic.Value(u32) align(4) = .init(0),
+    /// Stage1 LENT 异步完成通道：置位表示本命令由 AppShard worker 执行后
+    /// 推送进 done_queue 交 IO drain 线程批量收割，无同步等待者。
+    async_done: bool = false,
+    done_queue: ?*LentDoneQueue = null,
 };
+
+/// LENT 异步完成队列类型：多 protocol shard worker 生产、单 drain 线程消费。
+pub const LentDoneQueue = mpsc_queue.MpscQueue(?*ProtocolCommand);
 
 /// 已发布但尚未等待的 send-batch 命令的调用方自有存储。
 pub const SendBatchTicket = struct {

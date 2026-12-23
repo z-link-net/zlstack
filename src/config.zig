@@ -826,6 +826,8 @@ fn loadTomlFile(alloc: std.mem.Allocator, cfg: *Config) void {
 
 /// 由 load() 抽取：全部 Config 字段的环境变量覆盖循环（纯搬移）。
 fn applyEnvFieldOverrides(cfg: *Config) void {
+    if (getEnv("ZLSTACK_LENT_TX_ASYNC")) |v| cfg.lent_async_tx = parseBool(v, cfg.lent_async_tx);
+    if (getEnv("ZLSTACK_WORKER_IDLE_SPIN_COUNT")) |v| cfg.worker_idle_spin_count = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.worker_idle_spin_count;
     // 环境变量统一通过 inline for 加载（支持所有标量字段和枚举类型）
     // 优先级：环境变量 > TOML 文件 > 默认值
     inline for (std.meta.fields(Config)) |f| {

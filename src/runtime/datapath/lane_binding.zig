@@ -135,6 +135,14 @@ pub fn bindingEpoch(self: *const AppIoLane) u64 {
     return self.binding_epoch;
 }
 
+/// 廉价绑定版本戳:state 非 running 或快照为空时为 0,否则为 binding_epoch。
+/// 调用方据此跳过每轮 BindingCapability(48B) 复制与模式重算。
+pub fn bindingCapabilityStamp(self: *const AppIoLane) u64 {
+    if (self.state != .running) return 0;
+    if (self.binding_snapshot == null) return 0;
+    return self.binding_epoch;
+}
+
 pub fn bindingCapability(self: *const AppIoLane) ?binding.BindingCapability {
     if (self.state != .running) return null;
     return if (self.binding_snapshot) |snapshot| snapshot.capability else null;

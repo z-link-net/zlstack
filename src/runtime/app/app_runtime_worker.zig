@@ -93,6 +93,7 @@ pub const AppRuntimeWorker = struct {
     pub const TxOwnerWork = tx_owner_work.TxOwnerWork;
     queue_id: u32 align(64),
     queue_runtime: ?*queue_runtime_mod.AppIoLane = null,
+    tx_binding_stamp: u64 = std.math.maxInt(u64),
     /// 借自 StackRuntime 父级。worker 绝不销毁该注册表；
     /// detached 记录必须比逻辑 lane teardown 存活更久。
     detached_tx_registry: ?*detached_tx_ledger.DetachedTxLedger = null,
@@ -130,8 +131,7 @@ pub const AppRuntimeWorker = struct {
     /// 有界队列的紧急 owner 侧溢出。它只是
     /// 指针型重试列表；QueueOwner 仍执行所有 pool
     /// 变更，并在 teardown 前排空它。
-    physical_rx_overflow_lock: Mutex = .{},
-    physical_rx_overflow: ?*PhysicalRxReclaim = null,
+    physical_rx_overflow: physical_rx_reclaim.PhysicalRxOverflowQueue = .{},
     /// 在 free_ctx 中携带本 worker 的 scratch RX 缓冲区的生命周期 pin。
     /// 当存在未完成的物理 reclaim 时，worker 不能被拆除。
     physical_rx_refs: std.atomic.Value(usize) = .init(0),
@@ -395,6 +395,7 @@ pub const AppRuntimeWorker = struct {
         // 不会被应用。保持周期性 Router 与兼容投影过期从
         // 首次 drive 起即已启用。
         self.last_flow_expire_ns = 0;
+        self.tx_binding_stamp = std.math.maxInt(u64);
         // P2-MEM 2026-09-14：TxEnvelope≈8376B、TxOwnerWork≈9470B，因此 65536 容量队列
         // 每个 AppRuntimeWorker 消耗 524MB+606MB（×4 = 4.5GB！）。4096 时为每 worker 34+38MB
         // （共 288MB），足敷任何实际 TX 突发深度。
@@ -417,8 +418,7 @@ pub const AppRuntimeWorker = struct {
         errdefer self.pending_frees_overflow.deinit(allocator);
         self.pending_physical_rx = try mpsc_queue.MpscQueue(?*PhysicalRxReclaim).init(allocator, 16384);
         errdefer self.pending_physical_rx.deinit(allocator);
-        self.physical_rx_overflow_lock = .{};
-        self.physical_rx_overflow = null;
+        self.physical_rx_overflow = .{};
         self.physical_rx_refs.store(0, .release);
         self.physical_rx_callback_refs.store(0, .release);
         self.physical_rx_retired_lock = .{};
@@ -1221,9 +1221,8 @@ pub const AppRuntimeWorker = struct {
         return tx_egress.popPendingTxEnvelope(self);
     }
 
-    pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
-        return worker_loop.driveEngine(self, backend, now_ns);
-    }
+    pub const driveEngine = worker_loop.driveEngine;
+    pub const driveEngineInExecution = worker_loop.driveEngineInExecution;
 
     pub fn drainEngineSignals(self: *AppRuntimeWorker, budget: usize) !usize {
         return worker_loop.drainEngineSignals(self, budget);

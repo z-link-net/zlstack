@@ -83,6 +83,9 @@ pub const AppContext = struct {
         head: usize = 0,
         tail: usize = 0,
         count: usize = 0,
+        /// 延迟计数原子镜像(与 count 同点位更新,锁内写):深度探测/弹出快路径
+        /// 免锁读取,避免 AppShard worker 每轮 srx.lock 自旋(指令画像 top 项)。
+        deferred_count_atomic: std.atomic.Value(usize) = .init(0),
         lock: Mutex = .{},
         pending_direct_shm: [SHARD_PENDING_DIRECT_SHM_CAP]zabi.ipc.ShmDescriptor = undefined,
         pending_head: usize = 0,
@@ -834,41 +837,8 @@ pub const AppContext = struct {
         }
     }
 
-    pub fn pushShardRxEvent(self: *AppContext, shard_index: usize, event: completion.Completion) bool {
-        if (shard_index >= self.shard_rx_events.len) return false;
-        const srx = self.shard_rx_events[shard_index];
-        if (srx.queue.push(event)) return true;
-        srx.lock.lock();
-        defer srx.lock.unlock();
-        if (srx.count < srx.deferred.len) {
-            srx.deferred[srx.tail] = event;
-            srx.tail = (srx.tail + 1) % srx.deferred.len;
-            srx.count += 1;
-            return true;
-        }
-        // 绝不将此事件送回 UDS 路径：那会使外部线程再次改动
-        // App Engine 池。
-        std.log.err("App Runtime recv event backlog full app_id={} shard={} conn_id={}", .{ self.app_id, shard_index, event.conn_id orelse 0 });
-        return false;
-    }
-
     pub fn popRuntimeRxEvent(self: *AppContext) ?completion.Completion {
         return self.popRuntimeRxEventForShard(0);
-    }
-
-    pub fn popRuntimeRxEventForShard(self: *AppContext, shard_index: usize) ?completion.Completion {
-        if (shard_index >= self.shard_rx_events.len) return null;
-        const srx = self.shard_rx_events[shard_index];
-        srx.lock.lock();
-        if (srx.count > 0) {
-            const event = srx.deferred[srx.head];
-            srx.head = (srx.head + 1) % srx.deferred.len;
-            srx.count -= 1;
-            srx.lock.unlock();
-            return event;
-        }
-        srx.lock.unlock();
-        return srx.queue.pop() orelse null;
     }
 
     pub fn noteAcceptAttempt(self: *AppContext) void {
@@ -1160,6 +1130,8 @@ pub const AppContext = struct {
     pub const popRuntimeData = app_context_drain_mod.popRuntimeData;
     pub const runtimeRxEventDepth = app_context_drain_mod.runtimeRxEventDepth;
     pub const runtimeRxEventDepthForShard = app_context_drain_mod.runtimeRxEventDepthForShard;
+    pub const pushShardRxEvent = app_context_drain_mod.pushShardRxEvent;
+    pub const popRuntimeRxEventForShard = app_context_drain_mod.popRuntimeRxEventForShard;
     pub const beginRuntimeDataDelivery = app_context_drain_mod.beginRuntimeDataDelivery;
     pub const snapshotRuntimePacket = app_context_drain_mod.snapshotRuntimePacket;
     pub const drainRuntimeRxEventsDirectShm = app_context_rx_drain_mod.drainRuntimeRxEventsDirectShm;

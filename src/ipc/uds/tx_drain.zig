@@ -28,7 +28,10 @@ const APP_TX_BATCH_CAPACITY = lent_mod.APP_TX_BATCH_CAPACITY;
 const isRetryableAppSendError = lent_mod.isRetryableAppSendError;
 const AppSendLentBatchItem = lent_mod.AppSendLentBatchItem;
 const prepareLentItem = lent_mod.prepareLentItem;
-const flushAppLentBatch = lent_mod.flushAppLentBatch;
+// Stage1:入口按 cfg 决定同步 LENT 批或"异步提交+done 收割"派发。
+const batch_async = @import("tx_drain_batch_async.zig");
+// Stage1:LENT 与拷贝 TX 统一异步派发(先收割、提交即返回、被拒退 retry)。
+const flushAppLentBatch = batch_async.flushLentBatchDispatched;
 
 pub fn appStillOwnsTxEntry(entry: state.TxDispatchEntry, target_shard: u16) bool {
     if (target_shard >= state.MAX_SHARDS) return false;
@@ -380,94 +383,16 @@ fn flushAppTxBatchWith(app: *App, entries: []const state.TxDispatchEntry, items:
     send_batch(items) catch |err| {
         batch_error = err;
     };
-
-    // 一个批次可能包含多个 AppShard 组。某一组可能完成，
-    // 而后续组被拒绝或阻塞，因此重试连续
-    // 后缀会重发已完成的条目。独立核算每个条目，
-    // 只保留未完成/部分完成的工作。
-    var retry_pending = false;
-    var release_indices: [APP_TX_BATCH_CAPACITY]u32 = undefined;
-    var release_count: usize = 0;
-    var retry_descs: [APP_TX_BATCH_CAPACITY]ShmDescriptor = undefined;
-    var retry_count: usize = 0;
-
-    for (items, entries) |item, entry| {
-        if (item.result_done) {
-            if (item.result_error) |err| {
-                if (isRetryableAppSendError(err)) {
-                    retry_pending = true;
-                    var retry_desc = entry.desc;
-                    if (item.result_bytes > 0 and item.result_bytes < item.data.len) {
-                        retry_desc.offset += @intCast(item.result_bytes);
-                        retry_desc.len -= @intCast(item.result_bytes);
-                    }
-                    retry_descs[retry_count] = retry_desc;
-                    retry_count += 1;
-                } else {
-                    std.log.warn("AppRuntime TX send failed conn_id={} err={any}", .{ item.handle, err });
-                    if (entry.desc.buf_index != 0) {
-                        release_indices[release_count] = entry.desc.buf_index;
-                        release_count += 1;
-                    }
-                }
-                continue;
-            }
-            if (item.result_bytes > item.data.len) {
-                std.log.err("AppRuntime TX send returned too many bytes conn_id={} sent={} len={}", .{ item.handle, item.result_bytes, item.data.len });
-                if (entry.desc.buf_index != 0) {
-                    release_indices[release_count] = entry.desc.buf_index;
-                    release_count += 1;
-                }
-            } else if (item.result_bytes < item.data.len) {
-                retry_pending = true;
-                var retry_desc = entry.desc;
-                retry_desc.offset += @intCast(item.result_bytes);
-                retry_desc.len -= @intCast(item.result_bytes);
-                retry_descs[retry_count] = retry_desc;
-                retry_count += 1;
-            } else if (entry.desc.buf_index != 0) {
-                if (did_dispatch) |dd| dd.* = true;
-                release_indices[release_count] = entry.desc.buf_index;
-                release_count += 1;
-            }
-        } else {
-            // 只有拥有者调用未以终态错误失败时，未触碰的后缀
-            // 才可重试。瞬时批次级错误
-            // 让描述符可供下一轮排空使用。
-            if (batch_error == null or isRetryableAppSendError(batch_error.?)) {
-                retry_pending = true;
-                retry_descs[retry_count] = entry.desc;
-                retry_count += 1;
-            } else {
-                std.log.warn("AppRuntime TX batch send failed conn_id={} err={any}", .{ item.handle, batch_error.? });
-                if (entry.desc.buf_index != 0) {
-                    release_indices[release_count] = entry.desc.buf_index;
-                    release_count += 1;
-                }
-            }
-        }
-    }
-    const retry_queued = if (retry_prefix)
-        app.enqueueTxRetryFrontBatch(retry_descs[0..retry_count])
-    else
-        app.enqueueTxRetryBatch(retry_descs[0..retry_count]);
-    if (!retry_queued) {
-        for (retry_descs[0..retry_count]) |retry_desc| {
-            _ = app.tx_retry_exhausted.fetchAdd(1, .monotonic);
-            std.log.err("AppRuntime TX retry FIFO exhausted conn_id={} (dropping response buffer)", .{retry_desc.conn_id});
-            if (retry_desc.buf_index != 0) {
-                release_indices[release_count] = retry_desc.buf_index;
-                release_count += 1;
-            }
-        }
-    }
-    if (release_count > 0) {
-        app.shm_pool.releaseBufferBatch(release_indices[0..release_count]);
-    }
-    return retry_pending;
+    var descs: [APP_TX_BATCH_CAPACITY]ShmDescriptor = undefined;
+    for (entries, 0..) |entry, i| descs[i] = entry.desc;
+    // Stage1 抽取:同步与异步收割共用同一 finalize(tx_drain_batch_async)。
+    return batch_async.finalizeTxBatchResults(app, descs[0..items.len], items, batch_error, retry_prefix, did_dispatch);
 }
 
 fn flushAppTxBatch(app: *App, entries: []const state.TxDispatchEntry, items: []AppSendBatchItem, retry_prefix: bool, did_dispatch: ?*bool) bool {
+    if (batch_async.copyAsyncEnabled(app)) {
+        if (batch_async.flushCopyBatchDispatched(app, entries, items, retry_prefix, did_dispatch)) |retry| return retry;
+    }
     return flushAppTxBatchWith(app, entries, items, retry_prefix, sendAppBatchProduction, did_dispatch);
 }
 

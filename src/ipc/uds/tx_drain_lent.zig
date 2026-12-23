@@ -175,14 +175,12 @@ fn sendAppLentBatchProduction(app: *App, items: []AppSendLentBatchItem) anyerror
     return zig_api.sendLentBatchMultiForApp(app, items);
 }
 
-fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool, send_batch: SendAppLentBatchFn) bool {
+/// 同步路径与 Stage1 异步收割共用的收尾：按逐项结果（或批次级错误）执行
+/// 错误分类、retry FIFO 回填、chunk 归还/状态迁移与计数。异步路径收割
+/// done 队列时对 slot 内的副本调用本函数，语义与同步返回完全一致。
+pub fn finalizeLentBatchResults(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, batch_error: ?anyerror, retry_prefix: bool, did_dispatch: ?*bool) bool {
     if (items.len == 0) return false;
     const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
-
-    var batch_error: ?anyerror = null;
-    send_batch(app, items) catch |err| {
-        batch_error = err;
-    };
 
     var retry_pending = false;
     var retry_descs: [APP_TX_BATCH_CAPACITY]ShmDescriptor = undefined;
@@ -236,12 +234,22 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
             }
         }
     }
+    _ = queueLentRetryDescriptors(app, retry_descs[0..retry_count], retry_prefix);
+    return retry_pending;
+}
+
+/// retry 描述符连续入队(队首或队尾由批次来源决定)+ chunk 状态迁移
+/// app_borrowed→retry_queued;FIFO 耗尽时按不可回收记账并计失败。
+/// 同步 finalize 与 Stage1 异步路径共用,保证两条路径的归还语义一致。
+pub fn queueLentRetryDescriptors(app: *App, descs: []const ShmDescriptor, retry_prefix: bool) bool {
+    if (descs.len == 0) return false;
+    const queue_count = @max(cfg_injection.get().af_xdp_queue_count, 1);
     const retry_queued = if (retry_prefix)
-        app.enqueueTxRetryFrontBatch(retry_descs[0..retry_count])
+        app.enqueueTxRetryFrontBatch(descs)
     else
-        app.enqueueTxRetryBatch(retry_descs[0..retry_count]);
+        app.enqueueTxRetryBatch(descs);
     if (retry_queued) {
-        for (retry_descs[0..retry_count]) |r_desc| {
+        for (descs) |r_desc| {
             const shard_idx = if (@import("../../runtime/app/app_handle.zig").resolve(r_desc.conn_id)) |b| b.shard_index else 0;
             const lend_q = @as(u32, shard_idx) % queue_count;
             const r_chunk = r_desc.buf_index;
@@ -249,7 +257,7 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
             _ = app.shm_pool.transitionChunkState(lend_q, r_chunk, r_gen, .app_borrowed, .retry_queued, @truncate(app.app_id), app.appGeneration());
         }
     } else {
-        for (retry_descs[0..retry_count]) |_| {
+        for (descs) |_| {
             // 描述符不标识其 UMEM 队列；连接
             // 所有权可能已消失，UMEM 索引可能重叠。
             app.recordUnreclaimedLent(1);
@@ -257,7 +265,16 @@ fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []App
             _ = state_obs.counters.tx_flush_lent_failed.fetchAdd(1, .monotonic);
         }
     }
-    return retry_pending;
+    return retry_queued;
+}
+
+fn flushAppLentBatchWith(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool, send_batch: SendAppLentBatchFn) bool {
+    if (items.len == 0) return false;
+    var batch_error: ?anyerror = null;
+    send_batch(app, items) catch |err| {
+        batch_error = err;
+    };
+    return finalizeLentBatchResults(app, entries, items, batch_error, retry_prefix, did_dispatch);
 }
 
 pub fn flushAppLentBatch(app: *App, entries: []const ShmDescriptor, items: []AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool) bool {

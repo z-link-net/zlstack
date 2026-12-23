@@ -202,7 +202,7 @@ pub fn driveCompletions(self: *StackRuntime, timeout_ms: i32) !usize {
 pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32) !usize {
     if (worker_id >= self.shards.len) return 0;
     const shard = &self.shards[worker_id];
-    const runtime_entry = self.runningRuntimeEntry(shard.runtime_context.runtime_id) orelse return 0;
+    const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse return 0;
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
     if (shard.queue_runtime) |queue_runtime| {
         if (queue_runtime.rxOwnerCommandDepth() != 0) {
@@ -229,8 +229,9 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
         };
         return 0;
     };
-    runtime_entry.last_heartbeat_ns = monotonicNowNs();
-    runtime_entry.last_progress_ns = monotonicNowNs();
+    const progress_now_ns = monotonicNowNs();
+    runtime_entry.last_heartbeat_ns = progress_now_ns;
+    runtime_entry.last_progress_ns = progress_now_ns;
     self.completion_sink.flushShard(@intCast(shard.shard_idx));
     if (shard.protocolEngine() != null and
         (shard.runtime_context.txDepth() != 0 or shard.pendingTxEnvelopeHint() != 0))
@@ -248,8 +249,12 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
 
 pub const runtimeIsRunning = __runtime_recovery.runtimeIsRunning;
 
-pub inline fn runningRuntimeEntry(self: *StackRuntime, runtime_id: u16) ?*runtime_registry_mod.RuntimeEntry {
-    const entry = self.runtime_registry.get(runtime_id) orelse return null;
+pub inline fn runningRuntimeEntry(self: *StackRuntime, ctx: *@import("runtime_context.zig").RuntimeContext) ?*runtime_registry_mod.RuntimeEntry {
+    if (ctx.runtime_entry_cache) |entry| {
+        if (entry.runtime_id == ctx.runtime_id) return if (entry.state == .running) entry else null;
+    }
+    const entry = self.runtime_registry.get(ctx.runtime_id) orelse return null;
+    ctx.runtime_entry_cache = entry;
     return if (entry.state == .running) entry else null;
 }
 
@@ -275,7 +280,7 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
     }
     var total: usize = 0;
     for (self.shards[0..active_shards]) |*shard| {
-        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context.runtime_id) orelse continue;
+        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse continue;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
         if (shard.queue_runtime) |queue_runtime| {
             _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, std.math.maxInt(usize)) catch |err| {

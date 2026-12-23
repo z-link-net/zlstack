@@ -86,6 +86,9 @@ pub const RuntimeContext = struct {
     app_handle: object_identity.AppRuntimeHandle = .{ .slot = 0, .generation = 1 },
     runtime_id: u16 = 0,
     generation: u32 = 0,
+    /// runningRuntimeEntry 的每 shard 查找缓存:registry 条目在进程生命周期内
+    /// 地址稳定,仅按 runtime_id 校验。
+    runtime_entry_cache: ?*@import("runtime_registry.zig").RuntimeEntry = null,
     engine: ?*zlink.Engine = null,
     sessions: session_mod.SessionTable = undefined,
     cc: CongestionControlState = .{ .bbr = zlink.bbr.Bbr.init(1460, 0) },
@@ -120,10 +123,11 @@ pub const RuntimeContext = struct {
     /// 同时不允许不同 worker 并发进入。
     execution_owner: std.atomic.Value(u64) = .init(0),
     execution_mode: std.atomic.Value(u8) = .init(@intFromEnum(ExecutionMode.app_worker)),
-    execution_depth: std.atomic.Value(u32) = .init(0),
-    /// 当前执行 owner 的 OS 线程见证。仅凭逻辑 worker
-    /// id 不足以授权 QueueOwner 池变更。
-    execution_thread: std.atomic.Value(u64) = .init(0),
+    /// STAGE3: 执行深度与 owner 线程见证合并为单原子字——高 32 位
+    /// thread_key(截断)、低 32 位 depth,0=未持有。原 execution_depth(u32)
+    /// + execution_thread(u64) 双 RMW 合并为单次 RMW(enterExecutionLoop
+    /// 每轮热路径,instructions 画像 self 2.38%)。
+    execution_state: std.atomic.Value(u64) = .init(0),
     execution_pad: CacheLinePad = .{},
 
     fn currentThreadKey() u64 {
@@ -136,9 +140,16 @@ pub const RuntimeContext = struct {
         return key;
     }
 
+    const EXEC_THREAD_SHIFT: u6 = 32;
+
+    /// 将 OS 线程见证打包进 execution_state 高 32 位。
+    inline fn packExecutionThread(thread_key: u64) u64 {
+        return @as(u64, @as(u32, @truncate(thread_key))) << EXEC_THREAD_SHIFT;
+    }
+
     pub fn configureExecutionOwner(self: *RuntimeContext, owner_id: u64, mode: ExecutionMode) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
-        if (self.execution_depth.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
         const current = self.execution_owner.load(.acquire);
         if (current == 0) {
             if (self.execution_owner.cmpxchgStrong(0, owner_key, .acq_rel, .acquire) != null)
@@ -155,7 +166,7 @@ pub const RuntimeContext = struct {
     pub fn revokeExecutionOwner(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
         if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
-        if (self.execution_depth.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
         self.execution_mode.store(@intFromEnum(ExecutionMode.draining), .release);
         self.execution_owner.store(0, .release);
     }
@@ -194,15 +205,16 @@ pub const RuntimeContext = struct {
         }
         if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
         if (self.execution_mode.load(.acquire) != mode_raw) return error.ExecutionModeMismatch;
-        const thread_key = currentThreadKey();
-        const depth = self.execution_depth.load(.acquire);
-        if (depth == 0) {
-            if (self.execution_thread.cmpxchgStrong(0, thread_key, .acq_rel, .acquire) != null)
+        const thread_bits = packExecutionThread(currentThreadKey());
+        const state = self.execution_state.load(.acquire);
+        if (state == 0) {
+            if (self.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire) != null)
                 return error.ExecutionOwnerBusy;
-        } else if (self.execution_thread.load(.acquire) != thread_key) {
+        } else if ((state >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) {
             return error.ExecutionOwnerBusy;
+        } else {
+            _ = self.execution_state.fetchAdd(1, .acq_rel);
         }
-        _ = self.execution_depth.fetchAdd(1, .acq_rel);
         if (st.depth == 0) {
             st.ctx = self;
             st.owner_key = owner_key;
@@ -225,19 +237,25 @@ pub const RuntimeContext = struct {
         }
         if (self.execution_owner.load(.acquire) != owner_key)
             return error.ExecutionOwnerMismatch;
-        const thread_key = currentThreadKey();
-        if (self.execution_thread.load(.acquire) != thread_key) return error.ExecutionOwnerBusy;
-        const depth = self.execution_depth.load(.acquire);
-        if (depth == 0) return error.ExecutionNotEntered;
-        if (depth == 1) self.execution_thread.store(0, .release);
-        _ = self.execution_depth.fetchSub(1, .release);
+        const thread_bits = packExecutionThread(currentThreadKey());
+        const state = self.execution_state.load(.acquire);
+        if (state == 0) return error.ExecutionNotEntered;
+        if ((state >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) return error.ExecutionOwnerBusy;
+        if (@as(u32, @truncate(state)) == 1) {
+            // 释放唯一持有者身份:CAS 清空,避免与并发进入者 cmpxchg(0→key) 竞争。
+            if (self.execution_state.cmpxchgStrong(thread_bits | 1, 0, .acq_rel, .acquire) != null)
+                return error.ExecutionOwnerBusy;
+        } else {
+            _ = self.execution_state.fetchSub(1, .release);
+        }
         if (tl_outer) st.* = .{};
     }
 
     pub fn executionThreadOwnsCurrent(self: *const RuntimeContext) bool {
         if (tlMatches(self)) return true;
-        return self.execution_depth.load(.acquire) != 0 and
-            self.execution_thread.load(.acquire) == currentThreadKey();
+        const state = self.execution_state.load(.acquire);
+        const thread_bits = packExecutionThread(currentThreadKey());
+        return state != 0 and (state >> EXEC_THREAD_SHIFT) == (thread_bits >> EXEC_THREAD_SHIFT);
     }
 
     pub fn executionOwner(self: *const RuntimeContext) u64 {
@@ -251,7 +269,7 @@ pub const RuntimeContext = struct {
 
     pub fn executionDepth(self: *const RuntimeContext) u32 {
         if (tlMatches(self)) return ExecutionTls.state.depth;
-        return self.execution_depth.load(.acquire);
+        return @as(u32, @truncate(self.execution_state.load(.acquire)));
     }
 
     pub fn enterConfiguredExecution(self: *RuntimeContext) ExecutionError!u64 {
@@ -355,7 +373,7 @@ pub const RuntimeContext = struct {
     /// 在 Queue Owner 回收属于失败 Runtime 的全部租约之后
     /// 重置协议状态。队列拥有的通道绑定保持不变。
     pub fn recover(self: *RuntimeContext) !void {
-        if (self.execution_depth.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
 
         // 在触碰当前 engine/table 之前构建替代会话表。
         // 若分配失败，旧上下文仍然有效，

@@ -128,6 +128,9 @@ pub const RealCtx = struct {
     rx_entries: u32 = 32768,
     tx_entries: u32 = 32768,
     poll_fd_calls: usize = 0,
+    /// STAGE3 NAPI 救活 kick 的上次执行时刻(monotonic ns;线程局部轮询者私有,
+    /// 单 IO worker 所有权,无需原子)。用于把 kick 频率钉在 ≤1k/s/线程。
+    last_napi_kick_ns: u64 = 0,
     /// 空闲阻塞模式下上次 sendto 安全网唤醒的时间戳（us，MONOTONIC）。
     /// 防止 NAPI 停摆后无人恢复（见 main.zig poll 的 P0-STALL-FIX 注释）。
     last_idle_wakeup_us: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),

@@ -26,6 +26,11 @@ pub fn publishAndDrain(self: *AppRuntimeWorker) !usize {
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker publish execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
     };
+    return publishAndDrainInExecution(self);
+}
+
+/// STAGE3: publishAndDrain 的内层实现——调用方须已持有执行上下文。
+pub fn publishAndDrainInExecution(self: *AppRuntimeWorker) !usize {
     const event_budget = self.cfg.engine_event_budget;
     const delivery_budget = self.cfg.shm_delivery_budget;
     const drained = try self.drainEngineSignalsBudgeted(event_budget);
@@ -63,6 +68,8 @@ pub fn driveCompletions(self: *AppRuntimeWorker, backend: @import("../../backend
         }
     }
     worker_telemetry_mod.maybeLogNoProgressWatchdog(self);
-    try self.driveEngine(backend, now_ns);
-    return publishAndDrain(self);
+    // STAGE3:本函数顶部已持有执行上下文(enterExecutionLoop),内层直调同一
+    // owner 保护下的实现，省掉每轮嵌套的 enter/leave 对。
+    try self.driveEngineInExecution(backend, now_ns);
+    return publishAndDrainInExecution(self);
 }

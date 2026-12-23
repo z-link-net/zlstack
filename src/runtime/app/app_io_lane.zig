@@ -425,6 +425,7 @@ pub const AppIoLane = struct {
     pub const bindingSnapshot = __lane_binding.bindingSnapshot;
 
     pub const bindingEpoch = __lane_binding.bindingEpoch;
+    pub const bindingCapabilityStamp = __lane_binding.bindingCapabilityStamp;
 
     pub const bindingCapability = __lane_binding.bindingCapability;
 

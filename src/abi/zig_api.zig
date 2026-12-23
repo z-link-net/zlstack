@@ -724,6 +724,10 @@ pub const sendToBatchMultiForApp = zig_api_io.sendToBatchMultiForApp;
 pub const sendLentForAppWithGen = zig_api_io.sendLentForAppWithGen;
 pub const sendLentForApp = zig_api_io.sendLentForApp;
 pub const sendLentBatchMultiForApp = zig_api_io.sendLentBatchMultiForApp;
+// Stage1 LENT 异步提交(SHM Ring Dataplane V2 方案)。
+pub const LentAsyncSubmitResult = zig_api_io.LentAsyncSubmitResult;
+pub const submitLentBatchAsync = zig_api_io.submitLentBatchAsync;
+pub const submitCopyBatchAsync = zig_api_io.submitCopyBatchAsync;
 pub const flushAllTx = zig_api_io.flushAllTx;
 pub const recv = zig_api_io.recv;
 pub const recvZc = zig_api_io.recvZc;

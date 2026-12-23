@@ -774,6 +774,8 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
     state.releaseAppId(app.app_id);
     app_registry.registry.global_apps_lock.unlock();
     state.markTxEpollRegistryDirty();
+    // Stage1:排空 LENT 异步在途批次(含 ingress 释放),再做池关闭。
+    @import("tx_drain_batch_async.zig").shutdownLentAsync(app);
     app.deinit();
     std.heap.c_allocator.destroy(app);
     return true;
