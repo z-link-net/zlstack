@@ -17,8 +17,11 @@ pub const RuntimeRxMailbox = struct {
 
     slots: []Slot,
     mask: usize,
-    enqueue_pos: std.atomic.Value(usize),
-    dequeue_pos: std.atomic.Value(usize),
+    // 生产者/消费者位置计数器分处独立 cache line：rxDepth() 每轮 load
+    // enqueue_pos（生产者 CAS），消费者 pop 每轮 store dequeue_pos，
+    // 相邻会跨核 false sharing。
+    enqueue_pos: std.atomic.Value(usize) align(64),
+    dequeue_pos: std.atomic.Value(usize) align(64),
 
     pub fn init(allocator: std.mem.Allocator, capacity_hint: usize) !Self {
         if (capacity_hint == 0) return error.InvalidCapacity;
@@ -91,6 +94,14 @@ pub const RuntimeRxMailbox = struct {
 
     pub fn capacity(self: *const Self) usize {
         return self.slots.len;
+    }
+
+    comptime {
+        // enqueue_pos（生产者 CAS）与 dequeue_pos（属主消费者写）须分处
+        // 不同 64B cache line，避免 rxDepth 每轮读与 pop 写互相跨核失效。
+        if (@offsetOf(Self, "enqueue_pos") / 64 == @offsetOf(Self, "dequeue_pos") / 64) {
+            @compileError("RuntimeRxMailbox enqueue/dequeue_pos must occupy distinct cache lines");
+        }
     }
 };
 

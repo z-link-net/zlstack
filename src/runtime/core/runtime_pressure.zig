@@ -64,7 +64,8 @@ pub fn pressureAwareCapability(self: *StackRuntime) PressureAwareCapability {
 
     result.runtime_contexts_ready = true;
     result.app_runtime_ios_ready = true;
-    for (self.runtime_registry.entries[0..self.runtime_registry.count]) |entry| {
+    for (self.runtime_registry.entries[0..self.runtime_registry.count]) |slot| {
+        const entry = slot.entry;
         const queue_id = entry.queue_id orelse {
             continue;
         };

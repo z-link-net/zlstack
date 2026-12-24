@@ -165,6 +165,12 @@ pub const App = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     rx_efd: i32 = -1,
     tx_efd: i32 = -1,
+    /// Stage3-①: per-worker RX 唤醒 eventfd（daemon 创建，register_app 响应
+    /// SCM_RIGHTS 下发）。RX 数据面唤醒按 (shard%shard_count)%worker_count
+    /// 直达归属 worker，消除共享 rx_efd 在 app 全部 worker epoll 上的惊群。
+    /// count==0 = 未协商，全部回退 rx_efd。
+    worker_rx_efds: [zabi.ipc.MAX_WORKER_RX_EFDS]i32 = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS,
+    worker_rx_efd_count: u32 = 0,
     has_shm_pool: bool = false,
     /// 注册协商：客户端请求 ABI>=3 且 daemon 支持 peer passthrough v2。
     peer_passthrough_v2: bool = false,
@@ -335,6 +341,22 @@ pub const App = struct {
             .rx = if (rx) |entry| entry.value else -1,
             .tx = if (tx) |entry| entry.value else -1,
         };
+    }
+
+    /// Stage3-①: sub-ring → app worker 的唤醒归属映射（纯函数，供
+    /// rxEfdForShard 与 appIsAwakeForShard 共用，保证两侧公式永不漂移）。
+    pub inline fn workerRxTargetIndex(shard_count: usize, worker_count: usize, shard_idx: usize) usize {
+        return @mod(@mod(shard_idx, shard_count), worker_count);
+    }
+
+    /// Stage3-①: 目标 app worker 的 RX 唤醒 fd；未协商/越界时回退共享 rx_efd。
+    pub fn rxEfdForShard(self: *App, shard_idx: usize) i32 {
+        const n: usize = @intCast(self.worker_rx_efd_count);
+        if (n == 0 or !self.has_shm_pool) return self.rx_efd;
+        const shard_count: usize = self.shm_pool.header.shard_count;
+        if (shard_count == 0 or n > self.worker_rx_efds.len) return self.rx_efd;
+        const efd = self.worker_rx_efds[workerRxTargetIndex(shard_count, n, shard_idx)];
+        return if (efd >= 0) efd else self.rx_efd;
     }
 
     pub fn runtimeRxEventFd(self: *App, conn_id: u64) ?i32 {
@@ -702,12 +724,28 @@ pub const App = struct {
         self.listeners.deinit();
         if (self.rx_efd >= 0) _ = std.os.linux.close(self.rx_efd);
         if (self.tx_efd >= 0) _ = std.os.linux.close(self.tx_efd);
+        for (0..@min(@as(usize, @intCast(self.worker_rx_efd_count)), self.worker_rx_efds.len)) |i| {
+            if (self.worker_rx_efds[i] >= 0) _ = std.os.linux.close(self.worker_rx_efds[i]);
+            self.worker_rx_efds[i] = -1;
+        }
+        self.worker_rx_efd_count = 0;
         if (self.pidfd >= 0) {
             _ = std.os.linux.close(self.pidfd);
             self.pidfd = -1;
         }
     }
 };
+
+test "app: workerRxTargetIndex matches sub-ring ownership contract" {
+    const testing = @import("std").testing;
+    // 1:1（worker==shard）：6%4=2 → 2%4=2
+    try testing.expectEqual(@as(usize, 2), App.workerRxTargetIndex(4, 4, 6));
+    // worker < shard 折叠：3%4=3 → 3%2=1
+    try testing.expectEqual(@as(usize, 1), App.workerRxTargetIndex(4, 2, 3));
+    // shard 回绕：4%4=0 → 0%3=0；5%4=1 → 1%3=1
+    try testing.expectEqual(@as(usize, 0), App.workerRxTargetIndex(4, 3, 4));
+    try testing.expectEqual(@as(usize, 1), App.workerRxTargetIndex(4, 3, 5));
+}
 
 test "app: computeDrainShard maps apps round-robin across shards" {
     // AppRuntime drain 从非零 shard 开始，避免第一个 App 永久占用

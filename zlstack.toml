@@ -165,9 +165,13 @@ io_idle_block_us = 1000
 # --- IO / processing 循环与休眠 ---
 # IO worker 深空闲判定阈值（毫秒）
 # io_idle_deep_block_ms = 5000
-# IO worker 常规 / 深空闲阻塞 poll 超时（秒）
+# IO worker 常规 / 深空闲阻塞 poll 超时（历史命名 _s，实际毫秒）
 # io_idle_poll_timeout_s = 1
 # io_idle_deep_poll_timeout_s = 5
+# AF_XDP 睡眠态 ppoll µs 超时（内核 zero-copy 下 poll(xsk_fd) 不按包唤醒，
+# 唤醒延迟实际=超时；µs 档压首包延迟。0=禁用回退毫秒档）
+# io_idle_poll_timeout_us = 250
+# io_idle_deep_poll_timeout_us = 0
 # IO worker 已关闭连接清理间隔（毫秒）
 # io_cleanup_interval_ms = 100
 # processing worker 清理间隔（毫秒）/ 空闲休眠（微秒）

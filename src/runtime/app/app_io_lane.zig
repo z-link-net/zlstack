@@ -77,6 +77,9 @@ pub const AppIoLane = struct {
     /// 最近一次发布的 binding，保留用于逻辑关闭之后或排空旧属主动作期间
     /// 的 detached 记录记账。它绝不会作为实时准入能力被返回。
     historical_binding_snapshot: ?binding.BindingSnapshot = null,
+    /// bindingCapabilityStamp() 的单字段缓存：绑定/关闭变更时刷新，
+    /// 避免 IO worker 每轮跨 3 条 cache line 读取 state/snapshot/epoch。
+    binding_stamp_cache: u64 = 0,
     state: State = .unclaimed,
     generation: u64 = 1,
     authority_cookie: u8 = 0,
@@ -204,6 +207,7 @@ pub const AppIoLane = struct {
             .binding_epoch = if (unbound) 0 else 1,
             .binding_snapshot = snapshot,
             .historical_binding_snapshot = snapshot,
+            .binding_stamp_cache = if (unbound) 0 else 1,
             .state = if (unbound) .unclaimed else .running,
             .detached_tx_registry = detached_registry,
             .detached_reclaim_directory = reclaim_directory,
@@ -565,6 +569,16 @@ pub const AppIoLane = struct {
         }
         self.rx_owner_commands.revokeBindingCapability();
         self.state = .closed;
+        self.refreshBindingCapabilityStamp();
+    }
+
+    /// 重新计算 binding_stamp_cache；任何修改 state/binding_snapshot/binding_epoch
+    /// 的路径都必须调用（目前仅 init/bind/close）。
+    pub inline fn refreshBindingCapabilityStamp(self: *AppIoLane) void {
+        self.binding_stamp_cache = if (self.state == .running and self.binding_snapshot != null)
+            self.binding_epoch
+        else
+            0;
     }
 
     /// 仅为适配器级描述符检查保留的后端身份。
@@ -693,6 +707,7 @@ pub const AppIoLane = struct {
         const old_queue = packet.lease_queue;
         const old_generation = packet.lease_generation;
         const old_lease_id = packet.lease_id;
+        var existing_slot = false;
         const slot = blk: {
             // 新的物理 RX 缓冲在本 lane 中没有活跃逻辑租约；
             // 直接走位图后备的空闲槽路径。只有携带本 lane 当前队列身份的包
@@ -704,12 +719,19 @@ pub const AppIoLane = struct {
             if (packet.lease_queue == self.backend_queue_id and
                 packet.lease_generation != 0 and packet.lease_id != 0)
             {
-                if (self.leaseSlotById(packet_id)) |existing| break :blk existing;
+                if (self.leaseSlotById(packet_id)) |existing| {
+                    existing_slot = true;
+                    break :blk existing;
+                }
             }
             const free = self.findFreeLeaseSlot(leaseHash(packet_id)) orelse return error.LeaseTableFull;
             break :blk &self.leases[free];
         };
-        if (slot.used) {
+        // leaseSlotById 仅返回 used 槽；findFreeLeaseSlot 仅返回 lease_hot.used==0
+        // 的槽（镜像由 markLeaseBusy/markLeaseFreeSlot 严格同步）。用路径标志
+        // 代替读取 288B LeaseSlot 上独立的 slot.used 缓存行，避免新准入随机
+        // 触碰该行造成额外 cache miss。
+        if (existing_slot) {
             slot.lease.release(slot.lease.lease_id) catch {
                 swallowed.note(.runtime_best_effort);
             };

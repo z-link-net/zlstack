@@ -23,6 +23,7 @@ const app_context_rx_drain_mod = @import("app_context_rx_drain.zig");
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 const build_options = @import("build_options");
 const pipeline = @import("../../observability/pipeline_counters.zig");
+const PaddedAtomic = @import("../../common/cache_line_atomic.zig").PaddedAtomic;
 
 /// App shard 维度诊断分桶数：覆盖 app_shard_count 上限（16）。
 const APP_SHARD_DIAG_BUCKETS: usize = 16;
@@ -176,10 +177,12 @@ pub const AppContext = struct {
     is_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// 每分片的单调 worker 唤醒序号。生产者在 futex 唤醒前递增它；
     /// worker 使用定时等待，使仅靠定时器的推进仍有界。
-    worker_wake_seq: [APP_SHARD_DIAG_BUCKETS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** APP_SHARD_DIAG_BUCKETS,
+    /// 按 cache line 隔离：多个 IO worker 唤醒不同分片时的 fetchAdd
+    /// 以及各 AppShard worker 的 sleeping 切换不再伪共享同一行。
+    worker_wake_seq: [APP_SHARD_DIAG_BUCKETS]PaddedAtomic(u32, 0) = [_]PaddedAtomic(u32, 0){.{}} ** APP_SHARD_DIAG_BUCKETS,
     /// 跟踪每分片当前睡眠的 worker，使生产者能在活跃流量轮询轮次中
     /// 完全跳过 futex(WAKE) 系统调用。
-    worker_sleeping: [APP_SHARD_DIAG_BUCKETS]std.atomic.Value(bool) = [_]std.atomic.Value(bool){std.atomic.Value(bool).init(false)} ** APP_SHARD_DIAG_BUCKETS,
+    worker_sleeping: [APP_SHARD_DIAG_BUCKETS]PaddedAtomic(bool, false) = [_]PaddedAtomic(bool, false){.{}} ** APP_SHARD_DIAG_BUCKETS,
     sleeping_workers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     ingress_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_failure_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(rx_batch_mod.Reason.none)),
@@ -410,8 +413,10 @@ pub const AppContext = struct {
         // 使 recv_ready 事件路由到其属主分片。
         for (stack.app_shards, 0..) |*shard, i| {
             shard.protocol.setCompletionSink(onRuntimeCompletion, @ptrCast(&self.shard_completion_ctxs[i]));
+            // 协议命令通道按 App shard 独立：唤醒只针对该分片对应 worker，
+            // 不再每次 enqueue 把全部睡眠 worker 都唤醒（减少 futex/rq 锁争用）。
+            shard.protocol.setProtocolCommandWakeFn(wakeWorkerForShardCallback, @ptrCast(&self.shard_completion_ctxs[i]));
         }
-        stack.setProtocolCommandWakeFn(wakeWorkerCallback, @ptrCast(self));
         return self;
     }
 
@@ -590,9 +595,9 @@ pub const AppContext = struct {
         }
     }
 
-    fn wakeWorkerCallback(user_data: *anyopaque) void {
-        const self: *AppContext = @ptrCast(@alignCast(user_data));
-        self.wakeWorkers();
+    fn wakeWorkerForShardCallback(user_data: *anyopaque) void {
+        const sink: *ShardCompletionSink = @ptrCast(@alignCast(user_data));
+        sink.ctx.wakeWorker(sink.shard_index);
     }
 
     /// 从 IO 平面进入 App worker 池的边沿。IO worker
@@ -612,7 +617,7 @@ pub const AppContext = struct {
         _ = self.worker_wake_seq[shard_index].fetchAdd(1, .release);
         if (!self.worker_sleeping[shard_index].load(.acquire)) return;
         _ = std.os.linux.futex(
-            @ptrCast(&self.worker_wake_seq[shard_index]),
+            @ptrCast(&self.worker_wake_seq[shard_index].inner),
             .{ .cmd = .WAKE, .private = true },
             1,
             .{ .val2 = 0 },
@@ -1093,7 +1098,9 @@ pub const AppContext = struct {
                                 const push_res = app.shm_pool.rxPushShardDetailed(shard_index, desc);
                                 if (push_res == .ok) {
                                     _ = self.path_delivery_committed.fetchAdd(1, .monotonic);
-                                    const efd = app.runtimeRxEventFd(conn_id) orelse app.rx_efd;
+                                    var efd = app.runtimeRxEventFd(conn_id) orelse app.rx_efd;
+                                    // Stage3-①: 共享通道 fd 替换为归属 worker 的 per-worker efd。
+                                    if (efd == app.rx_efd) efd = app.rxEfdForShard(@as(usize, shard_index));
                                     if (efd != -1 and !uds_state.appDeliveryAwake(app, @as(usize, shard_index), efd)) {
                                         var val: u64 = 1;
                                         _ = std.os.linux.write(efd, @ptrCast(&val), @sizeOf(u64));

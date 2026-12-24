@@ -6,7 +6,6 @@ const std = @import("std");
 const config_access = @import("../../config_access.zig");
 const counters = @import("counters.zig");
 const pipeline_counters = @import("../../observability/pipeline_counters.zig");
-const free_ring_manager = @import("free_ring_manager.zig");
 const tx_path = @import("tx_path.zig");
 const types_mod = @import("types.zig");
 const umem = @import("umem.zig");
@@ -59,6 +58,22 @@ fn doSysPollMulti(pfds: []std.posix.pollfd, timeout: i32) usize {
     return std.os.linux.poll(pfds.ptr, pfds.len, timeout);
 }
 
+fn doSysPollNs(pfds: []std.posix.pollfd, timeout_ns: u64) usize {
+    counters.incPollSysCalls();
+    var ts = std.os.linux.timespec{
+        .sec = @intCast(timeout_ns / std.time.ns_per_s),
+        .nsec = @intCast(timeout_ns % std.time.ns_per_s),
+    };
+    return std.os.linux.syscall5(
+        std.os.linux.SYS.ppoll,
+        @intFromPtr(pfds.ptr),
+        pfds.len,
+        @intFromPtr(&ts),
+        0,
+        @sizeOf(std.os.linux.sigset_t),
+    );
+}
+
 /// STAGE3 共享的 RX 静默连续轮计数：yield 退避、NAPI 快速路径与节流统一
 /// 使用同一活跃度信号（单轮 ring 空不代表静默——包被即时消费）。
 threadlocal var rx_quiet_streak: u32 = 0;
@@ -70,6 +85,19 @@ pub threadlocal var blocking_extra_fd: i32 = -1;
 
 pub fn setBlockingExtraFd(fd: i32) void {
     blocking_extra_fd = fd;
+}
+
+/// 睡眠态阻塞 poll 的 µs 粒度超时（0=回退 poll() 毫秒超时）。
+/// 实测（ixgbe zero-copy 内核路径）：包进入 RX ring 时 poll(xsk_fd) 几乎
+/// 不早返回，睡眠唤醒实际靠超时——1ms/5ms 超时直接给低中载首包加
+/// ~0.5-5ms 延迟（strace 实证 c1 场景 poll 大量 =0 Timeout）。waitOn 按
+/// io_idle_(deep_)poll_timeout_us 分档下发，用 ppoll 把唤醒延迟压到 µs 级；
+/// eventfd/ready_efd 事件唤醒不受影响，timeout 上限仍被毫秒档钳制。
+/// threadlocal：与 blocking_extra_fd 同生命周期。
+pub threadlocal var blocking_poll_timeout_ns: u64 = 0;
+
+pub fn setBlockingPollTimeoutNs(ns: u64) void {
+    blocking_poll_timeout_ns = ns;
 }
 
 /// 排空 eventfd 计数，避免计数器残留导致下次 poll 立即返回（忙轮询）。
@@ -121,10 +149,13 @@ pub fn poll(timeout_ms: i32) !usize {
         return error.BackendUnavailable;
     };
     const ctx = main.current_ctx orelse return error.BackendUnavailable;
+    // 本函数内 poll_fd_calls 只由本轮递增，缓存到局部变量避免每轮多次
+    // 重新读取 TLS ctx 指针与远端字段（每轮 4+ 次 load）。
+    const poll_calls_before = ctx.poll_fd_calls;
     // P0-8QUEUE-FIX: 周期性重试 XSK map 注册。注册成功后的 callback 会
     // 触发全局 listener projection；每轮重复执行会把 bitset 扫描放进 RX
     // 热路径，因此只保留有界重试窗口。
-    if ((ctx.poll_fd_calls & 1023) == 0) main.ensureMapRegistered();
+    if ((poll_calls_before & 1023) == 0) main.ensureMapRegistered();
     types_mod.assertOwner(ctx) catch {
         std.log.err("poll: queue owner mismatch queue={}", .{ctx.queue});
         return error.BackendUnavailable;
@@ -133,7 +164,7 @@ pub fn poll(timeout_ms: i32) !usize {
     // P0-诊断: 周期性输出 AF_XDP socket 级别统计（每 4096 次 poll 输出一次）。
     // 默认关闭：压测中每队列持续 getsockopt + 大行 warn 格式化会进入 5MB 级日志，
     // 明显消耗 CPU 并放大尾延迟；仅在 debug=true 时开启。
-    if (config_access.get().debug and main.current_ctx.?.poll_fd_calls % 4096 == 0 and main.current_ctx.?.poll_fd_calls > 0) {
+    if (config_access.get().debug and poll_calls_before % 4096 == 0 and poll_calls_before > 0) {
         if (main.current_ctx.?.xsk_fd) |fd| {
             var stats_val: xdp_statistics = undefined;
             var optlen: std.os.linux.socklen_t = @sizeOf(xdp_statistics);
@@ -217,7 +248,8 @@ pub fn poll(timeout_ms: i32) !usize {
             }
         }
     }
-    main.current_ctx.?.poll_fd_calls +%= 1;
+    const poll_fd_calls = poll_calls_before +% 1;
+    ctx.poll_fd_calls = poll_fd_calls;
 
     // ROOT-CAUSE-FIX 2026-07-28: 周期性 sched_yield() 防止 softirq 饥饿。
     // use_need_wakeup=false 下 NAPI 靠 IRQ → softirq 调度。4 shard busy-poll
@@ -233,7 +265,7 @@ pub fn poll(timeout_ms: i32) !usize {
     {
         // STAGE3:直接使用文件级共享 threadlocal 活跃度计数(见 rx_quiet_streak)。
         // 检测空闲：如果 RX ring 为空，增加 idle_count，否则重置
-        if (main.current_ctx.?.rx_ring) |rx| {
+        if (ctx.rx_ring) |rx| {
             const r_cons = rx.consumer.*;
             const r_prod = @atomicLoad(u32, rx.producer, .acquire);
             const rx_occ = r_prod -% r_cons;
@@ -244,7 +276,7 @@ pub fn poll(timeout_ms: i32) !usize {
             }
         }
         const yield_mask: u32 = if (rx_quiet_streak >= 64) 31 else 0x3ff;
-        if ((main.current_ctx.?.poll_fd_calls & yield_mask) == 0) {
+        if ((poll_fd_calls & yield_mask) == 0) {
             _ = std.os.linux.sched_yield();
         }
         // P0-STALL-FIX 2026-08-25: 条件 NAPI kick。当 HW RX 描述符环已满而
@@ -258,19 +290,19 @@ pub fn poll(timeout_ms: i32) !usize {
         // 不满足，导致 HW ring 卡死时没有任何 NAPI kick 恢复。
         // 卡住时每 64 次 poll kick 一次（~64ms @ 1000 poll/s）；活跃期
         // （rx_occ > 0）不 kick，零开销。
-        if ((main.current_ctx.?.poll_fd_calls & 63) == 0) {
-            if (main.current_ctx.?.rx_ring) |rx| {
+        if ((poll_fd_calls & 63) == 0) {
+            if (ctx.rx_ring) |rx| {
                 const r_cons = rx.consumer.*;
                 const r_prod = @atomicLoad(u32, rx.producer, .acquire);
                 if (r_prod -% r_cons == 0) {
-                    if (main.current_ctx.?.fill_ring) |fill| {
+                    if (ctx.fill_ring) |fill| {
                         const f_prod = @atomicLoad(u32, fill.producer, .acquire);
                         const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
                         const fill_capacity = fill.mask + 1;
-                        const rx_depth = main.current_ctx.?.rx_entries;
+                        const rx_depth = ctx.rx_entries;
                         const hw_ring_full_lvl = fill_capacity -% rx_depth;
                         if (f_prod -% f_cons <= hw_ring_full_lvl + 512) {
-                            if (main.current_ctx.?.xsk_fd) |fd| {
+                            if (ctx.xsk_fd) |fd| {
                                 _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
                             }
                         }
@@ -282,11 +314,9 @@ pub fn poll(timeout_ms: i32) !usize {
 
     main.processCompletionRing();
 
-    // 归还的 UMEM 帧已由其释放回调发布。
-    const poll_flush = free_ring_manager.flushPendingForCtx(ctx);
-    if (poll_flush.owner_mismatches != 0) {
-        std.log.err("af_xdp.poll: FreeRing owner mismatches: {any}", .{poll_flush});
-    }
+    // 归还的 UMEM 帧由同轮 driveEngine->recvBatchPkt(doRecvBatchPkt) 中的
+    // flushPendingForCtx 统一冲入 Fill Ring；poll 内不再重复 drainQueue
+    // （同为每轮调用，profile 中 free_ring drainQueue 曾占 ~1.5% daemon 采样）。
 
     // P1-稳定性: 检查并补充Fill Ring
     if (ctx.fill_ring) |fill| {
@@ -392,7 +422,10 @@ pub fn poll(timeout_ms: i32) !usize {
                 };
                 nfds = 2;
             }
-            const prc = doSysPollMulti(pfds[0..nfds], timeout_ms);
+            const prc = if (blocking_poll_timeout_ns > 0)
+                doSysPollNs(pfds[0..nfds], blocking_poll_timeout_ns)
+            else
+                doSysPollMulti(pfds[0..nfds], timeout_ms);
             if (prc > 0) counters.incPollWake();
             // 跨 shard 唤醒后排空 eventfd 计数器，防止残留导致下一轮 poll 立即返回。
             if (extra_fd != -1 and (pfds[1].revents & std.posix.POLL.IN) != 0) {
@@ -509,7 +542,7 @@ pub fn poll(timeout_ms: i32) !usize {
         // (RX 恒空)下按轮次计数反而在静默期持续高频。时间下限统一覆盖两类场景:
         // 活跃期与静默期 kick 均 ≤1k/s/线程,恢复延迟 ≤1ms。
         // 时钟读取短路:仅在轮次候选(32)时取钟,避免每轮 clock_gettime 开销。
-        const now_ns_kick = if ((ctx.poll_fd_calls % 32) == 0) monotonicNowNs() else 0;
+        const now_ns_kick = if ((poll_fd_calls % 32) == 0) monotonicNowNs() else 0;
         const kick_due = now_ns_kick != 0 and (now_ns_kick -% ctx.last_napi_kick_ns >= 1_000_000);
         if (kick_due) {
             ctx.last_napi_kick_ns = now_ns_kick;

@@ -203,25 +203,31 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
     if (worker_id >= self.shards.len) return 0;
     const shard = &self.shards[worker_id];
     const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse return 0;
+    // 整轮 IO 驱动（driveCompletions + SHM 转发 + flushTxAgg + cleanup）共用一次
+    // 执行上下文进入：内层 enterExecutionLoop/advance 走 TLS 嵌套快路径，避免
+    // 每轮多次 execution_state CAS RMW；同时把 SHM 转发纳入 owner 保护。
+    var execution_entered = false;
+    if (shard.enterExecutionLoop()) |_| {
+        execution_entered = true;
+    } else |_| {}
+    defer if (execution_entered) {
+        shard.runtime_context.leaveExecution(shard.worker_id) catch |err| {
+            std.log.err("queue-local Runtime {} execution release failed: {}", .{ shard.queue_id, err });
+        };
+    };
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-    if (shard.queue_runtime) |queue_runtime| {
-        if (queue_runtime.rxOwnerCommandDepth() != 0) {
-            // 必须把已入队的源 owner 命令尽量排空：单次 RX ingest 可能产生
-            // protocol_ingest_budget（自适应上限 2048）条 commit，固定 256
-            // 预算会让待处理账本累积至 8192 满载并开始丢包（高频队列先暴露）。
-            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, std.math.maxInt(usize)) catch |err| {
-                std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
-                return 0;
-            };
-        }
-    }
+    // rxOwnerCommands 由同轮 driveEngineInExecution 顶部以 maxInt 预算排空
+    // （driveCompletions -> driveEngine 必经），此处不再重复检查/排空同一邮箱。
     if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
         _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
             std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
             return 0;
         };
     }
-    const work = shard.driveCompletions(self.backend, timeout_ms) catch |err| {
+    const work = (if (execution_entered)
+        shard.driveCompletionsInExecution(self.backend, timeout_ms)
+    else
+        shard.driveCompletions(self.backend, timeout_ms)) catch |err| {
         if (err == error.ExecutionOwnerBusy) return 0;
         std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
         self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
@@ -229,7 +235,9 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
         };
         return 0;
     };
-    const progress_now_ns = monotonicNowNs();
+    // heartbeat 复用 driveCompletions 每 8 轮刷新的 last_now_ns，省去每轮
+    // 一次 clock_gettime（watchdog 为秒级窗口，µs~ms 级偏差无影响）。
+    const progress_now_ns = shard.last_now_ns;
     runtime_entry.last_heartbeat_ns = progress_now_ns;
     runtime_entry.last_progress_ns = progress_now_ns;
     self.completion_sink.flushShard(@intCast(shard.shard_idx));
@@ -301,8 +309,9 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
             };
             continue;
         };
-        runtime_entry.last_heartbeat_ns = monotonicNowNs();
-        runtime_entry.last_progress_ns = monotonicNowNs();
+        const progress_now_ns = monotonicNowNs();
+        runtime_entry.last_heartbeat_ns = progress_now_ns;
+        runtime_entry.last_progress_ns = progress_now_ns;
         cleanupClosedConns(self, shard);
     }
     return total;

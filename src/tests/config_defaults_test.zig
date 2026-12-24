@@ -108,6 +108,8 @@ test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
     try std.testing.expectEqual(@as(u32, 5000), cfg_default.io_idle_deep_block_ms);
     try std.testing.expectEqual(@as(u32, 1), cfg_default.io_idle_poll_timeout_s);
     try std.testing.expectEqual(@as(u32, 5), cfg_default.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 250), cfg_default.io_idle_poll_timeout_us);
+    try std.testing.expectEqual(@as(u32, 0), cfg_default.io_idle_deep_poll_timeout_us);
     try std.testing.expectEqual(@as(u32, 100), cfg_default.io_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 5), cfg_default.processing_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 1000), cfg_default.processing_idle_sleep_us);
@@ -124,6 +126,8 @@ test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
         \\io_idle_deep_block_ms = 3000
         \\io_idle_poll_timeout_s = 2
         \\io_idle_deep_poll_timeout_s = 4
+        \\io_idle_poll_timeout_us = 300
+        \\io_idle_deep_poll_timeout_us = 0
         \\io_cleanup_interval_ms = 50
         \\processing_cleanup_interval_ms = 8
         \\processing_idle_sleep_us = 500
@@ -144,6 +148,8 @@ test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
     try std.testing.expectEqual(@as(u32, 3000), cfg.io_idle_deep_block_ms);
     try std.testing.expectEqual(@as(u32, 2), cfg.io_idle_poll_timeout_s);
     try std.testing.expectEqual(@as(u32, 4), cfg.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 300), cfg.io_idle_poll_timeout_us);
+    try std.testing.expectEqual(@as(u32, 0), cfg.io_idle_deep_poll_timeout_us);
     try std.testing.expectEqual(@as(u32, 50), cfg.io_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 8), cfg.processing_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 500), cfg.processing_idle_sleep_us);

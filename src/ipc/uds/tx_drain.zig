@@ -974,11 +974,15 @@ fn sampleDeliveryQueueDepth(app: *App) void {
     }
 }
 
-fn takeTxWork(work_flag: *std.atomic.Value(bool), force_scan: bool) bool {
+fn takeTxWork(work_flag: anytype, force_scan: bool) bool {
     // 在扫描前消费当前通知。扫描运行期间
     // 发布的生产者会为下一轮扫描留下新的 true 位；
     // 之后用 CAS 清除 true 可能抹掉并发的 true。
-    return if (force_scan) true else work_flag.swap(false, .acq_rel);
+    // 先 load 快速判空，避免空轮每次都做 xchg；load(false) 后新置的 true
+    // 会保留到下一轮（本轮无需扫描，因消费发生在 load 之前）。
+    if (force_scan) return true;
+    if (!work_flag.load(.acquire)) return false;
+    return work_flag.swap(false, .acq_rel);
 }
 
 test "tx_drain: TX work published during a drain remains pending for the next scan" {

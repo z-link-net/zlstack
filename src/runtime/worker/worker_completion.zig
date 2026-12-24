@@ -43,6 +43,12 @@ pub fn driveCompletions(self: *AppRuntimeWorker, backend: @import("../../backend
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker completion execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
     };
+    return driveCompletionsInExecution(self, backend, timeout_ms);
+}
+
+/// 调用方须已持有执行上下文（owner 保护由外层承担）。供 driveQueueLocalShard
+/// 在整轮 IO 驱动外层进入后直调，避免内层重复 enter/leave。
+pub fn driveCompletionsInExecution(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, timeout_ms: i32) !usize {
     const cfg = self.cfg;
     // P0-CPU-OPT 2026-08-01: clock_gettime 节流。KVM 虚拟化环境下
     // clock_gettime 内核路径 ~15µs/次（pvclock/ktime 链），忙轮询每轮
@@ -67,9 +73,13 @@ pub fn driveCompletions(self: *AppRuntimeWorker, backend: @import("../../backend
             }
         }
     }
-    worker_telemetry_mod.maybeLogNoProgressWatchdog(self);
-    // STAGE3:本函数顶部已持有执行上下文(enterExecutionLoop),内层直调同一
-    // owner 保护下的实现，省掉每轮嵌套的 enter/leave 对。
+    // 诊断看门狗按 64 轮采样：其 4 项 stage 计数/连接数读取与快照写回在
+    // 每轮调用时占 ~0.85% daemon 采样；停滞判定仍由真实时间 1s 节流兜底。
+    if ((self.completion_poll_tick & 63) == 0) {
+        worker_telemetry_mod.maybeLogNoProgressWatchdog(self);
+    }
+    // 调用方(外层 driveCompletions / driveQueueLocalShard)已持有执行上下文,
+    // 内层直调同一 owner 保护下的实现，省掉每轮嵌套的 enter/leave 对。
     try self.driveEngineInExecution(backend, now_ns);
     return publishAndDrainInExecution(self);
 }

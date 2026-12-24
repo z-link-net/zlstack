@@ -659,7 +659,7 @@ pub const AppStackManager = struct {
                                 .nsec = @intCast(sleep_ns % std.time.ns_per_s),
                             };
                             _ = std.os.linux.futex(
-                                @ptrCast(&ctx.worker_wake_seq[shard_index]),
+                                @ptrCast(&ctx.worker_wake_seq[shard_index].inner),
                                 .{ .cmd = .WAIT, .private = true },
                                 observed,
                                 .{ .timeout = &timeout },

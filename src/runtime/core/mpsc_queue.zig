@@ -13,10 +13,12 @@ pub fn MpscQueue(comptime T: type) type {
         buffer: []T,
         // 容量掩码，用于快速取模
         mask: usize,
-        // 写指针，生产者写入位置
-        head: std.atomic.Value(usize),
-        // 读指针，消费者读取位置
-        tail: std.atomic.Value(usize),
+        // 写指针，生产者写入位置。与 tail/lock 隔离到独立 cache line：
+        // 属主消费者每轮写 tail，生产者每轮写 head + CAS lock，若同处
+        // 一行会形成跨核 false sharing（driveEngine/len 每轮命中该行）。
+        head: std.atomic.Value(usize) align(64),
+        // 读指针，消费者读取位置（独立 cache line）
+        tail: std.atomic.Value(usize) align(64),
         // 并发自旋锁
         lock: std.atomic.Value(bool),
 
@@ -136,6 +138,14 @@ pub fn MpscQueue(comptime T: type) type {
         // 返回队列总容量
         pub fn capacity(self: *const Self) usize {
             return self.buffer.len;
+        }
+
+        comptime {
+            // 保护跨核布局：head（生产者写）与 tail（消费者写）必须分处不同
+            // 64B cache line，否则属主每轮 drain 会与生产者互相失效同一行。
+            if (@offsetOf(Self, "head") / 64 == @offsetOf(Self, "tail") / 64) {
+                @compileError("MpscQueue head/tail must occupy distinct cache lines");
+            }
         }
     };
 }

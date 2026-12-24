@@ -39,6 +39,7 @@ pub fn bindBackendQueueWithAffinity(
     if (old_snapshot != null) {
         self.state = .draining;
         self.binding_snapshot = null;
+        self.refreshBindingCapabilityStamp();
         self.rx_owner_commands.revokeBindingCapability();
         if (self.hasInflightState()) {
             self.state = old_state;
@@ -47,6 +48,7 @@ pub fn bindBackendQueueWithAffinity(
             self.backend_queue_id = old_backend_queue_id;
             self.worker_id = old_worker_id;
             self.binding_epoch = old_binding_epoch;
+            self.refreshBindingCapabilityStamp();
             self.rx_owner_commands = owner_mailbox.OwnerMailbox(rx_owner_command.RxOwnerCommand).initStatic(
                 &self.rx_owner_command_storage,
                 old_backend_queue_id,
@@ -63,6 +65,7 @@ pub fn bindBackendQueueWithAffinity(
         self.backend_queue_id = old_backend_queue_id;
         self.worker_id = old_worker_id;
         self.binding_epoch = old_binding_epoch;
+        self.refreshBindingCapabilityStamp();
         self.rx_owner_commands = owner_mailbox.OwnerMailbox(rx_owner_command.RxOwnerCommand).initStatic(
             &self.rx_owner_command_storage,
             old_backend_queue_id,
@@ -83,6 +86,7 @@ pub fn bindBackendQueueWithAffinity(
     self.binding_snapshot = snapshot;
     self.historical_binding_snapshot = snapshot;
     self.state = .running;
+    self.refreshBindingCapabilityStamp();
     self.rx_owner_commands = owner_mailbox.OwnerMailbox(rx_owner_command.RxOwnerCommand).initStatic(
         &self.rx_owner_command_storage,
         backend_queue_id,
@@ -137,10 +141,10 @@ pub fn bindingEpoch(self: *const AppIoLane) u64 {
 
 /// 廉价绑定版本戳:state 非 running 或快照为空时为 0,否则为 binding_epoch。
 /// 调用方据此跳过每轮 BindingCapability(48B) 复制与模式重算。
+/// 读取单字段缓存（AppIoLane.refreshBindingCapabilityStamp 维护），避免每轮
+/// 跨 3 条 cache line 读 state/binding_snapshot/binding_epoch。
 pub fn bindingCapabilityStamp(self: *const AppIoLane) u64 {
-    if (self.state != .running) return 0;
-    if (self.binding_snapshot == null) return 0;
-    return self.binding_epoch;
+    return self.binding_stamp_cache;
 }
 
 pub fn bindingCapability(self: *const AppIoLane) ?binding.BindingCapability {

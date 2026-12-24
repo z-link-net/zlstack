@@ -451,9 +451,15 @@ fn bootInitSharedCaches(
     };
 }
 
-pub fn getOrInit() *runtime.StackRuntime {
+/// 热路径入口：已初始化时内联完成一次 acquire 加载并返回（避免每个
+/// waitOn/forwardShmTraffic 调用的函数调用开销）；冷启动初始化拆到
+/// getOrInitSlow，避免把大函数内联进所有调用点。
+pub inline fn getOrInit() *runtime.StackRuntime {
     if (getOrNull()) |rt| return rt;
+    return getOrInitSlow();
+}
 
+fn getOrInitSlow() *runtime.StackRuntime {
     std.log.info("getOrInit: waiting for lock...", .{});
     while (g_server_context.init_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
         _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = 1 * 1000 * 1000 }, null);
@@ -669,7 +675,8 @@ pub fn shutdown() void {
         mgmt_api.stop();
         rt.state = .shutting_down;
         observability.emitDiagLine(rt);
-        for (rt.runtime_registry.entries[0..rt.runtime_registry.count]) |entry| {
+        for (rt.runtime_registry.entries[0..rt.runtime_registry.count]) |slot| {
+            const entry = slot.entry;
             if (entry.state == .running) rt.runtime_registry.stop(entry.runtime_id) catch {
                 swallowed.note(.runtime_best_effort);
             };

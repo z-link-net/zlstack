@@ -206,13 +206,10 @@ pub const RuntimeContext = struct {
         if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
         if (self.execution_mode.load(.acquire) != mode_raw) return error.ExecutionModeMismatch;
         const thread_bits = packExecutionThread(currentThreadKey());
-        const state = self.execution_state.load(.acquire);
-        if (state == 0) {
-            if (self.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire) != null)
+        // 直接用 cmpxchg 的结果替代前置 load：稳态 0→held 只需一次原子 RMW。
+        if (self.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire)) |actual| {
+            if ((actual >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT))
                 return error.ExecutionOwnerBusy;
-        } else if ((state >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) {
-            return error.ExecutionOwnerBusy;
-        } else {
             _ = self.execution_state.fetchAdd(1, .acq_rel);
         }
         if (st.depth == 0) {
@@ -226,14 +223,20 @@ pub const RuntimeContext = struct {
     pub fn leaveExecution(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
         const st = &ExecutionTls.state;
-        var tl_outer = false;
         if (tlMatches(self)) {
             if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
             if (st.depth > 1) {
                 st.depth -= 1;
                 return;
             }
-            tl_outer = true;
+            if (self.execution_owner.load(.acquire) != owner_key)
+                return error.ExecutionOwnerMismatch;
+            // TLS 外层释放：state 由本线程以 depth=1 持有且高位线程键即本线程，
+            // 单写者可直接 release 清空，省去每轮 leave 的 CAS RMW（并发进入者
+            // 仅能在 state==0 时经 cmpxchg 获取）。
+            self.execution_state.store(0, .release);
+            st.* = .{};
+            return;
         }
         if (self.execution_owner.load(.acquire) != owner_key)
             return error.ExecutionOwnerMismatch;
@@ -242,13 +245,11 @@ pub const RuntimeContext = struct {
         if (state == 0) return error.ExecutionNotEntered;
         if ((state >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) return error.ExecutionOwnerBusy;
         if (@as(u32, @truncate(state)) == 1) {
-            // 释放唯一持有者身份:CAS 清空,避免与并发进入者 cmpxchg(0→key) 竞争。
-            if (self.execution_state.cmpxchgStrong(thread_bits | 1, 0, .acq_rel, .acquire) != null)
-                return error.ExecutionOwnerBusy;
+            // 深度 1 的唯一持有者释放：单写者 release store 清空。
+            self.execution_state.store(0, .release);
         } else {
             _ = self.execution_state.fetchSub(1, .release);
         }
-        if (tl_outer) st.* = .{};
     }
 
     pub fn executionThreadOwnsCurrent(self: *const RuntimeContext) bool {
@@ -270,6 +271,24 @@ pub const RuntimeContext = struct {
     pub fn executionDepth(self: *const RuntimeContext) u32 {
         if (tlMatches(self)) return ExecutionTls.state.depth;
         return @as(u32, @truncate(self.execution_state.load(.acquire)));
+    }
+
+    /// 仅查询本线程 TLS 执行深度（不读共享 execution_state 原子）。
+    pub inline fn tlsExecutionDepth(self: *const RuntimeContext) u32 {
+        if (tlMatches(self)) return ExecutionTls.state.depth;
+        return 0;
+    }
+
+    /// TLS 嵌套进入快路径（调用方已确认本线程持有该上下文）。
+    pub fn enterExecutionTls(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
+        const owner_key = try executionKey(owner_id);
+        const st = &ExecutionTls.state;
+        if (tlMatches(self)) {
+            if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
+            st.depth += 1;
+            return;
+        }
+        try self.enterExecution(owner_id, self.executionMode());
     }
 
     pub fn enterConfiguredExecution(self: *RuntimeContext) ExecutionError!u64 {

@@ -739,6 +739,7 @@ pub const releaseZcBuffer = zig_api_io.releaseZcBuffer;
 const zig_api_drive = @import("zig_api_drive.zig");
 pub const wait = zig_api_drive.wait;
 pub const waitOn = zig_api_drive.waitOn;
+pub const waitOnNoCompletionDepth = zig_api_drive.waitOnNoCompletionDepth;
 
 pub fn close(handle: u64) !void {
     if (try getAppContextForHandle(handle)) |ctx| {

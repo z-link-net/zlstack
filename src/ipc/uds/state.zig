@@ -656,6 +656,7 @@ pub fn markTxEpollRegistryDirty() void {
 }
 
 pub fn takeTxEpollRegistryDirty() bool {
+    if (!conn.tables.tx_epoll_registry_dirty.load(.acquire)) return false;
     return conn.tables.tx_epoll_registry_dirty.swap(false, .acq_rel);
 }
 
@@ -710,14 +711,16 @@ pub fn appIsAwakeForShard(app: *App, shard_idx: usize) bool {
     {
         return appIsAwake(app);
     }
-    const sub_ring = shard_idx % shard_count;
-    const target_worker = sub_ring % worker_count;
+    // Stage3-①: 与 App.rxEfdForShard 共用同一映射，禁止漂移。
+    const target_worker = App.workerRxTargetIndex(shard_count, worker_count, shard_idx);
     const bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(target_worker) orelse return appIsAwake(app);
     return (header.flags.load(.seq_cst) & bit) == 0;
 }
 
 pub fn appDeliveryAwake(app: *App, shard_idx: usize, rx_efd: i32) bool {
-    if (app.rx_efd >= 0 and rx_efd == app.rx_efd) return appIsAwakeForShard(app, shard_idx);
+    // Stage3-①: 共享 rx_efd 或本 shard 归属 worker 的 per-worker efd 均按
+    // per-worker 睡眠位判定（映射公式一致），per-conn legacy fd 沿用全局计数。
+    if (app.rx_efd >= 0 and (rx_efd == app.rx_efd or rx_efd == app.rxEfdForShard(shard_idx))) return appIsAwakeForShard(app, shard_idx);
     return appIsAwake(app);
 }
 

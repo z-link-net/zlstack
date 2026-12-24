@@ -96,8 +96,9 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
             };
             continue;
         };
-        runtime_entry.last_heartbeat_ns = tx_helpers.monotonicNowNs();
-        runtime_entry.last_progress_ns = tx_helpers.monotonicNowNs();
+        const progress_now_ns = tx_helpers.monotonicNowNs();
+        runtime_entry.last_heartbeat_ns = progress_now_ns;
+        runtime_entry.last_progress_ns = progress_now_ns;
         self.completion_sink.flushShard(@intCast(shard.shard_idx));
         if (shard.protocolEngine() != null and
             (shard.runtime_context.txDepth() != 0 or shard.pendingTxEnvelopeHint() != 0))

@@ -92,6 +92,8 @@
 | `worker_idle_sleep_med_us` | `1000` | 二级空闲（请求稀疏）休眠 µs |
 | `worker_idle_sleep_max_ms` | `10` | 三级空闲（完全无流量）深度休眠 ms，彻底降低空闲 CPU |
 | `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景显著省 CPU |
+| `io_idle_poll_timeout_us` | `250` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）；`poll(xsk_fd)` 不按包唤醒，µs 档压低首包延迟；`0` 禁用回退毫秒档 |
+| `io_idle_deep_poll_timeout_us` | `0` | AF_XDP 深空闲 ppoll µs 超时；`0` 沿用 5ms 深档（默认禁用，避免空闲高频唤醒耗 CPU） |
 
 > 兼容别名键：`idle_streak_threshold` → `worker_idle_spin_count`，`idle_sleep_min_us` / `idle_sleep_med_us` / `idle_sleep_max_ms` → 对应 `worker_idle_*`（历史键名，新配置请用 `worker_idle_*`）。
 

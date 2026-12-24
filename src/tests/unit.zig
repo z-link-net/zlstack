@@ -375,7 +375,7 @@ test "unit: physical AppRuntimeIo many_to_many path retains queue-local runtime 
     try std.testing.expectEqual(rt.shards.len, rt.runtime_registry.count);
     for (rt.shards, 0..) |*shard, i| {
         try std.testing.expectEqual(@as(u16, @intCast(i)), shard.runtime_context.runtime_id);
-        try std.testing.expectEqual(@as(u16, @intCast(i)), rt.runtime_registry.entries[i].runtime_id);
+        try std.testing.expectEqual(@as(u16, @intCast(i)), rt.runtime_registry.entries[i].entry.runtime_id);
     }
     const frame = [_]u8{
         0x02, 0x00, 0x00, 0x00, 0x00, 0x02,

@@ -1,5 +1,6 @@
 //! SHM 流量转发：RX 交付、TX 派发与完成事件回收。
 const std = @import("std");
+const build_options = @import("build_options");
 const zabi = @import("zlstack_abi");
 const zig_api = @import("../../abi/zig_api.zig");
 const stats = @import("../../observability/stats.zig");
@@ -695,6 +696,10 @@ pub fn forwardShmTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     return forwardShmTrafficBudgeted(shard_idx, shmForwardBudget(), cfg);
 }
 
+/// 合并采样/兜底检查节拍：同一线程局部计数供 1/64 延迟采样与 1/1024
+/// tx_dispatch 兜底检查共用，减少每轮一次 TLS 读改写。
+threadlocal var forward_shm_tick: u32 = 0;
+
 pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const config.Config) bool {
     if (shard_idx >= state.MAX_SHARDS) {
         std.log.warn("shm_forward.forwardShmTraffic: INVALID shard_idx={} >= MAX_SHARDS={}", .{ shard_idx, state.MAX_SHARDS });
@@ -708,13 +713,9 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
     // 为 5 个 ScopeTimer 调用 clock_gettime，会在 KVM 下消耗约 12% CPU。
     // 直方图只用于趋势定位，按 1/64 调用采样即可，保留统计能力而不让观测
     // 开销主导数据面。
-    const sample_lat = blk: {
-        const sampler = struct {
-            threadlocal var tick: u32 = 0;
-        };
-        sampler.tick +%= 1;
-        break :blk (sampler.tick & 63) == 0;
-    };
+    forward_shm_tick +%= 1;
+    const fwd_tick = forward_shm_tick;
+    const sample_lat = (fwd_tick & 63) == 0;
     const rt = zig_api.runtimeHandle();
     const lat: ?*[worker_stage.SHM_FWD_STAGES]trace.LatencyHistogram = if (!sample_lat) null else blk: {
         if (shard_idx >= rt.shards.len) break :blk null;
@@ -767,10 +768,6 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
     // 3.58M 次/秒空调用，消耗 373% CPU（ScopeTimer + 函数调用开销）。
     // force_check 每 64 轮兜底，防止 flag race 导致条目卡住。
     {
-        const tlr_dispatch = struct {
-            threadlocal var tick: u32 = 0;
-        };
-        tlr_dispatch.tick +%= 1;
         // P0-CPU-OPT 2026-08-01: force_check 间隔从 64 增加到 256。
         // 原值 64 在 busy-poll ~1.69M 次/秒 循环中产生 26K 次/秒 force_check。
         // 5 个 shard × 26K × 30s = 3.96M 次空调用（54% shm_fwd CPU）。
@@ -778,7 +775,7 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         // P0-CPU-OPT 2026-08-02: 增加到 1024，因为 targetTxReady 已在 function
         // 尾部按需设置，不再需要高频 force_check 兜底。
         // 延长至 1024 后 force_check 降至 1.6K 次/秒/shard，空调用再减 4x。
-        const force_check = (tlr_dispatch.tick & 1023) == 0;
+        const force_check = (fwd_tick & 1023) == 0;
         if (force_check or sched.flags.tx_dispatch_has_work[shard_idx].load(.acquire)) {
             const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.tx_dispatch)]) else null;
             defer if (t) |timer| timer.stop();
@@ -787,7 +784,7 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         if (tx_did_work) did_send = true;
     }
 
-    if (state.shared.ipc_tx_poll_fallback) {
+    if (build_options.ipc_tx_poll_fallback) {
         _ = state_obs.counters.tx_fallback_poll_drains.fetchAdd(1, .monotonic);
         _ = tx_drain_mod.drainTxTraffic(shard_idx, cfg);
     }

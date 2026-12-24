@@ -1337,6 +1337,7 @@ pub const AppRuntimeWorker = struct {
     }
 
     pub const driveCompletions = __worker_completion.driveCompletions;
+    pub const driveCompletionsInExecution = __worker_completion.driveCompletionsInExecution;
 
     pub fn driveAndPublish(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
         return worker_loop.driveAndPublish(self, backend, now_ns);

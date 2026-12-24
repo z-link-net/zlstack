@@ -278,9 +278,11 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     }
 
     if (msg_type == .register_app) {
-        // 共享 worker eventfd 模式传 2 个 fd（rx_efd、tx_efd），legacy 模式可能传 0 个。
-        if (fds.len != 2 and fds.len != 0) return error.UnexpectedFdCount;
-        return;
+        // 共享 worker eventfd 模式传 2 个 fd（rx_efd、tx_efd），legacy 模式可能传 0 个；
+        // Stage3-① 协商 per-worker RX 唤醒后为 2+N（N<=MAX_WORKER_RX_EFDS）。
+        if (fds.len == 2 or fds.len == 0) return;
+        if (fds.len > 2 and fds.len <= 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return;
+        return error.UnexpectedFdCount;
     }
 
     if (msg_type == .share_umem) {

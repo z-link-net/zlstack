@@ -79,7 +79,11 @@ pub const PipelineCounterBatch = struct {
     }
 
     pub fn flush(self: *PipelineCounterBatch) void {
-        if (self.rx_packets > 0) {
+        // g_pipeline 前若干计数器共享 1-2 条 cache line，4 个 IO worker 每轮
+        // fetchAdd 会造成弹跳；这些诊断计数允许累积到阈值再发布（最多滞后
+        // 63 轮），execution_paths 的 ep_typed 仍保持本轮即时发布（测试与
+        // 执行路径诊断断言单轮后 count 可见）。
+        if (self.rx_packets >= 64) {
             pipeline.incRxPackets(self.rx_packets);
             self.rx_packets = 0;
         }
@@ -107,15 +111,15 @@ pub const PipelineCounterBatch = struct {
             _ = pipeline.g_pipeline.connected_completion_pushed.fetchAdd(self.connected_completion_pushed, .monotonic);
             self.connected_completion_pushed = 0;
         }
-        if (self.recv_ready_drained > 0) {
+        if (self.recv_ready_drained >= 64) {
             _ = pipeline.g_pipeline.recv_ready_drained.fetchAdd(self.recv_ready_drained, .monotonic);
             self.recv_ready_drained = 0;
         }
-        if (self.closed_drained > 0) {
+        if (self.closed_drained >= 64) {
             _ = pipeline.g_pipeline.closed_drained.fetchAdd(self.closed_drained, .monotonic);
             self.closed_drained = 0;
         }
-        if (self.completion_push_ok > 0) {
+        if (self.completion_push_ok >= 64) {
             pipeline.incCompletionPushOk(self.completion_push_ok);
             self.completion_push_ok = 0;
         }

@@ -113,9 +113,13 @@ pub fn drainRuntimeRxEventsDirectShm(self: *AppContext, app: *App, shard_index: 
         if (wake_app_rx and app.rx_efd != -1 and
             !uds_state.appIsAwakeForShard(app, shard_index))
         {
-            var val: u64 = 1;
-            _ = std.os.linux.write(app.rx_efd, @ptrCast(&val), @sizeOf(u64));
-            _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
+            // Stage3-①: 已协商时直达归属 worker 的 eventfd（单读者，无惊群）。
+            const wefd = app.rxEfdForShard(shard_index);
+            if (wefd != -1) {
+                var val: u64 = 1;
+                _ = std.os.linux.write(wefd, @ptrCast(&val), @sizeOf(u64));
+                _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
+            }
         }
         if (custom_efds_len > 0 and !uds_state.appIsAwake(app)) {
             for (custom_efds[0..custom_efds_len]) |efd| {

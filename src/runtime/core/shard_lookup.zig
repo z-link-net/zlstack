@@ -43,8 +43,8 @@ pub fn chooseRuntimeForNewFlow(self: *StackRuntime, flow_hash: u64) runtime_regi
 /// Runtime ID，因此交接校验必须使用 Registry 映射，
 /// 而不是用任意 ID 索引分片或 Runtime 池。
 pub fn runtimeForQueue(self: *StackRuntime, queue_id: u32) ?*runtime_registry_mod.RuntimeEntry {
-    for (self.runtime_registry.entries[0..self.runtime_registry.count]) |*entry| {
-        if (entry.queue_id == queue_id) return entry;
+    for (self.runtime_registry.entries[0..self.runtime_registry.count]) |*slot| {
+        if (slot.entry.queue_id == queue_id) return &slot.entry;
     }
     return null;
 }

@@ -230,6 +230,30 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     const app_tx_efd = try util.createEventFd();
     errdefer _ = std.os.linux.close(app_tx_efd);
 
+    // Stage3-①: 客户端请求 ABI>=4 时创建 per-worker RX 唤醒 eventfd。
+    // fail-soft：任一创建失败则整组回退（count=0），继续使用共享 rx_efd。
+    var worker_rx_efds = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS;
+    var worker_rx_efd_count: u32 = 0;
+    if (req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_WORKER_RX_EFD and
+        req.worker_count >= 1 and req.worker_count <= zabi.ipc.MAX_WORKER_RX_EFDS)
+    {
+        var n: u32 = 0;
+        while (n < req.worker_count) : (n += 1) {
+            const raw = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+            if (std.os.linux.errno(raw) != .SUCCESS) break;
+            worker_rx_efds[n] = @intCast(raw);
+            worker_rx_efd_count = n + 1;
+        }
+        if (worker_rx_efd_count < req.worker_count) {
+            for (0..worker_rx_efd_count) |i| _ = std.os.linux.close(worker_rx_efds[i]);
+            worker_rx_efds = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS;
+            worker_rx_efd_count = 0;
+        }
+    }
+    errdefer {
+        for (0..worker_rx_efd_count) |i| _ = std.os.linux.close(worker_rx_efds[i]);
+    }
+
     const client_pidfd = util.pidfdOpen(req.pid) orelse -1;
     errdefer if (client_pidfd >= 0) {
         _ = std.os.linux.close(client_pidfd);
@@ -250,6 +274,8 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .socket_fd = fd,
         .rx_efd = app_rx_efd,
         .tx_efd = app_tx_efd,
+        .worker_rx_efds = worker_rx_efds,
+        .worker_rx_efd_count = worker_rx_efd_count,
         .has_shm_pool = true,
         .peer_passthrough_v2 = req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
         .shm_pool = pool,
@@ -331,11 +357,23 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .negotiated_abi_version = ctrl_ver,
         .negotiated_ring_capacity = ctrl_cap,
         .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
-            (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0),
+            (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0) |
+            (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);
-    io.writeIpcResponseToAppOrFdWithFds(app, fd, .register_app, @ptrCast(&resp), @sizeOf(zabi.ipc.RegisterAppResp), &.{ app.rx_efd, app.tx_efd }) catch |err| {
+    // Stage3-①: per-worker RX eventfd 追加在 rx/tx 之后随响应下发。
+    var out_fds: [2 + zabi.ipc.MAX_WORKER_RX_EFDS]i32 = undefined;
+    out_fds[0] = app.rx_efd;
+    out_fds[1] = app.tx_efd;
+    var out_fds_len: usize = 2;
+    for (0..@min(@as(usize, @intCast(app.worker_rx_efd_count)), app.worker_rx_efds.len)) |i| {
+        if (app.worker_rx_efds[i] >= 0) {
+            out_fds[out_fds_len] = app.worker_rx_efds[i];
+            out_fds_len += 1;
+        }
+    }
+    io.writeIpcResponseToAppOrFdWithFds(app, fd, .register_app, @ptrCast(&resp), @sizeOf(zabi.ipc.RegisterAppResp), out_fds[0..out_fds_len]) catch |err| {
         // 响应失败意味着对端不能拥有该 App。使用正常拆除
         // 路径移除已完全发布的事务，而不是留下
         // 查找可见的孤儿。
@@ -343,6 +381,7 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         return err;
     };
     state.markTxEpollRegistryDirty();
+    std.log.warn("Stage3 worker-rx-efd negotiation: app_id={} requested_abi_version={} worker_count={} provisioned={} rx_efd={} tx_efd={} worker_efd0={}", .{ app.app_id, req.requested_abi_version, req.worker_count, app.worker_rx_efd_count, app.rx_efd, app.tx_efd, if (app.worker_rx_efd_count > 0) app.worker_rx_efds[0] else -1 });
     std.log.warn("App app_id={} pid={} registered, runtime_slot={} generation={} pool_size={} MB shards={} control_ring abi=v{} cap={} caps=0x{x}", .{
         app.app_id,
         req.pid,

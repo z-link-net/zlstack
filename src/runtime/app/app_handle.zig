@@ -31,8 +31,46 @@ const ObjectKey = struct {
 pub const HandleSlot = struct {
     generation: u32 = 0,
     used: bool = false,
+    /// 无锁 resolve 的 seqlock 版本（写者持全局锁、写前奇数写后偶数）。
+    /// 读路径不取锁：拷贝 binding 前后校验 seq 一致，避免 AppShard worker
+    /// 在全局表锁上的高频自旋（profile 中 opaqueObject/decodeConn 60%+ 自旋）。
+    seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     binding: Binding = undefined,
 };
+
+/// 通过 volatile 逐字段写 Binding，避免 seqlock 读者观测到撕裂路径
+/// （写者由 slot.seq 奇偶包夹，读侧最终以 seq 一致性判定重试）。
+fn writeBindingVolatile(p: *Binding, binding: Binding) void {
+    @as(*volatile u64, &p.token).* = binding.token;
+    @as(*volatile u32, &p.runtime.slot).* = binding.runtime.slot;
+    @as(*volatile u64, &p.runtime.generation).* = binding.runtime.generation;
+    @as(*volatile zabi.Type, &p.object_type).* = binding.object_type;
+    @as(*volatile u16, &p.shard_index).* = binding.shard_index;
+    @as(*volatile u64, &p.local_id).* = binding.local_id;
+}
+
+fn readBindingVolatile(p: *const Binding) Binding {
+    return .{
+        .token = @as(*const volatile u64, &p.token).*,
+        .runtime = .{
+            .slot = @as(*const volatile u32, &p.runtime.slot).*,
+            .generation = @as(*const volatile u64, &p.runtime.generation).*,
+        },
+        .object_type = @as(*const volatile zabi.Type, &p.object_type).*,
+        .shard_index = @as(*const volatile u16, &p.shard_index).*,
+        .local_id = @as(*const volatile u64, &p.local_id).*,
+    };
+}
+
+fn beginSlotWrite(slot: *HandleSlot) u32 {
+    const prev = slot.seq.load(.monotonic);
+    slot.seq.store(prev | 1, .seq_cst);
+    return prev;
+}
+
+fn endSlotWrite(slot: *HandleSlot, prev: u32) void {
+    slot.seq.store(prev +% 2, .release);
+}
 
 pub const OpaqueHandleTable = struct {
     pub const PREFIX: u64 = 0xFFFF_0000_0000_0000;
@@ -113,18 +151,22 @@ pub const OpaqueHandleTable = struct {
         if (new_gen == 0) new_gen = 1;
 
         const token = PREFIX | (@as(u64, new_gen) << GEN_SHIFT) | @as(u64, idx);
-        slot.binding = Binding{
+        const wseq = beginSlotWrite(slot);
+        writeBindingVolatile(&slot.binding, Binding{
             .token = token,
             .runtime = runtime,
             .object_type = object_type,
             .shard_index = shard_index,
             .local_id = local_id,
-        };
+        });
         @atomicStore(u32, &slot.generation, new_gen, .release);
         @atomicStore(bool, &slot.used, true, .release);
+        endSlotWrite(slot, wseq);
 
         errdefer {
+            const eseq = beginSlotWrite(slot);
             @atomicStore(bool, &slot.used, false, .release);
+            endSlotWrite(slot, eseq);
             const word_idx = idx >> 6;
             const bit = idx & 63;
             self.free_bitmap[word_idx] |= (@as(u64, 1) << @intCast(bit));
@@ -149,15 +191,28 @@ pub const OpaqueHandleTable = struct {
         if (!isOpaque(token)) return null;
         const index = @as(usize, @intCast(token & INDEX_MASK));
         if (index >= self.slots.len) return null;
-        self.lockTable();
-        defer self.unlockTable();
         const slot = &self.slots[index];
         const gen = @as(u32, @intCast((token >> GEN_SHIFT) & GEN_MASK));
-        if (@atomicLoad(u32, &slot.generation, .acquire) != gen) return null;
+        var spins: u32 = 0;
+        while (spins < 64) : (spins += 1) {
+            const s1 = slot.seq.load(.acquire);
+            if ((s1 & 1) != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (!@atomicLoad(bool, &slot.used, .acquire)) return null;
+            if (@atomicLoad(u32, &slot.generation, .acquire) != gen) return null;
+            const b = readBindingVolatile(&slot.binding);
+            const s2 = slot.seq.load(.acquire);
+            if (s1 == s2) return b;
+            std.atomic.spinLoopHint();
+        }
+        // 病态写者churn 回退到全局锁，与写者互斥（写者持 lockTable）。
+        self.lockTable();
+        defer self.unlockTable();
         if (!@atomicLoad(bool, &slot.used, .acquire)) return null;
-        const b = slot.binding;
         if (@atomicLoad(u32, &slot.generation, .acquire) != gen) return null;
-        return b;
+        return readBindingVolatile(&slot.binding);
     }
 
     pub fn resolveForRuntime(
@@ -183,10 +238,12 @@ pub const OpaqueHandleTable = struct {
             const idx = @as(usize, @intCast(token & INDEX_MASK));
             if (idx < self.slots.len) {
                 const slot = &self.slots[idx];
+                const wseq = beginSlotWrite(slot);
                 @atomicStore(bool, &slot.used, false, .release);
                 var next_gen = (slot.generation + 1) & @as(u32, @intCast(GEN_MASK));
                 if (next_gen == 0) next_gen = 1;
                 @atomicStore(u32, &slot.generation, next_gen, .release);
+                endSlotWrite(slot, wseq);
                 const word_idx = idx >> 6;
                 const bit = idx & 63;
                 self.free_bitmap[word_idx] |= (@as(u64, 1) << @intCast(bit));
@@ -216,10 +273,12 @@ pub const OpaqueHandleTable = struct {
                 .shard_index = binding.shard_index,
                 .local_id = binding.local_id,
             });
+            const wseq = beginSlotWrite(slot);
             @atomicStore(bool, &slot.used, false, .release);
             var next_gen = (slot.generation + 1) & @as(u32, @intCast(GEN_MASK));
             if (next_gen == 0) next_gen = 1;
             @atomicStore(u32, &slot.generation, next_gen, .release);
+            endSlotWrite(slot, wseq);
             self.free_bitmap[idx >> 6] |= (@as(u64, 1) << @intCast(idx & 63));
         }
         return visits;

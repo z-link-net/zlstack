@@ -100,7 +100,7 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
             ctx.releaseRuntimeLease(item.lease);
             continue;
         };
-        const rx_efd = app.runtimeRxEventFd(conn_id) orelse {
+        var rx_efd = app.runtimeRxEventFd(conn_id) orelse {
             if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id) == null) {
                 ctx.releaseRuntimeLease(item.lease);
                 continue;
@@ -108,6 +108,12 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
             ctx.deferRuntimeData(item);
             break;
         };
+        // Stage3-①: 共享通道 fd 直达 conn 归属 worker 的 per-worker efd。
+        if (rx_efd == app.rx_efd) {
+            if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id)) |binding| {
+                rx_efd = app.rxEfdForShard(binding.shard_index);
+            }
+        }
         const buf_idx = app.shm_pool.allocBuffer() orelse {
             ctx.deferRuntimeData(item);
             break;
@@ -191,7 +197,7 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
         _ = ctx.path_blocked_delivery_full.fetchAdd(1, .monotonic);
         return .blocked;
     }
-    const rx_efd = app.runtimeRxEventFd(conn_id) orelse {
+    var rx_efd = app.runtimeRxEventFd(conn_id) orelse {
         // accept_conn 可能与首个 recv/terminal 事件竞态。保留
         // 该事件，直到 App 安装好 eventfd 和 conn 映射。
         if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id) == null) {
@@ -201,6 +207,12 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
         _ = ctx.path_blocked_missing_eventfd.fetchAdd(1, .monotonic);
         return .blocked;
     };
+    // Stage3-①: 共享通道 fd 直达 conn 归属 worker 的 per-worker efd。
+    if (rx_efd == app.rx_efd) {
+        if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id)) |binding| {
+            rx_efd = app.rxEfdForShard(binding.shard_index);
+        }
+    }
     const route = route_mod.DeliveryRouteSidecarV1.appRuntime(
         ctx.stack_runtime.protocol.identity(),
         app.drain_shard,

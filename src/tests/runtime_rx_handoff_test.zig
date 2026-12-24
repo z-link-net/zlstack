@@ -275,7 +275,10 @@ test "runtime_rx_handoff: runtime RX lease target full leaves source envelope un
     var target: queue_runtime.AppIoLane = undefined;
     try source.initInPlace(12, 120);
     try target.initInPlace(13, 130);
-    for (&target.leases) |*slot| slot.* = .{ .used = true, .lease = .{ .buffer_id = 0x1000, .owner = .protocol, .owner_queue = 13 } };
+    for (&target.leases, 0..) |*slot, i| {
+        slot.* = .{ .used = true, .lease = .{ .buffer_id = 0x1000, .owner = .protocol, .owner_queue = 13 } };
+        target.lease_hot[i].used = 1;
+    }
     var bytes: [64]u8 = undefined;
     var packet = zlink.buffer.PacketBuf.init(&bytes);
     packet.owner_core = 51;
@@ -451,7 +454,10 @@ test "runtime_rx_handoff: runtime RX handoff mailbox accepted but target adopt f
     var target: queue_runtime.AppIoLane = undefined;
     try source.initInPlace(26, 260);
     try target.initInPlace(27, 270);
-    for (&target.leases) |*slot| slot.* = .{ .used = true, .lease = .{ .buffer_id = 0x2000, .owner = .protocol, .owner_queue = 27 } };
+    for (&target.leases, 0..) |*slot, i| {
+        slot.* = .{ .used = true, .lease = .{ .buffer_id = 0x2000, .owner = .protocol, .owner_queue = 27 } };
+        target.lease_hot[i].used = 1;
+    }
     var context = try runtime_context.RuntimeContext.init(std.testing.allocator, 27);
     defer context.deinit();
     var bytes: [64]u8 = undefined;

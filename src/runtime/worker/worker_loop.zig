@@ -49,9 +49,10 @@ pub fn selectedExecutionMode(self: *const AppRuntimeWorker) runtime_context_mod.
 /// refreshTxBindingCapability 和 selectedExecutionMode 只在 depth==0（P0-PERF）
 /// 时需要（首次进入），重入时 binding capability 不会变化。
 pub fn enterExecutionLoop(self: *AppRuntimeWorker) !void {
-    const depth = self.runtime_context.executionDepth();
-    if (depth > 0) {
-        try self.runtime_context.enterExecution(self.worker_id, self.runtime_context.executionMode());
+    // 先查 TLS：嵌套进入无需读取共享 execution_state 原子；未持有时直接进入
+    // 后续 owner/mode 校验与状态获取（跨线程占用由 enterExecution 判定 busy）。
+    if (self.runtime_context.tlsExecutionDepth() > 0) {
+        try self.runtime_context.enterExecutionTls(self.worker_id);
         return;
     }
     // 稳态快路径：绑定戳未变化时跳过 BindingCapability(48B) 复制与
@@ -175,7 +176,12 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../b
     // P0-PERF: flow_ctrl 采样、telemetry 和 GC 仅在非空闲时执行；
     // idle_streak >= threshold 时 worker 即将进入休眠，采样/GC 无意义。
     if (self.idle_streak < idle_streak_threshold) {
-        self.runtime_context.flow_ctrl.samplerSample(self.queue_id, now_ns);
+        // flow_ctrl 默认关闭；关闭且 scale 已为 1.0 时无需每轮进 samplerSample
+        // 读取多个 config 原子。scale != 1.0（throttle 中或刚被关闭需复位）时
+        // 保持每轮采样以维持原行为；其余每 32 轮兜底检查一次 enabled 状态。
+        if ((self.completion_poll_tick & 31) == 0 or self.runtime_context.flow_ctrl.inner.global_scale != 1.0) {
+            self.runtime_context.flow_ctrl.samplerSample(self.queue_id, now_ns);
+        }
         self.probe_update_tick +%= 1;
         __worker_telemetry.sampleWorkerTelemetry(self, engine);
         // P3.2: Per-Worker 分片独立 GC 增量平摊回收（单轮最多 32 个，耗时 < 1.5µs）

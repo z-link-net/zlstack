@@ -439,6 +439,8 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.io_idle_deep_block_ms) |v| cfg.io_idle_deep_block_ms = v;
     if (g.io_idle_poll_timeout_s) |v| cfg.io_idle_poll_timeout_s = v;
     if (g.io_idle_deep_poll_timeout_s) |v| cfg.io_idle_deep_poll_timeout_s = v;
+    if (g.io_idle_poll_timeout_us) |v| cfg.io_idle_poll_timeout_us = v;
+    if (g.io_idle_deep_poll_timeout_us) |v| cfg.io_idle_deep_poll_timeout_us = v;
     if (g.io_cleanup_interval_ms) |v| cfg.io_cleanup_interval_ms = v;
     if (g.processing_cleanup_interval_ms) |v| cfg.processing_cleanup_interval_ms = v;
     if (g.processing_idle_sleep_us) |v| cfg.processing_idle_sleep_us = v;

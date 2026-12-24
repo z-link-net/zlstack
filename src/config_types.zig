@@ -403,10 +403,20 @@ pub const Config = struct {
     heap_trim_interval_ms: u32 = 15000,
     /// IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。
     io_idle_deep_block_ms: u32 = 5000,
-    /// IO worker 常规空闲阻塞 poll 超时（秒）。
+    /// IO worker 常规空闲阻塞 poll 超时（注意：历史命名为 _s，实际以毫秒传给
+    /// poll()；µs 粒度见 io_idle_poll_timeout_us）。
     io_idle_poll_timeout_s: u32 = 1,
-    /// IO worker 深空闲阻塞 poll 超时（秒），同时作为非 AF_XDP 后端的超时上限。
+    /// IO worker 深空闲阻塞 poll 超时（同上，毫秒语义），同时作为非 AF_XDP
+    /// 后端的超时上限。
     io_idle_deep_poll_timeout_s: u32 = 5,
+    /// AF_XDP 常规空闲阻塞 poll 的 µs 超时（ppoll）。实测内核 zero-copy 路径
+    /// poll(xsk_fd) 不按包早唤醒，睡眠唤醒靠超时；µs 档把低中载首包延迟从
+    /// ~0.5-1ms 压到 ≤250µs。被毫秒档钳制（只提前不推迟）；0=禁用回退毫秒档。
+    io_idle_poll_timeout_us: u32 = 250,
+    /// AF_XDP 深空闲阻塞 poll 的 µs 超时（ppoll）；0=沿用 5ms 深档。
+    /// 默认禁用：深空闲在 5s 之后，每 µs 级唤醒仍要走一整轮 poll 簿记
+    /// （实测空闲 IO worker 8-19% CPU/线程 @1ms），冷启动 5ms 首包延迟可接受。
+    io_idle_deep_poll_timeout_us: u32 = 0,
     /// IO worker 已关闭连接清理间隔（毫秒）。
     io_cleanup_interval_ms: u32 = 100,
     /// processing worker 已关闭连接清理间隔（毫秒）。

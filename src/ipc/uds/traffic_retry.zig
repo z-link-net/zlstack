@@ -83,15 +83,18 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
         abandonStaleConnDelivery(conn);
         return false;
     }
-    const rx_efd = conn_state.tables.conn_rx_eventfds[shard_idx][local_id];
+    const conn_rx_efd = conn_state.tables.conn_rx_eventfds[shard_idx][local_id];
     conn_state.tables.conn_apps_locks[shard_idx].unlock();
     defer app.releaseProducer();
-    if (rx_efd == -1 or app.stopping.load(.acquire)) {
+    if (conn_rx_efd == -1 or app.stopping.load(.acquire)) {
         _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
         _ = state_obs.counters.retry_delivery_stale_efd.fetchAdd(1, .monotonic);
         abandonStaleConnDelivery(conn);
         return false;
     }
+    // Stage3-①: 表内共享通道 fd 归一化为该 shard 归属 worker 的 per-worker
+    // RX eventfd（表存储保持共享 fd 语义，private_rx_conns_count 统计不受影响）。
+    const rx_efd: i32 = if (conn_rx_efd == app.rx_efd) app.rxEfdForShard(shard_idx) else conn_rx_efd;
 
     // 已入队条目由 App 交付消费者拥有。已物化
     // 描述符仍属于该 shard，必须在不再从 engine

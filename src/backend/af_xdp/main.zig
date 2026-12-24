@@ -911,7 +911,7 @@ pub fn recvBatch(out: [][]u8, out_lens: []usize) !usize {
 
 // 批量接收数据包的核心实现
 // 从 RX 环读取描述符，并将其映射到 PacketBuf
-fn doRecvBatchPkt(out: []*anyopaque) !usize {
+inline fn doRecvBatchPkt(out: []*anyopaque) !usize {
     // 客户端模式：init_stage == unavailable，绕过 AF_XDP 操作
     if (debug.init_stage.load(.acquire) == .unavailable) return 0;
     // P1-修复: RX路径也需要调用ensureLazyInit初始化UMEM/Ring
@@ -963,6 +963,7 @@ pub const poll = main_poll.poll;
 pub const xdp_statistics = main_poll.xdp_statistics;
 pub const getGlobalRxDrops = main_poll.getGlobalRxDrops;
 pub const setBlockingExtraFd = main_poll.setBlockingExtraFd;
+pub const setBlockingPollTimeoutNs = main_poll.setBlockingPollTimeoutNs;
 
 pub fn stats() trait.BackendStats {
     return .{

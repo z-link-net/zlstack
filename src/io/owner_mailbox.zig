@@ -11,8 +11,11 @@ pub fn OwnerMailbox(comptime T: type) type {
         /// AppIoLane 内嵌其回滚邮箱，因此构造时无需分配第二个 owner
         /// 对象，也无需跨线程释放。常规 TX 邮箱继续使用上方的 `queue`。
         storage: ?[]T = null,
-        static_head: std.atomic.Value(usize) = .init(0),
-        static_tail: std.atomic.Value(usize) = .init(0),
+        // 生产者热行与消费者热行分处独立 cache line：rxOwnerCommandDepth /
+        // txDepth 每轮 load static_head（生产者写），而 drain 每轮 store
+        // static_tail（属主写），相邻会跨核 false sharing。
+        static_head: std.atomic.Value(usize) align(64) = .init(0),
+        static_tail: std.atomic.Value(usize) align(64) = .init(0),
         static_lock: std.atomic.Value(bool) = .init(false),
         queue_id: u32 = 0,
         owner_id: u64 = 0,
@@ -137,6 +140,15 @@ pub fn OwnerMailbox(comptime T: type) type {
             if (self.storage != null)
                 return self.static_head.load(.acquire) -% self.static_tail.load(.acquire);
             return self.queue.len();
+        }
+
+        comptime {
+            // static_head（生产者）与 static_tail（属主消费者）须分处不同
+            // 64B cache line，避免 rxOwnerCommandDepth/txDepth 每轮读与
+            // drain 写互相跨核失效。
+            if (@offsetOf(Self, "static_head") / 64 == @offsetOf(Self, "static_tail") / 64) {
+                @compileError("OwnerMailbox static_head/static_tail must occupy distinct cache lines");
+            }
         }
     };
 }

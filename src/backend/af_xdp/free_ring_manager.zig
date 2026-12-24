@@ -154,7 +154,9 @@ pub const FlushResult = struct {
     }
 };
 
-fn countPending(f_ring: *const types_mod.FreeRing) struct { pending: usize, overflow: usize, ring: usize } {
+const PendingCounts = struct { pending: usize, overflow: usize, ring: usize };
+
+fn countPending(f_ring: *const types_mod.FreeRing) PendingCounts {
     return .{
         .pending = @intCast(f_ring.pending_tail -% f_ring.pending_head),
         .overflow = @intCast(f_ring.overflow_tail -% f_ring.overflow_head),
@@ -162,9 +164,19 @@ fn countPending(f_ring: *const types_mod.FreeRing) struct { pending: usize, over
     };
 }
 
-fn drainQueue(ctx: *types_mod.RealCtx) FlushResult {
+/// 空队列快路径内联到调用方，避免每轮 doRecvBatchPkt 承担 drainQueue 的
+/// 栈帧/寄存器保存开销；仅确有 pending 时进入慢路径。
+pub inline fn flushPendingForCtx(ctx: *types_mod.RealCtx) FlushResult {
     const initial = countPending(&ctx.free_ring);
     if (initial.pending == 0 and initial.overflow == 0 and initial.ring == 0) return .{};
+    return drainQueueNonEmpty(ctx, initial);
+}
+
+fn drainQueue(ctx: *types_mod.RealCtx) FlushResult {
+    return flushPendingForCtx(ctx);
+}
+
+fn drainQueueNonEmpty(ctx: *types_mod.RealCtx, initial: PendingCounts) FlushResult {
     types_mod.assertOwner(ctx) catch return .{ .queues_seen = 1, .owner_mismatches = 1 };
 
     var result = FlushResult{ .queues_seen = 1 };
@@ -210,9 +222,6 @@ pub fn flushAllPending(real_contexts: []types_mod.RealCtx) FlushResult {
 /// 4 个 worker 合计 9%+ CPU。属主队列的 FreeRing 由属主线程独占
 /// （release callback 直接 publish 到 queue-owned FreeRing），
 /// 非属主队列由各自 owner 处理，此线程冲刷是多余且昂贵的。
-pub fn flushPendingForCtx(ctx: *types_mod.RealCtx) FlushResult {
-    return drainQueue(ctx);
-}
 
 // 重置本地缓存状态（用于测试）
 pub fn resetLocalFreeState() void {}
