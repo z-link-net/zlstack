@@ -556,7 +556,7 @@ test "app_io_lane: AppRuntime IO RX production rejects forged envelope without l
     try std.testing.expectError(error.InvalidDescriptor, target.adoptRxLeaseOnQueue(
         &source,
         190,
-        forged,
+        &forged,
         19,
         try typed_identity.AppRuntimeHandle.init(19, 2),
     ));
@@ -568,11 +568,11 @@ test "app_io_lane: AppRuntime IO RX production rejects forged envelope without l
     try std.testing.expectError(error.InvalidDescriptor, target.adoptRxLeaseOnQueue(
         &source,
         190,
-        forged,
+        &forged,
         19,
         try typed_identity.AppRuntimeHandle.init(19, 2),
     ));
-    try source.abortRxHandoff(180, envelope);
+    try source.abortRxHandoff(180, &envelope);
 }
 
 test "app_io_lane: AppRuntime IO lane binds completion tokens to its runtime authority" {
@@ -607,9 +607,9 @@ test "app_io_lane: AppRuntime IO RX copy completion terminates detached lease" {
     _ = try source.admitPacket(200, item, &packet, 1);
     _ = try source.pop(200);
     const envelope = try source.detachRxLeaseWithMetadata(200, &packet, 4, 2, 2, 3);
-    try source.completeRxCopy(200, envelope);
+    try source.completeRxCopy(200, &envelope);
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
-    try std.testing.expectError(error.StaleLease, source.completeRxCopy(200, envelope));
+    try std.testing.expectError(error.StaleLease, source.completeRxCopy(200, &envelope));
 }
 
 test "app_io_lane: AppRuntime IO lane initializes on a small thread stack" {

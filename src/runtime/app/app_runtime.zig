@@ -258,7 +258,7 @@ pub const AppRuntime = struct {
     pub fn submitRxEnvelope(
         self: *AppRuntime,
         source: *queue_runtime.AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
     ) !void {
         return self.submitRxEnvelopeToShard(self.shardForHeaderHash(envelope.descriptor.flow_hash), source, envelope);
     }
@@ -271,7 +271,7 @@ pub const AppRuntime = struct {
         self: *AppRuntime,
         shard_index: usize,
         source: *queue_runtime.AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
     ) !void {
         return self.lanes.submitRxToShard(shard_index, self.rxContextForShard(shard_index), source, envelope);
     }
@@ -287,7 +287,7 @@ pub const AppRuntime = struct {
 
     /// 由瞬时头哈希派生的 RX envelope 目标 RuntimeContext
     /// （仅兼容路径）。
-    fn rxContextForEnvelope(self: *const AppRuntime, envelope: rx_envelope.RxEnvelope) *runtime_context.RuntimeContext {
+    fn rxContextForEnvelope(self: *const AppRuntime, envelope: *const rx_envelope.RxEnvelope) *runtime_context.RuntimeContext {
         return self.rxContextForShard(self.shardForHeaderHash(envelope.descriptor.flow_hash));
     }
 
@@ -323,12 +323,12 @@ pub const AppRuntime = struct {
         self: *AppRuntime,
         target_queue_id: u32,
         producer_owner_id: u64,
-        envelope: tx_envelope.TxEnvelope,
+        envelope: *const tx_envelope.TxEnvelope,
     ) !void {
         return self.lanes.submitTx(target_queue_id, producer_owner_id, envelope);
     }
 
-    pub fn retainRxResidual(self: *AppRuntime, envelope: rx_envelope.RxEnvelope) bool {
+    pub fn retainRxResidual(self: *AppRuntime, envelope: *const rx_envelope.RxEnvelope) bool {
         if (self.rx_residual_count == self.rx_residuals.len) {
             self.rx_residual_overflow += 1;
             // 源 pending 账本仍持有该 lease。显式上报溢出，
@@ -339,7 +339,7 @@ pub const AppRuntime = struct {
             }
             return false;
         }
-        self.rx_residuals[self.rx_residual_tail] = envelope;
+        self.rx_residuals[self.rx_residual_tail] = envelope.*;
         self.rx_residual_tail = (self.rx_residual_tail + 1) % self.rx_residuals.len;
         self.rx_residual_count += 1;
         if (shouldReportPressure(self.rx_residual_count)) {
@@ -352,15 +352,12 @@ pub const AppRuntime = struct {
         while (self.rx_residual_count != 0) {
             const envelope = self.rx_residuals[self.rx_residual_head];
             const source = self.lanes.sourceForBackendQueueAny(envelope.source_queue_id) orelse break;
-            self.protocol.context.enqueueRxOwnerCommand(source, .{ .abort_and_requeue = .{
-                .envelope = envelope,
-                .descriptor = envelope.descriptor,
-            } }) catch {
+            self.protocol.context.enqueueRxOwnerCommand(source, &envelope, .{ .requeue = envelope.descriptor }) catch {
                 // 没有 pending 账本的存活源已通过其 owner 侧 reclaim
                 // 请求消费了残留。该终态动作之后不要重放
                 // 陈旧的值。
                 if (source.isLive()) {
-                    source.validateRxHandoff(envelope, self.protocol.context.handle()) catch |validation_err| {
+                    source.validateRxHandoff(&envelope, self.protocol.context.handle()) catch |validation_err| {
                         if (validation_err != error.StaleLease) break;
                         self.rx_residual_head = (self.rx_residual_head + 1) % self.rx_residuals.len;
                         self.rx_residual_count -= 1;
@@ -414,7 +411,7 @@ pub const AppRuntime = struct {
         shard_index: usize,
         source: *queue_runtime.AppIoLane,
         owner_id: u64,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         now_ns: u64,
     ) !void {
         try self.assertHandle(handle);
@@ -443,7 +440,7 @@ pub const AppRuntime = struct {
             return error.InvalidLease;
         }
 
-        _ = source.executeRxOwnerCommand(owner_id, .{ .commit = .{ .envelope = envelope } }) catch |err| {
+        _ = source.executeRxOwnerCommand(owner_id, rx_owner_command.RxOwnerCommand.commitEnvelope(envelope, false)) catch |err| {
             source.requestRxReclaim(envelope) catch {
                 swallowed.note(.runtime_best_effort);
             };
@@ -452,11 +449,8 @@ pub const AppRuntime = struct {
         engine.ingestBatch(&[_]*zlink.buffer.PacketBuf{clone}, now_ns);
     }
 
-    pub fn rollbackTypedRx(self: *AppRuntime, source: *queue_runtime.AppIoLane, envelope: rx_envelope.RxEnvelope) bool {
-        self.protocol.context.enqueueRxOwnerCommand(source, .{ .abort_and_requeue = .{
-            .envelope = envelope,
-            .descriptor = envelope.descriptor,
-        } }) catch |err| {
+    pub fn rollbackTypedRx(self: *AppRuntime, source: *queue_runtime.AppIoLane, envelope: *const rx_envelope.RxEnvelope) bool {
+        self.protocol.context.enqueueRxOwnerCommand(source, envelope, .{ .requeue = envelope.descriptor }) catch |err| {
             // envelope 已从目标 mailbox 移除。保留一个值持有的
             // 残留，直到源 owner 接受终态 abort/requeue 命令；
             // 仅记录日志会丢失该 lease。

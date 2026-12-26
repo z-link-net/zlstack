@@ -80,7 +80,7 @@ pub fn OwnerMailbox(comptime T: type) type {
                 expected.binding_epoch != 0 and expected.token != 0;
         }
 
-        fn staticPush(self: *Self, item: T) bool {
+        fn staticPush(self: *Self, item: *const T) bool {
             const slots = self.storage.?;
             var retries: usize = 0;
             while (self.static_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -97,7 +97,7 @@ pub fn OwnerMailbox(comptime T: type) type {
             const head = self.static_head.load(.monotonic);
             const tail = self.static_tail.load(.acquire);
             if (head -% tail >= slots.len) return false;
-            slots[head & (slots.len - 1)] = item;
+            slots[head & (slots.len - 1)] = item.*;
             self.static_head.store(head +% 1, .release);
             return true;
         }
@@ -119,8 +119,69 @@ pub fn OwnerMailbox(comptime T: type) type {
         ) bool {
             _ = producer_owner_id;
             if (!self.acceptsCapability(capability)) return false;
-            if (self.storage != null) return self.staticPush(item);
+            if (self.storage != null) return self.staticPush(&item);
             return self.queue.push(item);
+        }
+
+        /// 引用版本入口：避免大元素（如 TxEnvelope/RxOwnerCommand）经
+        /// 按值形参再复制一次，仅在写入队槽时拷贝一次。
+        pub fn pushWithCapabilityRef(
+            self: *Self,
+            producer_owner_id: u64,
+            capability: ?binding.BindingCapability,
+            item: *const T,
+        ) bool {
+            _ = producer_owner_id;
+            if (!self.acceptsCapability(capability)) return false;
+            if (self.storage != null) return self.staticPush(item);
+            return self.queue.pushRef(item);
+        }
+
+        /// 批量引用入队：一次加锁、一次写 static_head，让消费者每轮
+        /// depth() 读到更稳定的头（大幅降低生产者/消费者跨核失效）。
+        /// 返回实际入队条数（0..items.len；容量不足时截断）。
+        pub fn pushBatchWithCapabilityRef(
+            self: *Self,
+            producer_owner_id: u64,
+            capability: ?binding.BindingCapability,
+            items: []const T,
+        ) usize {
+            _ = producer_owner_id;
+            if (items.len == 0) return 0;
+            if (!self.acceptsCapability(capability)) return 0;
+            if (self.storage != null) return self.staticPushBatchRef(items);
+            var pushed: usize = 0;
+            while (pushed < items.len) : (pushed += 1) {
+                if (!self.queue.pushRef(&items[pushed])) break;
+            }
+            return pushed;
+        }
+
+        fn staticPushBatchRef(self: *Self, items: []const T) usize {
+            const slots = self.storage.?;
+            var retries: usize = 0;
+            while (self.static_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                if (retries < 10) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    var ts = std.os.linux.timespec{ .sec = 0, .nsec = 1000 };
+                    _ = std.os.linux.nanosleep(&ts, null);
+                }
+                retries += 1;
+                if (retries > 100) return 0;
+            }
+            defer self.static_lock.store(false, .release);
+            const head = self.static_head.load(.monotonic);
+            const tail = self.static_tail.load(.acquire);
+            const free = slots.len -| (head -% tail);
+            const count = @min(items.len, free);
+            if (count == 0) return 0;
+            for (0..count) |i| {
+                const item_ptr: *const T = &items[i];
+                slots[(head + i) & (slots.len - 1)] = item_ptr.*;
+            }
+            self.static_head.store(head +% count, .release);
+            return count;
         }
 
         pub fn popBatch(self: *Self, consumer_owner_id: u64, out: []T) error{NotOwner}!usize {

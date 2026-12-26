@@ -56,6 +56,8 @@ pub const RuntimeEntry = struct {
     descriptor_lease_ready: bool = false,
     completion_reclaim_ready: bool = false,
     crash_recovery_ready: bool = false,
+    /// 当 RuntimeContext 链接后，状态迁移同步写入其 ExecHot 热行镜像。
+    state_mirror: ?*std.atomic.Value(u8) = null,
 
     pub fn identity(self: *const RuntimeEntry) object_identity.ObjectIdentity {
         return .{
@@ -65,6 +67,11 @@ pub const RuntimeEntry = struct {
         };
     }
 };
+
+inline fn publishState(entry: *RuntimeEntry, new_state: RuntimeState) void {
+    entry.state = new_state;
+    if (entry.state_mirror) |mirror| mirror.store(@intFromEnum(new_state), .release);
+}
 
 pub const RuntimeRegistry = struct {
     const max_flow_entries = 4096;
@@ -109,7 +116,7 @@ pub const RuntimeRegistry = struct {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state == .running) return error.RuntimeAlreadyRunning;
         if (entry.state == .stopping or entry.state == .stopped) return error.RuntimeNotReady;
-        entry.state = .running;
+        publishState(entry, .running);
         entry.generation = nextGeneration(entry.generation);
         const now_ns = monotonicNowNs();
         entry.last_heartbeat_ns = now_ns;
@@ -123,13 +130,13 @@ pub const RuntimeRegistry = struct {
     pub fn crash(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .running) return error.RuntimeNotReady;
-        entry.state = .stopping;
+        publishState(entry, .stopping);
         entry.active_flows = 0;
         entry.generation = nextGeneration(entry.generation);
         for (&self.flows) |*flow| {
             if (flow.used and flow.runtime_id == runtime_id) flow.used = false;
         }
-        entry.state = .stopped;
+        publishState(entry, .stopped);
     }
 
     /// 重启是显式的恢复边界。新代次会在 Runtime
@@ -137,7 +144,7 @@ pub const RuntimeRegistry = struct {
     pub fn restart(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .stopped) return error.RuntimeNotReady;
-        entry.state = .registered;
+        publishState(entry, .registered);
         entry.pressure = 0;
         entry.active_flows = 0;
         entry.generation = nextGeneration(entry.generation);
@@ -145,15 +152,15 @@ pub const RuntimeRegistry = struct {
         entry.last_heartbeat_ns = now_ns;
         entry.last_progress_ns = now_ns;
         entry.healthy_since_ns = now_ns;
-        entry.state = .running;
+        publishState(entry, .running);
     }
 
     pub fn stop(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .running) return error.RuntimeNotReady;
-        entry.state = .stopping;
+        publishState(entry, .stopping);
         entry.active_flows = 0;
-        entry.state = .stopped;
+        publishState(entry, .stopped);
         entry.generation = nextGeneration(entry.generation);
     }
 

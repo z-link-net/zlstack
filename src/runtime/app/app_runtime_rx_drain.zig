@@ -5,6 +5,9 @@ const zlink = @import("zlink");
 const runtime_lanes = @import("app_runtime_lanes.zig");
 const runtime_context = @import("../core/runtime_context.zig");
 const AppRuntime = @import("app_runtime.zig").AppRuntime;
+const rx_envelope = @import("../../io/rx_envelope.zig");
+const app_lane_mod = @import("app_io_lane.zig");
+const rx_owner_command = @import("../datapath/rx_owner_command.zig");
 
 const RX_PROTOCOL_LOCK_SLICE: usize = 8;
 
@@ -36,21 +39,21 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
         const envelope = (try self.protocol.context.popRxOwned(consumer_token)) orelse break;
         const source = self.lanes.sourceForBackendQueue(envelope.source_queue_id) catch |err| {
             if (self.lanes.sourceForBackendQueueAny(envelope.source_queue_id)) |stale_source| {
-                if (!self.rollbackTypedRx(stale_source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(stale_source, &envelope)) return consumed;
             } else {
-                _ = self.retainRxResidual(envelope);
+                _ = self.retainRxResidual(&envelope);
                 return consumed;
             }
             std.log.warn("App Runtime typed RX lane unavailable app_id={} queue={} err={}", .{ self.app_id, envelope.source_queue_id, err });
             continue;
         };
-        source.validateRxHandoff(envelope, self.protocol.context.handle()) catch |err| {
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+        source.validateRxHandoff(&envelope, self.protocol.context.handle()) catch |err| {
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             std.log.warn("App Runtime typed RX validation failed app_id={} queue={} err={}", .{ self.app_id, envelope.source_queue_id, err });
             continue;
         };
         const packet = envelope.packet orelse {
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             continue;
         };
         const materialized = self.rxCargo(engine, packet) catch |err| {
@@ -58,7 +61,7 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
                 engine.ingestBatch(cloned[0..cloned_count], now_ns);
                 cloned_count = 0;
             }
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             if (err == error.OutOfMemory) return err;
             continue;
         };
@@ -67,23 +70,23 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
             // 收养契约：被收养包的 commit 只能
             // 关闭源账本；该标志随命令一起传递，
             // 使源 lease 校验仍能看到原始包。
-            self.protocol.context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope, .adopted = true } }) catch |err| {
+            self.protocol.context.enqueueRxOwnerCommand(source, &envelope, .{ .commit = true }) catch |err| {
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
                 }
-                if (!self.rollbackTypedRx(source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(source, &envelope)) return consumed;
                 if (err == error.OutOfMemory) return err;
                 continue;
             };
         } else {
-            self.protocol.context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope } }) catch |err| {
+            self.protocol.context.enqueueRxOwnerCommand(source, &envelope, .{ .commit = false }) catch |err| {
                 engine.pool.free(cargo);
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
                 }
-                if (!self.rollbackTypedRx(source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(source, &envelope)) return consumed;
                 if (err == error.OutOfMemory) return err;
                 continue;
             };
@@ -113,9 +116,9 @@ fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
     while (consumed < budget) {
         const n = self.lanes.popReservedRxBatchForShard(0, &self.rx_spsc_cursors[0], admissions[0..@min(admissions.len, budget - consumed)]);
         if (n == 0) break;
-        for (admissions[0..n], 0..) |admitted, admission_index| {
+        for (admissions[0..n], 0..) |*admitted, admission_index| {
             const source = admitted.source;
-            const envelope = admitted.envelope;
+            const envelope = &admitted.envelope;
             source.validateRxHandoff(envelope, self.protocol.context.handle()) catch {
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
@@ -131,8 +134,8 @@ fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
                 }
                 _ = self.rollbackTypedRx(source, envelope);
                 if (err == error.OutOfMemory) {
-                    for (admissions[admission_index + 1 .. n]) |remaining| {
-                        _ = self.rollbackTypedRx(remaining.source, remaining.envelope);
+                    for (admissions[admission_index + 1 .. n]) |*remaining| {
+                        _ = self.rollbackTypedRx(remaining.source, &remaining.envelope);
                     }
                     return err;
                 }
@@ -140,7 +143,7 @@ fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
             };
             const cargo = materialized.cargo;
             if (materialized.adopted) {
-                self.protocol.context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope, .adopted = true } }) catch {
+                self.protocol.context.enqueueRxOwnerCommand(source, envelope, .{ .commit = true }) catch {
                     if (cloned_count != 0) {
                         engine.ingestBatch(cloned[0..cloned_count], now_ns);
                         cloned_count = 0;
@@ -149,7 +152,7 @@ fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
                     continue;
                 };
             } else {
-                self.protocol.context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope } }) catch {
+                self.protocol.context.enqueueRxOwnerCommand(source, envelope, .{ .commit = false }) catch {
                     engine.pool.free(cargo);
                     if (cloned_count != 0) {
                         engine.ingestBatch(cloned[0..cloned_count], now_ns);
@@ -223,21 +226,21 @@ pub fn shardDrainTypedRx(self: *AppRuntime, shard_index: usize, now_ns: u64, bud
         const envelope = (try context.popRxOwned(consumer_token)) orelse break;
         const source = self.lanes.sourceForBackendQueue(envelope.source_queue_id) catch |err| {
             if (self.lanes.sourceForBackendQueueAny(envelope.source_queue_id)) |stale_source| {
-                if (!self.rollbackTypedRx(stale_source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(stale_source, &envelope)) return consumed;
             } else {
-                _ = self.retainRxResidual(envelope);
+                _ = self.retainRxResidual(&envelope);
                 return consumed;
             }
             std.log.warn("App Runtime shard typed RX lane unavailable app_id={} shard={} queue={} err={}", .{ self.app_id, shard_index, envelope.source_queue_id, err });
             continue;
         };
-        source.validateRxHandoff(envelope, context.handle()) catch |err| {
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+        source.validateRxHandoff(&envelope, context.handle()) catch |err| {
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             std.log.warn("App Runtime shard typed RX validation failed app_id={} shard={} queue={} err={}", .{ self.app_id, shard_index, envelope.source_queue_id, err });
             continue;
         };
         const packet = envelope.packet orelse {
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             continue;
         };
         const materialized = self.rxCargo(engine, packet) catch |err| {
@@ -245,29 +248,29 @@ pub fn shardDrainTypedRx(self: *AppRuntime, shard_index: usize, now_ns: u64, bud
                 engine.ingestBatch(cloned[0..cloned_count], now_ns);
                 cloned_count = 0;
             }
-            if (!self.rollbackTypedRx(source, envelope)) return consumed;
+            if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             if (err == error.OutOfMemory) return err;
             continue;
         };
         const cargo = materialized.cargo;
         if (materialized.adopted) {
-            context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope, .adopted = true } }) catch |err| {
+            context.enqueueRxOwnerCommand(source, &envelope, .{ .commit = true }) catch |err| {
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
                 }
-                if (!self.rollbackTypedRx(source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(source, &envelope)) return consumed;
                 if (err == error.OutOfMemory) return err;
                 continue;
             };
         } else {
-            context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope } }) catch |err| {
+            context.enqueueRxOwnerCommand(source, &envelope, .{ .commit = false }) catch |err| {
                 engine.pool.free(cargo);
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
                 }
-                if (!self.rollbackTypedRx(source, envelope)) return consumed;
+                if (!self.rollbackTypedRx(source, &envelope)) return consumed;
                 if (err == error.OutOfMemory) return err;
                 continue;
             };
@@ -311,6 +314,50 @@ pub fn shardDrainTypedRxSpsc(self: *AppRuntime, shard_index: usize, now_ns: u64,
     return shardDrainTypedRxSpscWithCargo(self, shard_index, now_ns, budget, AppRuntime.rxCargo);
 }
 
+const PendingCommit = struct {
+    cmds: [RX_PROTOCOL_LOCK_SLICE]rx_owner_command.RxOwnerCommand = undefined,
+    envs: [RX_PROTOCOL_LOCK_SLICE]*const rx_envelope.RxEnvelope = undefined,
+    cargos: [RX_PROTOCOL_LOCK_SLICE]*zlink.buffer.PacketBuf = undefined,
+    adopted: [RX_PROTOCOL_LOCK_SLICE]bool = undefined,
+    count: usize = 0,
+    source: ?*app_lane_mod.AppIoLane = null,
+};
+
+/// 将累积的同源 commit 命令批量写入源邮箱（一次锁 + 一次头更新）。
+/// 若邮箱容量不足发生截断：回收未入队尾部的 cargo（非 adopted）、
+/// 截断 cloned/consumed 并回滚对应 envelope。
+fn flushPendingCommits(
+    self: *AppRuntime,
+    engine: *zlink.Engine,
+    now_ns: u64,
+    pending: *PendingCommit,
+    cloned: []*zlink.buffer.PacketBuf,
+    cloned_count: *usize,
+    consumed: *usize,
+) void {
+    const count = pending.count;
+    if (count == 0) return;
+    const source = pending.source.?;
+    const pushed = source.enqueueRxOwnerCommands(pending.cmds[0..count]);
+    if (pushed < count) {
+        const failed = count - pushed;
+        for (pending.adopted[pushed..count], pending.cargos[pushed..count]) |is_adopted, cargo| {
+            if (!is_adopted) engine.pool.free(cargo);
+        }
+        cloned_count.* -= failed;
+        consumed.* -= failed;
+        if (cloned_count.* != 0) {
+            engine.ingestBatch(cloned[0..cloned_count.*], now_ns);
+            cloned_count.* = 0;
+        }
+        for (pending.envs[pushed..count]) |env| {
+            _ = self.rollbackTypedRx(source, env);
+        }
+    }
+    pending.count = 0;
+    pending.source = null;
+}
+
 /// 用于确定性准入失败测试的编译期物化器接缝。
 pub fn shardDrainTypedRxSpscWithCargo(
     self: *AppRuntime,
@@ -342,12 +389,18 @@ pub fn shardDrainTypedRxSpscWithCargo(
     var cloned: [RX_PROTOCOL_LOCK_SLICE]*zlink.buffer.PacketBuf = undefined;
     var cloned_count: usize = 0;
     var admissions: [config_mod.GLOBAL_BATCH_SIZE]runtime_lanes.AppRuntimeBackendBindings.SpscPop = undefined;
+    var pending = PendingCommit{};
     while (consumed < budget) {
         const n = self.lanes.popReservedRxBatchForShard(shard_index, &self.rx_spsc_cursors[shard_index], admissions[0..@min(admissions.len, budget - consumed)]);
         if (n == 0) break;
-        for (admissions[0..n], 0..) |admitted, admission_index| {
+        // 指针迭代：admissions 槽内的权威值在批量循环期间保持有效，
+        // 避免每包一次 SpscPop(≈432B)/envelope(424B) 的按值拷贝。
+        for (admissions[0..n], 0..) |*admitted, admission_index| {
             const source = admitted.source;
-            const envelope = admitted.envelope;
+            const envelope = &admitted.envelope;
+            if (pending.count != 0 and pending.source.? != source) {
+                flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
+            }
             source.validateRxHandoff(envelope, context.handle()) catch {
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
@@ -356,18 +409,10 @@ pub fn shardDrainTypedRxSpscWithCargo(
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
             };
-            if (packet.data_len >= 34) {
-                const data = packet.buf_addr[packet.data_off .. packet.data_off + packet.data_len];
-                if (data.len >= 38) {
-                    const sp = (@as(u16, data[34]) << 8) | data[35];
-                    const dp = (@as(u16, data[36]) << 8) | data[37];
-                    if (sp == 20003 or dp == 20003 or sp == 20006 or dp == 20006) {
-                        std.log.warn("[PORT_TRACK] shardDrainTypedRxSpsc popped shard={} sp={} dp={} len={}", .{ shard_index, sp, dp, packet.data_len });
-                    }
-                }
-            }
+            // §12.80: 移除每包 [PORT_TRACK] 调试分支（曾占本函数 16% local）。
             std.log.debug("[SPSC_POP] shard={} pkt_len={} pkt_off={}", .{ shard_index, packet.data_len, packet.data_off });
             const materialized = materialize(self, engine, packet) catch |err| {
+                flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
@@ -378,40 +423,42 @@ pub fn shardDrainTypedRxSpscWithCargo(
                     std.log.warn("AppRuntime SPSC RX materialize failed app_id={} shard={} len={} err={s} pkt_off={} pkt_len={} buf_len={}", .{ self.app_id, shard_index, packet.data_len, @errorName(err), packet.data_off, packet.data_len, packet.buf_len });
                 }
                 if (err == error.OutOfMemory) {
-                    for (admissions[admission_index + 1 .. n]) |remaining| {
-                        _ = self.rollbackTypedRx(remaining.source, remaining.envelope);
+                    for (admissions[admission_index + 1 .. n]) |*remaining| {
+                        _ = self.rollbackTypedRx(remaining.source, &remaining.envelope);
                     }
                     return err;
                 }
                 continue;
             };
             const cargo = materialized.cargo;
-            if (materialized.adopted) {
-                context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope, .adopted = true } }) catch {
-                    if (cloned_count != 0) {
-                        engine.ingestBatch(cloned[0..cloned_count], now_ns);
-                        cloned_count = 0;
-                    }
-                    _ = self.rollbackTypedRx(source, envelope);
-                    continue;
-                };
-            } else {
-                context.enqueueRxOwnerCommand(source, .{ .commit = .{ .envelope = envelope } }) catch {
-                    engine.pool.free(cargo);
-                    if (cloned_count != 0) {
-                        engine.ingestBatch(cloned[0..cloned_count], now_ns);
-                        cloned_count = 0;
-                    }
-                    _ = self.rollbackTypedRx(source, envelope);
-                    continue;
-                };
-            }
+            const adopted = materialized.adopted;
+            const cmd = context.rxOwnerCommitCommand(envelope, adopted) catch {
+                flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
+                if (!adopted) engine.pool.free(cargo);
+                if (cloned_count != 0) {
+                    engine.ingestBatch(cloned[0..cloned_count], now_ns);
+                    cloned_count = 0;
+                }
+                _ = self.rollbackTypedRx(source, envelope);
+                continue;
+            };
+            // 累积 commit（同源），凑满协议锁切片或换源时一次批量入队：
+            // 大幅减少 static_head 写频与生产者锁获取。
+            pending.cmds[pending.count] = cmd;
+            pending.envs[pending.count] = envelope;
+            pending.cargos[pending.count] = cargo;
+            pending.adopted[pending.count] = adopted;
+            pending.source = source;
+            pending.count += 1;
             cloned[cloned_count] = cargo;
             cloned_count += 1;
             consumed += 1;
             if (cloned_count == cloned.len) {
-                engine.ingestBatch(cloned[0..cloned_count], now_ns);
-                cloned_count = 0;
+                flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
+                if (cloned_count != 0) {
+                    engine.ingestBatch(cloned[0..cloned_count], now_ns);
+                    cloned_count = 0;
+                }
                 self.app_shards[shard_index].protocol.unlockProtocol();
                 protocol_locked = false;
                 if (consumed < budget) {
@@ -420,7 +467,11 @@ pub fn shardDrainTypedRxSpscWithCargo(
                 }
             }
         }
+        // admissions 数组下一轮会被 popReservedRxBatchForShard 覆盖，
+        // 故每轮 batch 末尾必须 flush（pending.envs 指向这些槽）。
+        flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
     }
+    flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
     if (cloned_count != 0) engine.ingestBatch(cloned[0..cloned_count], now_ns);
     if (self.cfg.debug and self.rx_ingest_diag_count < 8 and consumed > 0) {
         self.rx_ingest_diag_count += 1;

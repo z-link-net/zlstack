@@ -28,7 +28,7 @@ pub fn dispatchTxEnvelope(
     self: *StackRuntime,
     target: *worker_mod.AppRuntimeWorker,
     producer_owner_id: u64,
-    envelope: tx_envelope.TxEnvelope,
+    envelope: *const tx_envelope.TxEnvelope,
     mode: TxExecutionMode,
 ) !void {
     _ = self;
@@ -175,7 +175,7 @@ pub fn aggregateEngineTx(self: *StackRuntime, source: *worker_mod.AppRuntimeWork
             const submit_result = self.dispatchTxEnvelope(
                 target,
                 source.worker_id,
-                envelope,
+                &envelope,
                 if (source.worker_id == target.worker_id) .direct else .mailbox,
             );
             if (submit_result) |_| {
@@ -186,18 +186,18 @@ pub fn aggregateEngineTx(self: *StackRuntime, source: *worker_mod.AppRuntimeWork
                     // 将 typed envelope、租约、PacketBuf 与绑定
                     // 能力保留在目标拥有的重试账本中。在此释放会
                     // 把邮箱背压变成丢包。
-                    if (target.retainPendingTxEnvelope(envelope)) {
+                    if (target.retainPendingTxEnvelope(&envelope)) {
                         std.log.debug("aggregateEngineTx: target mailbox full; retained typed TX queue={} pkt_seq={}", .{ qid, pkt.seq });
                         trace.emit(.tx_agg_push, 0, 1);
                     } else {
                         rate_limit_log.warn("aggregateEngineTx: target TX retry ledger full queue={} pkt_seq={}", .{ qid, pkt.seq });
-                        self.purgePendingTxEnvelope(envelope);
+                        self.purgePendingTxEnvelope(&envelope);
                         trace.emit(.drop, 0, 1);
                     }
                 },
                 error.StaleBinding, error.TxLaneUnavailable => {
                     rate_limit_log.warn("aggregateEngineTx: typed TX target unavailable queue={} pkt_seq={} err={}", .{ qid, pkt.seq, err });
-                    self.purgePendingTxEnvelope(envelope);
+                    self.purgePendingTxEnvelope(&envelope);
                     trace.emit(.drop, 0, 1);
                 },
             }
@@ -294,25 +294,25 @@ pub fn flushTxAggQueue(self: *StackRuntime, io_shard: *worker_mod.AppRuntimeWork
         for (envelopes[0..n]) |*envelope| {
             if (!envelope.valid(io_shard.queue_id)) {
                 std.log.err("flushTxAggQueue: invalid typed TX envelope queue={}", .{io_shard.queue_id});
-                self.purgePendingTxEnvelope(envelope.*);
+                self.purgePendingTxEnvelope(envelope);
                 continue;
             }
             const pkt = envelope.packet.?;
             if (io_shard.queue_runtime) |queue_runtime| {
                 if (envelope.detachedHandle()) |handle| {
                     const phase = handle.snapshot() catch {
-                        self.purgePendingTxEnvelope(envelope.*);
+                        self.purgePendingTxEnvelope(envelope);
                         continue;
                     };
                     if (phase.phase == .PENDING) {
                         queue_runtime.adoptTxEnvelope(io_shard.worker_id, envelope) catch |err| {
                             std.log.err("flushTxAggQueue: typed TX lease adopt failed queue={} err={}", .{ io_shard.queue_id, err });
-                            self.purgePendingTxEnvelope(envelope.*);
+                            self.purgePendingTxEnvelope(envelope);
                             continue;
                         };
                     } else if (phase.phase != .ADOPTED) {
                         std.log.err("flushTxAggQueue: detached TX envelope phase is not submit-ready queue={} phase={}", .{ io_shard.queue_id, phase.phase });
-                        self.purgePendingTxEnvelope(envelope.*);
+                        self.purgePendingTxEnvelope(envelope);
                         continue;
                     }
                 } else if (!envelope.adopted) {
@@ -321,19 +321,19 @@ pub fn flushTxAggQueue(self: *StackRuntime, io_shard: *worker_mod.AppRuntimeWork
                     // 进入此分支，因为它们携带稳定句柄。
                     queue_runtime.adoptTxEnvelope(io_shard.worker_id, envelope) catch |err| {
                         std.log.err("flushTxAggQueue: typed TX lease adopt failed queue={} err={}", .{ io_shard.queue_id, err });
-                        self.purgePendingTxEnvelope(envelope.*);
+                        self.purgePendingTxEnvelope(envelope);
                         continue;
                     };
                 }
                 if (envelope.detachedHandle() != null) {
                     queue_runtime.beginTxSubmit(io_shard.worker_id, envelope.descriptor) catch |err| {
                         std.log.err("flushTxAggQueue: detached TX submit transition failed queue={} buffer={} err={}", .{ io_shard.queue_id, envelope.descriptor.buffer_id, err });
-                        self.purgePendingTxEnvelope(envelope.*);
+                        self.purgePendingTxEnvelope(envelope);
                         continue;
                     };
                 }
             } else {
-                self.purgePendingTxEnvelope(envelope.*);
+                self.purgePendingTxEnvelope(envelope);
                 continue;
             }
             io_shard.tx_raw[count] = pkt;
@@ -378,7 +378,7 @@ pub fn flushTxAggQueue(self: *StackRuntime, io_shard: *worker_mod.AppRuntimeWork
         // 绝不在此单独调用 completeTx；那样会竞争或重复
         // 回调，并将 AppIoLane 槽搁置在 .completion。
         for (io_shard.tx_packets[sent..count], sent..) |p, envelope_index| {
-            const pending_envelope = envelopes[envelope_index];
+            const pending_envelope = &envelopes[envelope_index];
             if (pending_envelope.detachedHandle() != null) {
                 if (io_shard.queue_runtime) |queue_runtime| {
                     queue_runtime.requeueUnsentTx(io_shard.worker_id, pending_envelope.descriptor) catch |err| {

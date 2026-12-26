@@ -111,7 +111,7 @@ pub const txScheduleLockFor = ts.txScheduleLockFor;
 
 pub fn publishUdpArpDeadline(shard: u16, deadline: u64) void {
     if (shard >= MAX_SHARDS) return;
-    const value = &sched.flags.udp_arp_retry_deadline[shard];
+    const value = &sched.flags.hot[shard].udp_arp_retry_deadline;
     var previous = value.load(.acquire);
     while (deadline < previous) {
         if (value.cmpxchgWeak(previous, deadline, .acq_rel, .acquire)) |actual| {
@@ -122,7 +122,7 @@ pub fn publishUdpArpDeadline(shard: u16, deadline: u64) void {
 
 pub fn capUdpArpPollTimeout(shard: u16, timeout_ms: i32, now_ns: u64) i32 {
     if (timeout_ms <= 0 or shard >= MAX_SHARDS) return timeout_ms;
-    const deadline = sched.flags.udp_arp_retry_deadline[shard].load(.acquire);
+    const deadline = sched.flags.hot[shard].udp_arp_retry_deadline.load(.acquire);
     if (deadline == std.math.maxInt(u64)) return timeout_ms;
     if (deadline <= now_ns) return 0;
     const remaining = deadline - now_ns;
@@ -327,9 +327,12 @@ pub fn deinitTxDispatches() void {
     state_obs.counters.drain_apps_lock_calls.store(0, .release);
     state_obs.counters.drain_apps_lock_wait_ns.store(0, .release);
     for (&state_obs.counters.drain_tx_per_shard) |*c| c.store(0, .release);
-    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
-    for (&sched.flags.udp_arp_retry_deadline) |*f| f.store(std.math.maxInt(u64), .release);
-    for (&sched.flags.tx_dispatch_has_work) |*f| f.store(false, .release);
+    for (&sched.flags.hot) |*h| {
+        h.tx_work_pending.store(false, .release);
+        h.udp_arp_retry_deadline.store(std.math.maxInt(u64), .release);
+        h.tx_dispatch_has_work.store(false, .release);
+        h.delivery_ack_pending.store(false, .release);
+    }
     for (&sched.flags.shard_sleeping) |*f| f.store(false, .release);
     for (&sched.flags.shard_wake_pending) |*f| f.store(false, .release);
     for (0..UDS_WORKER_COUNT) |i| {
@@ -508,6 +511,23 @@ pub fn clearDrainShardSleep(shard_idx: u16) void {
     }
 }
 
+/// P0-WAKE-DIRECT: 返回指定 drain_shard 对应的 app tx_efd，供 IO worker
+/// 阻塞 poll 直接监听，消灭 app→UDS worker→noteAppTxReady→ready_efd 多跳
+/// 唤醒链。当前部署每 shard 至多 1 个活跃 app；多 app 时返回第一个。
+/// 返回 -1 表示无可用 app（未注册或已停止）。
+pub fn getShardAppTxEfd(shard_idx: u16) i32 {
+    if (shard_idx >= MAX_SHARDS) return -1;
+    const lock = &shared.drain_apps_locks[shard_idx];
+    lock.lock();
+    defer lock.unlock();
+    for (shared.drain_apps[shard_idx]) |entry| {
+        const app = entry orelse continue;
+        if (app.stopping.load(.acquire)) continue;
+        if (app.tx_efd != -1) return app.tx_efd;
+    }
+    return -1;
+}
+
 pub fn syncDrainAppSleeping(app: *App) void {
     const shard = app.drain_shard;
     if (shard >= MAX_SHARDS) return;
@@ -590,7 +610,9 @@ test "state: per-shard drain App registry snapshots and removes without global r
 /// 发布/唤醒结果返回给连接所属 shard。
 pub fn tryEnqueueDeliveryAck(shard_idx: u16, ack: DeliveryAck) bool {
     if (shard_idx >= MAX_SHARDS) return false;
-    return shared.delivery_acks[shard_idx].tryPush(ack);
+    if (!shared.delivery_acks[shard_idx].tryPush(ack)) return false;
+    sched.flags.hot[shard_idx].delivery_ack_pending.store(true, .release);
+    return true;
 }
 
 pub fn dequeueDeliveryAck(shard_idx: u16) ?DeliveryAck {
@@ -600,8 +622,23 @@ pub fn dequeueDeliveryAck(shard_idx: u16) ?DeliveryAck {
 
 pub fn hasDeliveryAcks(shard_idx: u16) bool {
     if (shard_idx >= MAX_SHARDS) return false;
-    // 快路径的无锁 count 读取：过期的 0 可以接受（下一轮迭代重试）
-    return @atomicLoad(usize, &shared.delivery_acks[shard_idx].count, .acquire) > 0;
+    // 每 shard 热行标志（与 retry/tx 标志同 cache line），避免每轮读
+    // 590KB 步长的大队列 count 字段。
+    return sched.flags.hot[shard_idx].delivery_ack_pending.load(.acquire);
+}
+
+/// 消费型门控：swap 取走待处理标志后由调用方排空队列；
+/// 若 budget 耗尽仍有积压，调用方须重新 markDeliveryAckWork。
+pub fn takeDeliveryAckWork(shard_idx: u16) bool {
+    if (shard_idx >= MAX_SHARDS) return false;
+    const pending = &sched.flags.hot[shard_idx].delivery_ack_pending;
+    // load-first：无 ack 的轮次只读 bool，避免每轮 lock RMW（swap）。
+    if (!pending.load(.acquire)) return false;
+    return pending.swap(false, .acq_rel);
+}
+
+pub fn markDeliveryAckWork(shard_idx: u16) void {
+    if (shard_idx < MAX_SHARDS) sched.flags.hot[shard_idx].delivery_ack_pending.store(true, .release);
 }
 
 /// 拆除在生产停止后排他地拥有已停止的 App。已入队的数据描述符
@@ -824,24 +861,24 @@ test "state: noteAppTxReady wakes only the app drain shard" {
     }
     defer deinitTxDispatches(); // 复位 txd.tables.tx_schedules / sched.flags.tx_work_pending / counters
 
-    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.hot) |*h| h.tx_work_pending.store(false, .release);
     noteAppTxReady(&app);
     // 只设置 app.drain_shard 的唤醒标志，其他 shard 不被污染
-    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
-    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
-    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(sched.flags.hot[2].tx_work_pending.load(.acquire));
+    try std.testing.expect(!sched.flags.hot[0].tx_work_pending.load(.acquire));
+    try std.testing.expect(!sched.flags.hot[1].tx_work_pending.load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
     // 合并语义：重复通知保持 flag 与 scheduled 状态
     noteAppTxReady(&app);
-    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
+    try std.testing.expect(sched.flags.hot[2].tx_work_pending.load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
 
     // 消费者在扫描前取走旧通知。扫描期间的新生产者
     // 通知必须同时保留调度与位就绪。
-    try std.testing.expect(sched.flags.tx_work_pending[2].swap(false, .acq_rel));
+    try std.testing.expect(sched.flags.hot[2].tx_work_pending.swap(false, .acq_rel));
     try std.testing.expect(takeTxSchedule(&app, false) != null);
     noteAppTxReady(&app);
-    try std.testing.expect(sched.flags.tx_work_pending[2].load(.acquire));
+    try std.testing.expect(sched.flags.hot[2].tx_work_pending.load(.acquire));
     try std.testing.expect(appTxScheduled(&app));
 }
 
@@ -865,16 +902,16 @@ test "state: setAppTxScheduled routes wake to the app drain shard" {
     }
     defer deinitTxDispatches();
 
-    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.hot) |*h| h.tx_work_pending.store(false, .release);
     // 生产路径先经 noteAppTxReady 创建 schedule 条目
     noteAppTxReady(&app);
-    for (&sched.flags.tx_work_pending) |*f| f.store(false, .release);
+    for (&sched.flags.hot) |*h| h.tx_work_pending.store(false, .release);
     setAppTxScheduled(&app, true);
-    try std.testing.expect(sched.flags.tx_work_pending[3].load(.acquire));
-    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
+    try std.testing.expect(sched.flags.hot[3].tx_work_pending.load(.acquire));
+    try std.testing.expect(!sched.flags.hot[0].tx_work_pending.load(.acquire));
     // pending_head 恢复路径同样路由到 drain shard
     setAppPendingTxHead(&app, .{ .app = &app, .desc = .{ .conn_id = 0, .buf_index = 1, .offset = 0, .len = 0, .flags = 0 } });
-    try std.testing.expect(sched.flags.tx_work_pending[3].load(.acquire));
+    try std.testing.expect(sched.flags.hot[3].tx_work_pending.load(.acquire));
     try std.testing.expect(appPendingTxHead(&app) != null);
 }
 

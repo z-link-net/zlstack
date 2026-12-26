@@ -326,14 +326,15 @@ fn replayRetryPass(shard_idx: u16, budget: usize) bool {
     return ctx.retryable;
 }
 
-pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) void {
-    if (shard_idx >= state.MAX_SHARDS) return;
+/// 返回 true 表示 budget 耗尽、可能仍有未排空的 ack（调用方须重新置位）。
+pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) bool {
+    if (shard_idx >= state.MAX_SHARDS) return false;
     const rt = zig_api.runtimeHandle();
-    if (shard_idx >= rt.shards.len) return;
+    if (shard_idx >= rt.shards.len) return false;
     const session = rt.shards[shard_idx].sessionTable();
     var b: usize = budget;
     while (b > 0) : (b -= 1) {
-        const ack = state.dequeueDeliveryAck(shard_idx) orelse break;
+        const ack = state.dequeueDeliveryAck(shard_idx) orelse return false;
         ack.item.validate(state.MAX_SHARDS) catch continue;
         route_mod.validateLegacyAckRoute(ack.item.route, shard_idx, state.MAX_SHARDS) catch continue;
         const conn = session.getConnByHandle(ack.item.conn_id) orelse continue;
@@ -365,8 +366,8 @@ pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) void {
             if (ack_worker) |w| state.signalDeliveryWorkForWorker(w);
         }
     }
+    return true;
 }
-
 pub fn retryPendingForShard(shard_idx: u16, budget: usize) bool {
     return replayRetryPass(shard_idx, budget);
 }

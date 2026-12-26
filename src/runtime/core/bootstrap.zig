@@ -312,6 +312,13 @@ fn bootRegisterRuntimes(
             std.log.err("getOrInit: missing RuntimeContext for runtime {d}", .{runtime_id});
             std.process.exit(1);
         };
+        {
+            // 链接热行 running 状态镜像：registry 状态迁移经 publishState 同步写入。
+            const entry = runtime_registry.get(runtime_id).?;
+            context.exec_hot.runtime_entry_cache = entry;
+            context.exec_hot.running_state_mirror.store(@intFromEnum(entry.state), .release);
+            entry.state_mirror = &context.exec_hot.running_state_mirror;
+        }
         context.setGeneration(runtime_registry.get(runtime_id).?.generation) catch |err| {
             std.log.err("getOrInit: failed to synchronize runtime {} identity: {}", .{ runtime_id, err });
             std.process.exit(1);

@@ -87,13 +87,14 @@ pub const PhysicalRxReclaim = physical_rx_reclaim.PhysicalRxReclaim;
 
 pub const pending_conn_fifo_capacity: u32 = 4096;
 
+pub const DrainHot = worker_stage.DrainHot;
+
 pub const AppRuntimeWorker = struct {
     const tx_owner_work = @import("../datapath/tx_owner_work.zig");
     pub const TxOwnerWorkKind = tx_owner_work.TxOwnerWorkKind;
     pub const TxOwnerWork = tx_owner_work.TxOwnerWork;
     queue_id: u32 align(64),
     queue_runtime: ?*queue_runtime_mod.AppIoLane = null,
-    tx_binding_stamp: u64 = std.math.maxInt(u64),
     /// 借自 StackRuntime 父级。worker 绝不销毁该注册表；
     /// detached 记录必须比逻辑 lane teardown 存活更久。
     detached_tx_registry: ?*detached_tx_ledger.DetachedTxLedger = null,
@@ -231,33 +232,13 @@ pub const AppRuntimeWorker = struct {
     wait_on_call_count: u32 = 0,
     probe_update_tick: u32 = 0,
     stats_sample_tick: u32 = 0,
-    idle_streak: u32 = 0,
+    drain_hot: DrainHot align(64) = .{},
+    /// §12.65 热循环读取的 config 标量镜像（单 cache line）。
+    cfg_hot: worker_stage.CfgHot align(64) = .{},
     adaptive_tuner: adaptive_batch.AdaptiveBatchTuner = adaptive_batch.AdaptiveBatchTuner.init(64, 4096, 0.2),
-    last_rx_count: usize = 0,
-    last_queue_depth: usize = 0,
-    current_adaptive_budget: usize = 512,
-    /// clock_gettime 节流缓存（KVM 下每次 ~15µs）（P0-CPU-OPT 2026-08-01）。
-    last_now_ns: u64 = 0,
-    /// 空闲判定改为基于时间（最后一次收包时刻）（P0-CPU-OPT 2026-08-01）。
-    /// 旧 idle_streak 基于轮次计数：忙轮询频率随负载变化（14K~1M 轮/s），
-    /// 中等负载（每 ~13 轮 1 包）下 streak 峰值低不会阻塞，但负载不均或
-    /// 瞬时包间隙大时 streak 仍可能冲过阈值 → 周期性深度阻塞（P99 抖动、
-    /// 吞吐损失，实测 5204→4489 rps / 164→488ms）。时间判定无频率依赖：
-    /// 500ms 无包才进入阻塞，包到达（xsk_fd/ready_efd 事件驱动 poll）立即唤醒。
-    last_rx_ns: u64 = 0,
-    /// 基于时间的清理节流时间戳（纳秒）（P0-FIX）。
-    /// 取代按调用次数节流（& 0xFFFF == 0）——系统空闲时
-    /// 它永不触发（100ms 轮询 → 10 次/s → 每次清理 6553s）。
-    /// 100ms 间隔确保即使零流量，卡住的连接也会在终态超时触发后
-    /// ~1s 内被回收。
-    last_cleanup_ns: u64 = 0,
     last_flow_expire_ns: u64 = 0,
     /// 最近一次 XSK 健康检查时间（IO worker 1s 节流）。
     last_xsk_health_ns: u64 = 0,
-    // NAPI 状态机字段
-    drain_state: DrainState = .active,
-    consecutive_empty: u32 = 0,
-    consecutive_nonempty: u32 = 0,
     // NAPI 状态机观察指标
     drain_state_busy_count: u64 = 0,
     drain_state_idle_count: u64 = 0,
@@ -265,8 +246,12 @@ pub const AppRuntimeWorker = struct {
     /// per-shard pipeline 计数器批次。本地累积增量并周期性
     /// 冲刷到共享原子计数器，
     /// 在 5000 rps 下消除约 45 000 次/s 的 cache-bouncing 原子 RMW。
-    pc_batch: PipelineCounterBatch = .{},
-    shard_stage_stats: stats_mod.StageStatsPlain = .{},
+    /// §12.63: align(64)——热组/罕见组按 cache line 分块（见
+    /// pipeline_counter_batch.zig），每轮 flush 只读热行。
+    pc_batch: PipelineCounterBatch align(64) = .{},
+    /// §12.63: align(64)——每轮 +1 的 poll_calls/backend_rx_calls/
+    /// zlink_ingest_calls 同处第一条 cache line。
+    shard_stage_stats: stats_mod.StageStatsPlain align(64) = .{},
     shard_batch_stats: stats_mod.BatchStatsPlain = .{},
     shard_zlink_probe: stats_mod.ZlinkProbePlain = .{},
     // Processing Worker 各阶段延迟直方图——用于定位 CPU 热点
@@ -346,6 +331,7 @@ pub const AppRuntimeWorker = struct {
         cfg: *const config_mod.Config,
     ) !void {
         self.cfg = cfg.*;
+        self.cfg_hot = worker_stage.cfgHotFrom(cfg);
         self.runtime_context = context;
         self.owns_runtime_context = false;
         self.allocator = allocator;
@@ -364,6 +350,9 @@ pub const AppRuntimeWorker = struct {
             reclaim_directory,
         );
         queue_runtime_initialized = true;
+        queue_runtime.bindOwnerRxOwnerHot(&context.exec_hot.rx_owner_pending);
+        queue_runtime.bindOwnerBindingStampHot(&context.exec_hot.binding_stamp_mirror);
+        context.exec_hot.binding_stamp_mirror.store(queue_runtime.bindingCapabilityStamp(), .release);
         self.queue_runtime = queue_runtime;
         errdefer {
             self.queue_runtime = null;
@@ -395,7 +384,7 @@ pub const AppRuntimeWorker = struct {
         // 不会被应用。保持周期性 Router 与兼容投影过期从
         // 首次 drive 起即已启用。
         self.last_flow_expire_ns = 0;
-        self.tx_binding_stamp = std.math.maxInt(u64);
+        context.exec_hot.tx_binding_stamp = std.math.maxInt(u64);
         // P2-MEM 2026-09-14：TxEnvelope≈8376B、TxOwnerWork≈9470B，因此 65536 容量队列
         // 每个 AppRuntimeWorker 消耗 524MB+606MB（×4 = 4.5GB！）。4096 时为每 worker 34+38MB
         // （共 288MB），足敷任何实际 TX 突发深度。
@@ -440,10 +429,10 @@ pub const AppRuntimeWorker = struct {
         self.completion_poll_tick = 0;
         self.probe_update_tick = 0;
         self.stats_sample_tick = 0;
-        self.idle_streak = 0;
-        self.drain_state = .active;
-        self.consecutive_empty = 0;
-        self.consecutive_nonempty = 0;
+        self.drain_hot.idle_streak = 0;
+        self.drain_hot.drain_state = .active;
+        self.drain_hot.consecutive_empty = 0;
+        self.drain_hot.consecutive_nonempty = 0;
         self.drain_state_busy_count = 0;
         self.drain_state_idle_count = 0;
         self.busy_poll_loops = 0;
@@ -452,6 +441,7 @@ pub const AppRuntimeWorker = struct {
         self.pending_tx_envelope_count = 0;
         self.pending_tx_envelope_head = 0;
         self.pending_tx_envelope_hint = .init(0);
+        context.exec_hot.pending_tx_retry.store(false, .release);
         self.pending_tx_envelope_lock = .{};
         self.tx_agg_enqueued = .init(0);
         self.tx_agg_dequeued = .init(0);
@@ -468,9 +458,9 @@ pub const AppRuntimeWorker = struct {
         self.shard_stage_stats = .{};
         self.shard_batch_stats = .{};
         self.shard_zlink_probe = .{};
-        self.idle_streak = 0;
-        self.last_rx_count = 0;
-        self.last_queue_depth = 0;
+        self.drain_hot.idle_streak = 0;
+        self.drain_hot.last_rx_count = 0;
+        self.drain_hot.last_queue_depth = 0;
         self.adaptive_tuner = adaptive_batch.AdaptiveBatchTuner.init(
             self.cfg.adaptive_min_budget,
             self.cfg.adaptive_max_budget,
@@ -550,7 +540,7 @@ pub const AppRuntimeWorker = struct {
                         // 终态回收是 owner 本地的。此处不要用 abort-and-
                         // requeue：teardown 不得在
                         // PacketBuf 已释放后仍在 ingress 留下 descriptor。
-                        queue_runtime.reclaimRxHandoff(self.worker_id, envelope) catch |err| {
+                        queue_runtime.reclaimRxHandoff(self.worker_id, &envelope) catch |err| {
                             std.log.warn("AppRuntimeWorker RX residual owner reclaim failed queue={} err={}", .{ self.queue_id, err });
                             residual_reclaim_failed = true;
                             break;
@@ -1044,7 +1034,7 @@ pub const AppRuntimeWorker = struct {
         }
     }
 
-    pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
+    pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
         return rx_ingress.recvBackendRxBatch(self, engine, backend);
     }
 
@@ -1200,7 +1190,7 @@ pub const AppRuntimeWorker = struct {
     /// 当 mailbox 准入或后端发送暂时不可用时保留 typed TX envelope。
     /// 这为后续 QueueOwner 重试保留该包、lease
     /// 与绑定 epoch。
-    pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: tx_envelope.TxEnvelope) bool {
+    pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: *const tx_envelope.TxEnvelope) bool {
         return tx_egress.retainPendingTxEnvelope(self, envelope);
     }
 
@@ -1248,7 +1238,7 @@ pub const AppRuntimeWorker = struct {
         return rx_ingress.fastPathArpPackets(self, engine, batch, now_ns);
     }
 
-    pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+    pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
         return rx_ingress.ingestBackendRx(self, engine, backend, now_ns);
     }
 
@@ -1316,19 +1306,19 @@ pub const AppRuntimeWorker = struct {
     fn ingestBackendRxIntoScratch(
         self: *AppRuntimeWorker,
         maybe_engine: ?*zlink.Engine,
-        backend: @import("../../backend/trait.zig").BackendOps,
+        backend: *const @import("../../backend/trait.zig").BackendOps,
         max_packets: usize,
     ) !usize {
         return rx_ingress.ingestBackendRxIntoScratch(self, maybe_engine, backend, max_packets);
     }
 
-    pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
+    pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
         return tx_egress.flushEngineTx(self, engine, backend);
     }
 
     /// 把一批 TX 包发往后端，并释放发送成功的那些。
     /// 返回后端接受的数量。
-    fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
+    fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
         return tx_egress.sendTxBatch(self, engine, backend, packets, do_sample);
     }
 
@@ -1339,15 +1329,15 @@ pub const AppRuntimeWorker = struct {
     pub const driveCompletions = __worker_completion.driveCompletions;
     pub const driveCompletionsInExecution = __worker_completion.driveCompletionsInExecution;
 
-    pub fn driveAndPublish(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+    pub fn driveAndPublish(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
         return worker_loop.driveAndPublish(self, backend, now_ns);
     }
 
-    pub fn driveOnce(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+    pub fn driveOnce(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
         return worker_loop.driveOnce(self, backend, now_ns);
     }
 
-    pub fn driveAt(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+    pub fn driveAt(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
         return worker_loop.driveAt(self, backend, now_ns);
     }
 };

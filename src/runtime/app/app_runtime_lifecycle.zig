@@ -101,7 +101,7 @@ pub fn deinit(self: *AppRuntime) void {
             std.log.warn("App Runtime canceled RX SPSC reservations during teardown app_id={} count={}", .{ self.app_id, canceled });
         }
         while (self.popReservedRxForShard(0, &self.rx_spsc_cursors[0])) |admitted| {
-            if (!self.rollbackTypedRx(admitted.source, admitted.envelope)) {
+            if (!self.rollbackTypedRx(admitted.source, &admitted.envelope)) {
                 std.log.warn("App Runtime RX SPSC teardown retained owner residual app_id={} queue={}", .{ self.app_id, admitted.envelope.source_queue_id });
             }
         }
@@ -131,9 +131,9 @@ pub fn deinit(self: *AppRuntime) void {
                     break;
                 } orelse break;
                 if (self.lanes.sourceForBackendQueueAny(envelope.source_queue_id)) |source| {
-                    _ = self.rollbackTypedRx(source, envelope);
+                    _ = self.rollbackTypedRx(source, &envelope);
                 } else {
-                    _ = self.retainRxResidual(envelope);
+                    _ = self.retainRxResidual(&envelope);
                     std.log.warn("App Runtime typed RX teardown has no source app_id={} queue={} residuals={}", .{ self.app_id, envelope.source_queue_id, self.rx_residual_count });
                 }
             }

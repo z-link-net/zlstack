@@ -3,6 +3,7 @@
 //! runtime RX mailbox 排空/恢复。
 const std = @import("std");
 const rx_envelope = @import("../../io/rx_envelope.zig");
+const rx_owner_command = @import("rx_owner_command.zig");
 const zlink = @import("zlink");
 const worker_mod = @import("../worker/worker.zig");
 const app_io_lane = @import("../app/app_io_lane.zig");
@@ -51,11 +52,8 @@ pub fn handoffRxWithMetadata(
     if (!target_context.handle().same(target_handle)) return error.RuntimeNotReady;
 
     const envelope = try source_runtime.detachRxLeaseWithMetadata(source_shard.worker_id, packet, target_runtime_id, target_generation, flow_hash, timestamp_ns);
-    target_context.submitRxValidated(source_runtime, envelope) catch |err| {
-        source_runtime.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{
-            .envelope = envelope,
-            .descriptor = envelope.descriptor,
-        } }) catch |rollback_err| {
+    target_context.submitRxValidated(source_runtime, &envelope) catch |err| {
+        source_runtime.enqueueRxOwnerCommand(rx_owner_command.RxOwnerCommand.abortEnvelope(&envelope, envelope.descriptor)) catch |rollback_err| {
             std.log.err("RX handoff rollback command enqueue failed source_queue={} err={}", .{ source_queue_id, rollback_err });
             return rollback_err;
         };
@@ -67,7 +65,7 @@ pub fn handoffRxWithMetadata(
     return true;
 }
 
-fn reclaimAbandonedRx(self: *StackRuntime, envelope: rx_envelope.RxEnvelope) void {
+fn reclaimAbandonedRx(self: *StackRuntime, envelope: *const rx_envelope.RxEnvelope) void {
     _ = self;
     var abandoned = envelope.lease;
     abandoned.release(abandoned.lease_id) catch {
@@ -113,15 +111,12 @@ fn rollbackRxHandoff(
     self: *StackRuntime,
     source_shard: ?*worker_mod.AppRuntimeWorker,
     target_runtime: *app_io_lane.AppIoLane,
-    envelope: rx_envelope.RxEnvelope,
+    envelope: *const rx_envelope.RxEnvelope,
 ) void {
     var source_ledger_missing = source_shard == null;
     if (source_shard) |source| {
         if (source.queue_runtime) |source_runtime| {
-            source_runtime.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{
-                .envelope = envelope,
-                .descriptor = envelope.descriptor,
-            } }) catch |err| {
+            source_runtime.enqueueRxOwnerCommand(rx_owner_command.RxOwnerCommand.abortEnvelope(envelope, envelope.descriptor)) catch |err| {
                 std.log.err("RX handoff rollback command enqueue failed source_queue={} err={}", .{ envelope.source_queue_id, err });
                 return;
             };
@@ -161,7 +156,7 @@ pub fn drainRuntimeRx(self: *StackRuntime, runtime_id: u16, budget: usize) !usiz
         const source_runtime = if (source_shard) |source| source.queue_runtime else null;
         const target_handle = context.handle();
         const envelope_valid = if (source_runtime) |runtime| blk: {
-            runtime.validateRxHandoff(envelope, target_handle) catch break :blk false;
+            runtime.validateRxHandoff(&envelope, target_handle) catch break :blk false;
             break :blk true;
         } else false;
         const valid_target = entry.state == .running and
@@ -171,40 +166,38 @@ pub fn drainRuntimeRx(self: *StackRuntime, runtime_id: u16, budget: usize) !usiz
             source_entry != null and source_entry.?.state == .running;
 
         if (!valid_target) {
-            rollbackRxHandoff(self, source_shard, target_runtime, envelope);
+            rollbackRxHandoff(self, source_shard, target_runtime, &envelope);
             continue;
         }
 
         const local = target_runtime.adoptRxLeaseOnQueue(
             source_runtime orelse return error.InvalidRuntime,
             target_shard.worker_id,
-            envelope,
+            &envelope,
             queue_id,
             target_handle,
         ) catch |err| {
-            rollbackRxHandoff(self, source_shard, target_runtime, envelope);
+            rollbackRxHandoff(self, source_shard, target_runtime, &envelope);
             if (err == error.OutOfMemory) return err;
             continue;
         };
         const packet = envelope.packet orelse return error.InvalidRuntime;
         target_shard.ingestRuntimeRxPacket(packet, monotonicNowNs()) catch |err| {
-            target_runtime.abortAdoptedRx(target_shard.worker_id, envelope) catch {
+            target_runtime.abortAdoptedRx(target_shard.worker_id, &envelope) catch {
                 swallowed.note(.runtime_best_effort);
             };
-            rollbackRxHandoff(self, source_shard, target_runtime, envelope);
+            rollbackRxHandoff(self, source_shard, target_runtime, &envelope);
             if (err == error.OutOfMemory) return err;
             continue;
         };
         if (source_shard) |source| {
             if (source.queue_runtime) |source_queue_runtime| {
-                context.enqueueRxOwnerCommand(source_queue_runtime, .{ .commit = .{
-                    .envelope = envelope,
-                } }) catch |err| {
+                context.enqueueRxOwnerCommand(source_queue_runtime, &envelope, .{ .commit = false }) catch |err| {
                     std.log.err("RX handoff commit command enqueue failed source_queue={} err={}", .{ envelope.source_queue_id, err });
-                    target_runtime.abortAdoptedRx(target_shard.worker_id, envelope) catch |rollback_err| {
+                    target_runtime.abortAdoptedRx(target_shard.worker_id, &envelope) catch |rollback_err| {
                         std.log.err("RX target rollback failed target_runtime={} err={}", .{ runtime_id, rollback_err });
                     };
-                    rollbackRxHandoff(self, source_shard, target_runtime, envelope);
+                    rollbackRxHandoff(self, source_shard, target_runtime, &envelope);
                     return err;
                 };
             }
@@ -237,7 +230,7 @@ pub fn recoverRuntimeRxMailbox(self: *StackRuntime, runtime_id: u16) !usize {
             self.shardForQueue(source.queue_id orelse 0)
         else
             null;
-        rollbackRxHandoff(self, source_shard, target_runtime, envelope);
+        rollbackRxHandoff(self, source_shard, target_runtime, &envelope);
         recovered += 1;
     }
     return recovered;

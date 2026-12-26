@@ -101,7 +101,7 @@ pub fn flushShardTx(rt: *Runtime, engine: *zlink.Engine) void {
     }
     for (rt.shards) |*shard| {
         if (shard.protocolEngine() != engine) continue;
-        _ = shard.flushEngineTx(engine, rt.backend) catch |err| {
+        _ = shard.flushEngineTx(engine, &rt.backend) catch |err| {
             std.log.err("flushShardTx failed queue={} err={}", .{ shard.queue_id, err });
         };
         return;

@@ -57,8 +57,8 @@ fn wakeSleepingShard(target_shard: u16, dispatch: *const txd.TxDispatch) void {
 /// 撤销 App 不得让该队列继续睡眠，而拆除线程
 /// 等待拥有者侧释放。
 pub fn wakeAllTxDispatch() void {
-    for (&sched.flags.tx_dispatch_has_work, 0..) |*pending, shard_idx| {
-        pending.store(true, .release);
+    for (&sched.flags.hot, 0..) |*h, shard_idx| {
+        h.tx_dispatch_has_work.store(true, .release);
         const dispatch = &txd.tables.tx_dispatches[shard_idx];
         if (dispatch.ready_efd != -1) {
             writeEventFd(dispatch.ready_efd);
@@ -69,7 +69,7 @@ pub fn wakeAllTxDispatch() void {
 /// 唤醒指定 target_shard 的 IO worker
 pub fn wakeShard(target_shard: u16) void {
     if (target_shard >= MAX_SHARDS) return;
-    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
+    sched.flags.hot[target_shard].tx_dispatch_has_work.store(true, .release);
     wakeSleepingShard(target_shard, &txd.tables.tx_dispatches[target_shard]);
 }
 
@@ -80,7 +80,7 @@ pub fn wakeShards(wake_mask: u64) void {
     while (mask != 0) {
         const bit: usize = @intCast(@ctz(mask));
         if (bit < MAX_SHARDS) {
-            sched.flags.tx_dispatch_has_work[bit].store(true, .release);
+            sched.flags.hot[bit].tx_dispatch_has_work.store(true, .release);
             wakeSleepingShard(@intCast(bit), &txd.tables.tx_dispatches[bit]);
         }
         mask &= mask - 1;
@@ -122,7 +122,7 @@ pub fn noteAppTxReady(app: *App) void {
     }
     // 先发布调度再发布工作位：取走该位的消费者
     // 必须能在其随后扫描中观察到调度。
-    sched.flags.tx_work_pending[drain_shard].store(true, .release);
+    sched.flags.hot[drain_shard].tx_work_pending.store(true, .release);
     wakeSleepingShard(drain_shard, &txd.tables.tx_dispatches[drain_shard]);
 }
 
@@ -182,7 +182,7 @@ pub fn setAppPendingTxHead(app: *App, entry: TxDispatchEntry) void {
     schedule.pending_head = entry;
     schedule.scheduled = true;
     if (app.drain_shard < MAX_SHARDS) {
-        sched.flags.tx_work_pending[app.drain_shard].store(true, .release);
+        sched.flags.hot[app.drain_shard].tx_work_pending.store(true, .release);
     }
 }
 
@@ -201,7 +201,7 @@ pub fn setAppTxScheduled(app: *App, scheduled: bool) void {
     const schedule = scheduleForLocked(app, false) orelse return;
     schedule.scheduled = scheduled;
     if (scheduled and app.drain_shard < MAX_SHARDS) {
-        sched.flags.tx_work_pending[app.drain_shard].store(true, .release);
+        sched.flags.hot[app.drain_shard].tx_work_pending.store(true, .release);
     }
 }
 
@@ -218,7 +218,7 @@ pub fn tryEnqueueTx(target_shard: u16, entry: TxDispatchEntry) bool {
     }
     _ = state_obs.counters.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
     _ = state_obs.counters.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
-    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
+    sched.flags.hot[target_shard].tx_dispatch_has_work.store(true, .release);
     writeEventFd(dispatch.ready_efd);
     return true;
 }
@@ -239,7 +239,7 @@ pub fn tryEnqueueTxNoWake(target_shard: u16, entry: TxDispatchEntry) bool {
     }
     _ = state_obs.counters.tx_dispatch_descriptors.fetchAdd(1, .monotonic);
     _ = state_obs.counters.tx_dispatch_per_shard[target_shard].fetchAdd(1, .monotonic);
-    sched.flags.tx_dispatch_has_work[target_shard].store(true, .release);
+    sched.flags.hot[target_shard].tx_dispatch_has_work.store(true, .release);
     return true;
 }
 

@@ -149,7 +149,7 @@ test "runtime_rx_handoff: runtime RX handoff chooses by pressure and validates e
     const envelope = makeEnvelope(&packet, 7, target_runtime_id, target_generation);
     try envelope.validate(7, target_runtime_id, target_generation, null);
     const consumer_token = try target_context.claimRxConsumer(9001);
-    try std.testing.expect(target_context.submitRx(envelope));
+    try std.testing.expect(target_context.submitRx(&envelope));
 
     const received = (try target_context.popRxOwned(consumer_token)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 7), received.source_queue_id);
@@ -184,9 +184,9 @@ test "runtime_rx_handoff: runtime RX handoff rejects full mailbox and stale stop
     packet.lease_id = 8;
     const envelope = makeEnvelope(&packet, 3, target_runtime_id, target_generation);
     for (0..runtime_context.RuntimeContext.RX_MAILBOX_CAPACITY) |_| {
-        try std.testing.expect(target_context.submitRx(envelope));
+        try std.testing.expect(target_context.submitRx(&envelope));
     }
-    try std.testing.expect(!target_context.submitRx(envelope));
+    try std.testing.expect(!target_context.submitRx(&envelope));
     try std.testing.expectEqual(runtime_context.RuntimeContext.RX_MAILBOX_CAPACITY, target_context.rxDepth());
 
     try registry.stop(target_runtime_id);
@@ -237,11 +237,11 @@ test "runtime_rx_handoff: runtime RX lease detaches adopts and releases without 
     const local = try target.adoptRxLeaseOnQueue(
         &source,
         80,
-        envelope,
+        &envelope,
         8,
         try identity.AppRuntimeHandle.init(8, 4),
     );
-    try source.commitRxHandoff(70, envelope);
+    try source.commitRxHandoff(70, &envelope);
     try std.testing.expectEqual(@as(u32, 8), local.queue_id);
     const target_slot = findLeaseSlot(&target, @as(u32, @truncate(@intFromPtr(&packet)))) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 8), target_slot.lease.owner_queue);
@@ -261,8 +261,8 @@ test "runtime_rx_handoff: runtime RX lease abort restores source protocol with n
     _ = try source.admitPacket(90, item, &packet, 1);
     _ = try source.pop(90);
     const envelope = try source.detachRxLease(90, &packet, 10, 2);
-    try source.abortRxHandoff(90, envelope);
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(90, envelope));
+    try source.abortRxHandoff(90, &envelope);
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(90, &envelope));
     const restored = findLeaseSlot(&source, @as(u32, @truncate(@intFromPtr(&packet)))) orelse return error.TestUnexpectedResult;
     try std.testing.expect(restored.used);
     try std.testing.expectEqual(@as(u32, 9), restored.lease.owner_queue);
@@ -290,7 +290,7 @@ test "runtime_rx_handoff: runtime RX lease target full leaves source envelope un
     try std.testing.expectError(error.LeaseTableFull, target.adoptRxLeaseOnQueue(
         &source,
         130,
-        envelope,
+        &envelope,
         13,
         try identity.AppRuntimeHandle.init(13, 2),
     ));
@@ -316,21 +316,21 @@ test "runtime_rx_handoff: runtime RX lease rejects stale and replayed envelopes"
     try std.testing.expectError(error.InvalidDescriptor, target.adoptRxLeaseOnQueue(
         &source,
         150,
-        stale,
+        &stale,
         15,
         try identity.AppRuntimeHandle.init(15, 3),
     ));
     const local = try target.adoptRxLeaseOnQueue(
         &source,
         150,
-        envelope,
+        &envelope,
         15,
         try identity.AppRuntimeHandle.init(15, 3),
     );
     try std.testing.expectError(error.InvalidDescriptor, target.adoptRxLeaseOnQueue(
         &source,
         150,
-        envelope,
+        &envelope,
         15,
         try identity.AppRuntimeHandle.init(15, 3),
     ));
@@ -372,23 +372,23 @@ test "runtime_rx_handoff: runtime RX handoff commit and abort reject replay and 
     _ = try source.admitPacket(180, item, &packet, 1);
     _ = try source.pop(180);
     const envelope = try source.detachRxLease(180, &packet, 19, 3);
-    try source.commitRxHandoff(180, envelope);
-    try std.testing.expectError(error.StaleLease, source.commitRxHandoff(180, envelope));
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, envelope));
+    try source.commitRxHandoff(180, &envelope);
+    try std.testing.expectError(error.StaleLease, source.commitRxHandoff(180, &envelope));
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, &envelope));
 
     _ = try source.admitPacket(180, item, &packet, 1);
     _ = try source.pop(180);
     const pending = try source.detachRxLease(180, &packet, 19, 4);
     var forged = pending;
     forged.target_generation = 5;
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, forged));
-    try source.abortRxHandoff(180, pending);
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, &forged));
+    try source.abortRxHandoff(180, &pending);
     try std.testing.expectEqual(@as(u16, 77), packet.owner_core);
     try std.testing.expectEqual(@as(u32, 18), packet.lease_queue);
     const restored_slot = findLeaseSlot(&source, pending.lease.buffer_id) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(pending.lease.generation, restored_slot.lease.generation);
     try std.testing.expectEqual(pending.lease.lease_id + 1, restored_slot.lease.lease_id);
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, pending));
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(180, &pending));
 }
 
 test "runtime_rx_handoff: runtime RX handoff crash recovery reclaims pending lease" {
@@ -406,7 +406,7 @@ test "runtime_rx_handoff: runtime RX handoff crash recovery reclaims pending lea
     try std.testing.expectEqual(@as(usize, 1), try source.recoverAfterRuntimeCrash(220));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(u16, 91), packet.owner_core);
-    try std.testing.expectError(error.StaleLease, source.commitRxHandoff(220, envelope));
+    try std.testing.expectError(error.StaleLease, source.commitRxHandoff(220, &envelope));
 }
 
 test "runtime_rx_handoff: runtime RX handoff mailbox replay is consumed once and preserves owner_core" {
@@ -424,28 +424,28 @@ test "runtime_rx_handoff: runtime RX handoff mailbox replay is consumed once and
     _ = try source.admitPacket(240, item, &packet, 1);
     _ = try source.pop(240);
     const envelope = try source.detachRxLease(240, &packet, 25, context.generation);
-    try context.submitRxValidated(&source, envelope);
+    try context.submitRxValidated(&source, &envelope);
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     const consumer_token = try context.claimRxConsumer(9002);
     const received = (try context.popRxOwned(consumer_token)) orelse return error.TestUnexpectedResult;
     const local = try target.adoptRxLeaseOnQueue(
         &source,
         250,
-        received,
+        &received,
         25,
         context.handle(),
     );
-    try source.commitRxHandoff(240, received);
+    try source.commitRxHandoff(240, &received);
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(u16, 103), packet.owner_core);
     try std.testing.expectError(error.InvalidDescriptor, target.adoptRxLeaseOnQueue(
         &source,
         250,
-        received,
+        &received,
         25,
         context.handle(),
     ));
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(240, received));
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(240, &received));
     try target.releaseRxLease(250, local, &packet);
 }
 
@@ -468,22 +468,22 @@ test "runtime_rx_handoff: runtime RX handoff mailbox accepted but target adopt f
     _ = try source.admitPacket(260, item, &packet, 1);
     _ = try source.pop(260);
     const envelope = try source.detachRxLease(260, &packet, 27, context.generation);
-    try context.submitRxValidated(&source, envelope);
+    try context.submitRxValidated(&source, &envelope);
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     const consumer_token = try context.claimRxConsumer(9002);
     const received = (try context.popRxOwned(consumer_token)) orelse return error.TestUnexpectedResult;
     try std.testing.expectError(error.LeaseTableFull, target.adoptRxLeaseOnQueue(
         &source,
         270,
-        received,
+        &received,
         27,
         context.handle(),
     ));
-    try source.abortRxHandoff(260, received);
+    try source.abortRxHandoff(260, &received);
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expect((findLeaseSlot(&source, envelope.lease.buffer_id) orelse return error.TestUnexpectedResult).used);
     try std.testing.expectEqual(@as(u32, 26), packet.lease_queue);
-    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(260, received));
+    try std.testing.expectError(error.StaleLease, source.abortRxHandoff(260, &received));
     try std.testing.expect((findLeaseSlot(&source, envelope.lease.buffer_id) orelse return error.TestUnexpectedResult).used);
     try std.testing.expectEqual(@as(u32, 26), packet.lease_queue);
 }
@@ -505,7 +505,7 @@ test "runtime_rx_handoff: runtime RX handoff rollback restores source descriptor
     _ = try source.admitPacket(280, item, &packet, 1);
     _ = try source.pop(280);
     const envelope = try source.detachRxLeaseWithMetadata(280, &packet, 29, 4, item.flow_hash, item.timestamp_ns);
-    try source.abortRxHandoff(280, envelope);
+    try source.abortRxHandoff(280, &envelope);
     try source.requeue(280, .{
         .queue_id = 28,
         .buffer_id = item.buffer_id,
@@ -577,7 +577,7 @@ test "runtime_rx_handoff: RX owner command aborts and requeues exact source desc
     _ = try source.pop(280);
     const envelope = try source.detachRxLeaseWithMetadata(280, &packet, 9, 7, item.flow_hash, item.timestamp_ns);
     const command = rx_owner_command.RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } };
 
@@ -621,7 +621,7 @@ test "runtime_rx_handoff: RX owner command rejects wildcard descriptor identity"
     _ = try source.pop(320);
     const envelope = try source.detachRxLeaseWithMetadata(320, &packet, 33, 11, item.flow_hash, item.timestamp_ns);
     var wildcard = rx_owner_command.RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } };
     wildcard.abort_and_requeue.descriptor.generation = 0;
@@ -629,7 +629,7 @@ test "runtime_rx_handoff: RX owner command rejects wildcard descriptor identity"
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(320, 1));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     try source.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } });
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(320, 1));
@@ -653,7 +653,7 @@ test "runtime_rx_handoff: RX owner command commits only the matching pending env
     _ = try source.admitPacket(290, item, &packet, 1);
     _ = try source.pop(290);
     const envelope = try source.detachRxLeaseWithMetadata(290, &packet, 10, 8, item.flow_hash, item.timestamp_ns);
-    const command = rx_owner_command.RxOwnerCommand{ .commit = .{ .envelope = envelope } };
+    const command = rx_owner_command.RxOwnerCommand{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope) } };
     try source.enqueueRxOwnerCommand(command);
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(290, 1));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
@@ -680,15 +680,15 @@ test "runtime_rx_handoff: duplicate reclaim requests and commit preserve marker 
     _ = try source.admitPacket(300, item, &packet, 1);
     _ = try source.pop(300);
     const envelope = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
-    try source.requestRxReclaim(envelope);
-    try source.requestRxReclaim(envelope);
+    try source.requestRxReclaim(&envelope);
+    try source.requestRxReclaim(&envelope);
     try std.testing.expectEqual(@as(u32, 1), source.pending_reclaims.load(.acquire));
-    try source.enqueueRxOwnerCommand(.{ .commit = .{ .envelope = envelope } });
+    try source.enqueueRxOwnerCommand(.{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope) } });
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(300, 1));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), probe.count);
-    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(envelope));
+    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(&envelope));
 }
 
 test "runtime_rx_handoff: reclaim request racing commit preserves accounting" {
@@ -706,13 +706,13 @@ test "runtime_rx_handoff: reclaim request racing commit preserves accounting" {
         committed: bool = false,
         fn request(self: *@This()) void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
-            self.source.requestRxReclaim(self.envelope) catch |err| {
+            self.source.requestRxReclaim(&self.envelope) catch |err| {
                 self.request_error = err;
             };
         }
         fn commit(self: *@This()) void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
-            const result = self.source.executeRxOwnerCommand(300, .{ .commit = .{ .envelope = self.envelope } }) catch |err| {
+            const result = self.source.executeRxOwnerCommand(300, .{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&self.envelope) } }) catch |err| {
                 self.commit_error = err;
                 return;
             };
@@ -773,14 +773,14 @@ test "runtime_rx_handoff: repeated reclaim requests produce one terminal reclaim
     _ = try source.admitPacket(300, item, &packet, 1);
     _ = try source.pop(300);
     const envelope = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
-    try source.requestRxReclaim(envelope);
-    try source.requestRxReclaim(envelope);
+    try source.requestRxReclaim(&envelope);
+    try source.requestRxReclaim(&envelope);
     try std.testing.expectEqual(@as(u32, 1), source.pending_reclaims.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(300, 1));
     try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), probe.count);
-    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(envelope));
+    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(&envelope));
 }
 
 test "runtime_rx_handoff: stale reclaim cannot target reused packet storage" {
@@ -800,7 +800,7 @@ test "runtime_rx_handoff: stale reclaim cannot target reused packet storage" {
     _ = try source.admitPacket(300, item, &packet, 1);
     _ = try source.pop(300);
     const old = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
-    try std.testing.expectEqual(rx_owner_command.Result.committed, try source.executeRxOwnerCommand(300, .{ .commit = .{ .envelope = old } }));
+    try std.testing.expectEqual(rx_owner_command.Result.committed, try source.executeRxOwnerCommand(300, .{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&old) } }));
     packet = zlink.buffer.PacketBuf.init(&bytes);
     packet.data_len = 8;
     _ = try source.admitPacket(300, item, &packet, 1);
@@ -808,11 +808,11 @@ test "runtime_rx_handoff: stale reclaim cannot target reused packet storage" {
     const current = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
     try std.testing.expect(old.lease.completion_incarnation != 0);
     try std.testing.expect(current.lease.completion_incarnation != old.lease.completion_incarnation);
-    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(old));
-    try std.testing.expectEqual(rx_owner_command.Result.stale_rejected, try source.executeRxOwnerCommand(300, .{ .commit = .{ .envelope = old } }));
+    try std.testing.expectError(error.StaleLease, source.requestRxReclaim(&old));
+    try std.testing.expectEqual(rx_owner_command.Result.stale_rejected, try source.executeRxOwnerCommand(300, .{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&old) } }));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
-    try source.requestRxReclaim(current);
+    try source.requestRxReclaim(&current);
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(300, 1));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
@@ -831,10 +831,10 @@ test "runtime_rx_handoff: stale reclaim racing slot reuse cannot mark the new le
         validation_error: ?anyerror = null,
         fn run(self: *@This()) void {
             while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
-            self.source.requestRxReclaim(self.envelope) catch |err| {
+            self.source.requestRxReclaim(&self.envelope) catch |err| {
                 self.failure = err;
             };
-            self.source.validateRxHandoff(self.envelope, .{ .slot = 11, .generation = 9 }) catch |err| {
+            self.source.validateRxHandoff(&self.envelope, .{ .slot = 11, .generation = 9 }) catch |err| {
                 self.validation_error = err;
             };
         }
@@ -856,7 +856,7 @@ test "runtime_rx_handoff: stale reclaim racing slot reuse cannot mark the new le
         var request = Request{ .source = &source, .envelope = old };
         const thread = try std.Thread.spawn(.{}, Request.run, .{&request});
         request.start.store(true, .release);
-        const old_result = source.executeRxOwnerCommand(300, .{ .commit = .{ .envelope = old } }) catch |err| {
+        const old_result = source.executeRxOwnerCommand(300, .{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&old) } }) catch |err| {
             thread.join();
             return err;
         };
@@ -884,7 +884,7 @@ test "runtime_rx_handoff: stale reclaim racing slot reuse cannot mark the new le
         try std.testing.expect(old.lease.completion_incarnation != current.lease.completion_incarnation);
         try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
-        try std.testing.expectEqual(rx_owner_command.Result.committed, try source.executeRxOwnerCommand(300, .{ .commit = .{ .envelope = current } }));
+        try std.testing.expectEqual(rx_owner_command.Result.committed, try source.executeRxOwnerCommand(300, .{ .commit = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&current) } }));
     }
 }
 
@@ -906,7 +906,7 @@ test "runtime_rx_handoff: RX owner command queue full preserves pending source l
     _ = try source.pop(300);
     const envelope = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
     const command = rx_owner_command.RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } };
     for (0..queue_runtime.AppIoLane.RxOwnerCommandCapacity) |_| {
@@ -940,7 +940,7 @@ test "runtime_rx_handoff: RX owner command requeue full releases and reclaims on
     _ = try source.pop(310);
     const envelope = try source.detachRxLeaseWithMetadata(310, &packet, 12, 10, item.flow_hash, item.timestamp_ns);
     const command = rx_owner_command.RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } };
 

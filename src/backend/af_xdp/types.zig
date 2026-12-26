@@ -227,6 +227,12 @@ pub fn assertOwner(ctx: *const RealCtx) error{OwnerMismatch}!void {
     }
 }
 
+/// 调用方已从 threadlocal `main.current_ctx` 解引用得到 ctx 时的轻量校验：
+/// 跳过再次读取 TLS 与指针比较（owner 绑定仍校验）。
+pub inline fn assertOwnerBound(ctx: *const RealCtx) error{OwnerMismatch}!void {
+    if (ctx.owner_id == null) return error.OwnerMismatch;
+}
+
 test "types: queue owner assertion checks owner id" {
     var ctx: RealCtx = std.mem.zeroes(RealCtx);
     try std.testing.expectError(error.OwnerMismatch, assertOwner(&ctx));

@@ -13,6 +13,19 @@ const rx_spsc = @import("../../io/rx_spsc_lane.zig");
 const LaneMutex = @import("../../ipc/uds/app.zig").Mutex;
 const swallowed = @import("../../common/swallowed.zig");
 
+/// §12.73: 绑定索引/游标推进不用 `% binding_count`（runtime 除数触发硬件
+/// div，app worker RX 排空热循环内每次扫描与弹出各执行一次）。入口已归一化
+/// 且 offset < binding_count，单次比较减法即可等价取模。
+inline fn bindingIndex(cursor: usize, offset: usize, binding_count: usize) usize {
+    const sum = cursor + offset;
+    return if (sum >= binding_count) sum - binding_count else sum;
+}
+
+inline fn nextBindingCursor(index: usize, binding_count: usize) usize {
+    const next = index + 1;
+    return if (next >= binding_count) next - binding_count else next;
+}
+
 pub const LaneError = error{
     OwnerUnavailable,
     OwnerContextMismatch,
@@ -53,6 +66,7 @@ pub const AppRuntimeBackendBindings = struct {
 
     pub const SpscPop = struct {
         source: *queue_runtime_mod.AppIoLane,
+        // 值存储：pop 后 SPSC 槽即被释放/可复用，绝不能持指针。
         envelope: rx_envelope.RxEnvelope,
     };
 
@@ -434,7 +448,7 @@ pub const AppRuntimeBackendBindings = struct {
         return .{ .binding = binding, .shard_index = shard_index, .reservation = reservation };
     }
 
-    pub fn commitRx(self: *Self, ticket: RxReservation, envelope: rx_envelope.RxEnvelope) LaneError!void {
+    pub fn commitRx(self: *Self, ticket: RxReservation, envelope: *const rx_envelope.RxEnvelope) LaneError!void {
         _ = self;
         if (ticket.shard_index >= ticket.binding.rx_lanes.len) return error.SpscDisabled;
         const lane = ticket.binding.rx_lanes[ticket.shard_index] orelse return error.SpscDisabled;
@@ -502,6 +516,7 @@ pub const AppRuntimeBackendBindings = struct {
         if (shard_index >= self.rx_spsc_shard_count) return null;
         const binding_count = self.binding_count.load(.acquire);
         if (binding_count == 0) return null;
+        if (cursor.* >= binding_count) cursor.* = 0;
         _ = self.rx_schedule_rounds.fetchAdd(1, .monotonic);
         for (0..binding_count) |i| {
             const binding = self.bindings[i] orelse continue;
@@ -532,7 +547,7 @@ pub const AppRuntimeBackendBindings = struct {
             }
         }
         for (0..binding_count) |offset| {
-            const index = (cursor.* + offset) % binding_count;
+            const index = bindingIndex(cursor.*, offset, binding_count);
             const binding = self.bindings[index] orelse continue;
             if (!binding.active) continue;
             const lane = if (shard_index < binding.rx_lanes.len) binding.rx_lanes[shard_index] else null;
@@ -541,13 +556,13 @@ pub const AppRuntimeBackendBindings = struct {
                 .empty => {},
                 .canceled => {
                     binding.rx_ready_wait_rounds.store(0, .monotonic);
-                    cursor.* = (index + 1) % binding_count;
+                    cursor.* = nextBindingCursor(index, binding_count);
                     self.addReadyDepth(shard_index, -1);
                     continue;
                 },
                 .item => |envelope| {
                     binding.rx_ready_wait_rounds.store(0, .monotonic);
-                    cursor.* = (index + 1) % binding_count;
+                    cursor.* = nextBindingCursor(index, binding_count);
                     self.addReadyDepth(shard_index, -1);
                     _ = binding.rx_pops.fetchAdd(1, .monotonic);
                     _ = self.rx_scheduled_picks.fetchAdd(1, .monotonic);
@@ -574,6 +589,7 @@ pub const AppRuntimeBackendBindings = struct {
         if (shard_index >= self.rx_spsc_shard_count) return 0;
         const binding_count = self.binding_count.load(.acquire);
         if (binding_count == 0) return 0;
+        if (cursor.* >= binding_count) cursor.* = 0;
         _ = self.rx_schedule_rounds.fetchAdd(1, .monotonic);
         for (0..binding_count) |i| {
             const binding = self.bindings[i] orelse continue;
@@ -604,27 +620,28 @@ pub const AppRuntimeBackendBindings = struct {
         while (popped < out.len) {
             var found = false;
             for (0..binding_count) |offset| {
-                const index = (cursor.* + offset) % binding_count;
+                const index = bindingIndex(cursor.*, offset, binding_count);
                 const binding = self.bindings[index] orelse continue;
                 if (!binding.active) continue;
                 const lane = if (shard_index < binding.rx_lanes.len) binding.rx_lanes[shard_index] else null;
                 const selected_lane = lane orelse continue;
-                switch (selected_lane.pop()) {
+                // 直接写入目标槽，省去 PopResult 中间值到 SpscPop 的 424B 拷贝。
+                switch (selected_lane.popInto(&out[popped].envelope)) {
                     .empty => {},
                     .canceled => {
                         binding.rx_ready_wait_rounds.store(0, .monotonic);
-                        cursor.* = (index + 1) % binding_count;
+                        cursor.* = nextBindingCursor(index, binding_count);
                         self.addReadyDepth(shard_index, -1);
                         continue;
                     },
-                    .item => |envelope| {
+                    .item => {
                         binding.rx_ready_wait_rounds.store(0, .monotonic);
-                        cursor.* = (index + 1) % binding_count;
+                        cursor.* = nextBindingCursor(index, binding_count);
                         self.addReadyDepth(shard_index, -1);
                         _ = binding.rx_pops.fetchAdd(1, .monotonic);
                         _ = self.rx_scheduled_picks.fetchAdd(1, .monotonic);
                         if (offset != 0) _ = self.rx_rotated_picks.fetchAdd(1, .monotonic);
-                        out[popped] = .{ .source = binding.source, .envelope = envelope };
+                        out[popped].source = binding.source;
                         popped += 1;
                         found = true;
                         break;
@@ -653,7 +670,7 @@ pub const AppRuntimeBackendBindings = struct {
         shard_index: usize,
         target_context: *runtime_context_mod.RuntimeContext,
         source: *queue_runtime_mod.AppIoLane,
-        envelope: @import("../../io/rx_envelope.zig").RxEnvelope,
+        envelope: *const @import("../../io/rx_envelope.zig").RxEnvelope,
     ) !void {
         // P3：per-source 有界 SPSC，采用两阶段 reserve/commit。
         // 启用 rx_spsc 时，生产者在目标
@@ -685,7 +702,7 @@ pub const AppRuntimeBackendBindings = struct {
         self: *Self,
         target_queue_id: u32,
         producer_owner_id: u64,
-        envelope: tx_envelope.TxEnvelope,
+        envelope: *const tx_envelope.TxEnvelope,
     ) !void {
         self.lock.lock();
         defer self.lock.unlock();

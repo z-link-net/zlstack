@@ -46,7 +46,7 @@ pub const RuntimeRxMailbox = struct {
     }
 
     /// 入队一个信封；队列满时立即返回 error.Full 而不等待。
-    pub fn tryPush(self: *Self, envelope: rx_envelope.RxEnvelope) error{Full}!void {
+    pub fn tryPush(self: *Self, envelope: *const rx_envelope.RxEnvelope) error{Full}!void {
         var position = self.enqueue_pos.load(.monotonic);
         while (true) {
             const slot = &self.slots[position & self.mask];
@@ -63,7 +63,7 @@ pub const RuntimeRxMailbox = struct {
                     continue;
                 }
 
-                slot.value = envelope;
+                slot.value = envelope.*;
                 slot.sequence.store(position +% 1, .release);
                 return;
             }
@@ -126,7 +126,7 @@ test "runtime_rx_mailbox: runtime RX mailbox preserves FIFO order" {
     var mailbox = try RuntimeRxMailbox.init(std.testing.allocator, 4);
     defer mailbox.deinit(std.testing.allocator);
 
-    for (0..4) |index| try mailbox.tryPush(testEnvelope(@intCast(index)));
+    for (0..4) |index| try mailbox.tryPush(&testEnvelope(@intCast(index)));
     try std.testing.expectEqual(@as(usize, 4), mailbox.len());
     try std.testing.expectEqual(@as(usize, 4), mailbox.capacity());
 
@@ -140,9 +140,9 @@ test "runtime_rx_mailbox: runtime RX mailbox reports full and empty" {
     var mailbox = try RuntimeRxMailbox.init(std.testing.allocator, 2);
     defer mailbox.deinit(std.testing.allocator);
 
-    try mailbox.tryPush(testEnvelope(1));
-    try mailbox.tryPush(testEnvelope(2));
-    try std.testing.expectError(error.Full, mailbox.tryPush(testEnvelope(3)));
+    try mailbox.tryPush(&testEnvelope(1));
+    try mailbox.tryPush(&testEnvelope(2));
+    try std.testing.expectError(error.Full, mailbox.tryPush(&testEnvelope(3)));
     _ = mailbox.pop();
     _ = mailbox.pop();
     try std.testing.expect(mailbox.pop() == null);

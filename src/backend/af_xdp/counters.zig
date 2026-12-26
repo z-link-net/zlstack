@@ -314,7 +314,12 @@ pub fn incSendBatch(count: usize) void {
 
 /// poll 调用计数（每轮 poll 调用一次）
 pub fn incPollCalls() void {
-    tl_g_poll_calls += 1;
+    addPollCalls(1);
+}
+
+/// 批量累加 poll 调用计数（轮询热路径每 64 轮聚合一次，避免每轮 TLS 读写）
+pub fn addPollCalls(count: u64) void {
+    tl_g_poll_calls += count;
     if (tl_g_poll_calls >= FLUSH_THRESHOLD) flushLocalPollCalls();
 }
 

@@ -276,7 +276,7 @@ fn snapshotAppResourceLocked(apps: []*uds_app.App, pid: i32) ?AppResourceSnapsho
             .connections = connections,
             .drain_shard = app.drain_shard,
             .tx_scheduled = uds_state.appTxScheduled(app),
-            .tx_work_pending = if (app.drain_shard < uds_state.MAX_SHARDS) sched.flags.tx_work_pending[app.drain_shard].load(.acquire) else false,
+            .tx_work_pending = if (app.drain_shard < uds_state.MAX_SHARDS) sched.flags.hot[app.drain_shard].tx_work_pending.load(.acquire) else false,
             .tx_write_index = app.shm_pool.header.tx_write_index.load(.acquire),
             .tx_read_index = app.shm_pool.header.tx_read_index.load(.acquire),
             .rx_subring_count = ring_count,

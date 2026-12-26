@@ -82,8 +82,10 @@ pub const RxSpscLane = struct {
     lane_id: u64,
     slots: []Slot,
     mask: usize,
-    enqueue_pos: std.atomic.Value(usize) = .init(0),
-    dequeue_pos: std.atomic.Value(usize) = .init(0),
+    // 生产者(reserve→store enqueue_pos)与消费者(pop→store dequeue_pos)分处
+    // 独立 cache line：SPSC RX 热路径每包两侧都写各自计数器，相邻会跨核伪共享。
+    enqueue_pos: std.atomic.Value(usize) align(64) = .init(0),
+    dequeue_pos: std.atomic.Value(usize) align(64) = .init(0),
     counters: Counters = .{},
 
     pub fn init(allocator: std.mem.Allocator, lane_id: u64, capacity_hint: usize) !Self {
@@ -106,6 +108,13 @@ pub const RxSpscLane = struct {
 
     pub fn capacity(self: *const Self) usize {
         return self.slots.len;
+    }
+
+    comptime {
+        // 保护跨核布局：SPSC 生产者/消费者位置计数器须各占一行。
+        if (@offsetOf(Self, "enqueue_pos") / 64 == @offsetOf(Self, "dequeue_pos") / 64) {
+            @compileError("RxSpscLane enqueue/dequeue_pos must occupy distinct cache lines");
+        }
     }
 
     pub fn len(self: *const Self) usize {
@@ -159,12 +168,12 @@ pub const RxSpscLane = struct {
         return .{ .lane_id = self.lane_id, .position = position, .slot_index = slot_index };
     }
 
-    pub fn commit(self: *Self, reservation: Reservation, envelope: rx_envelope.RxEnvelope) LaneError!void {
+    pub fn commit(self: *Self, reservation: Reservation, envelope: *const rx_envelope.RxEnvelope) LaneError!void {
         const slot = self.validateReservation(reservation) catch |err| {
             _ = self.counters.commit_fail.fetchAdd(1, .monotonic);
             return err;
         };
-        slot.value = envelope;
+        slot.value = envelope.*;
         if (comptime enable_rx_diag) {
             _ = self.counters.reserved.fetchSub(1, .monotonic);
             _ = self.counters.committed.fetchAdd(1, .monotonic);
@@ -184,9 +193,11 @@ pub const RxSpscLane = struct {
         slot.state.store(@intFromEnum(SlotState.canceled), .release);
     }
 
-    /// 消费最旧的已提交或已取消槽位。被预留的队头会阻塞消费者，
-    /// 从而在生产方完成提交期间保持 FIFO。
-    pub fn pop(self: *Self) PopResult {
+    pub const PopIntoResult = enum { empty, canceled, item };
+
+    /// 与 `pop` 语义一致，但把已提交 envelope 直接写入 `out`，
+    /// 避免经 `PopResult` 中间值再拷贝到调用方目标槽（每包省一次 424B 拷贝）。
+    pub fn popInto(self: *Self, out: *rx_envelope.RxEnvelope) PopIntoResult {
         const position = self.dequeue_pos.load(.monotonic);
         const slot = &self.slots[position & self.mask];
         if (slot.position != position) return .empty;
@@ -200,16 +211,27 @@ pub const RxSpscLane = struct {
                 return .canceled;
             },
             .committed => {
-                const envelope = slot.value;
+                out.* = slot.value;
                 slot.state.store(@intFromEnum(SlotState.free), .release);
                 self.dequeue_pos.store(position +% 1, .release);
                 if (comptime enable_rx_diag) {
                     _ = self.counters.committed.fetchSub(1, .monotonic);
                     _ = self.counters.target_consume.fetchAdd(1, .monotonic);
                 }
-                return .{ .item = envelope };
+                return .item;
             },
         }
+    }
+
+    /// 消费最旧的已提交或已取消槽位。被预留的队头会阻塞消费者，
+    /// 从而在生产方完成提交期间保持 FIFO。
+    pub fn pop(self: *Self) PopResult {
+        var envelope: rx_envelope.RxEnvelope = undefined;
+        return switch (self.popInto(&envelope)) {
+            .empty => .empty,
+            .canceled => .canceled,
+            .item => .{ .item = envelope },
+        };
     }
 
     /// 在外部生产者屏障完成后关闭生产侧。被预留的槽位没有可回收的
@@ -331,7 +353,7 @@ test "rx_spsc_lane: RX SPSC reserve commit consumes exactly once" {
 
     const reservation = lane.reserve() orelse return error.TestUnexpectedResult;
     lane.recordSourceDetach();
-    try lane.commit(reservation, testEnvelope(7));
+    try lane.commit(reservation, &testEnvelope(7));
     switch (lane.pop()) {
         .item => |envelope| try std.testing.expectEqual(@as(u32, 7), envelope.descriptor.queue_id),
         else => return error.TestUnexpectedResult,
@@ -353,7 +375,7 @@ test "rx_spsc_lane: RX SPSC reservation failure happens before detach and cancel
     try lane.cancel(first);
     try std.testing.expectEqual(PopResult.canceled, lane.pop());
     const next = lane.reserve() orelse return error.TestUnexpectedResult;
-    try lane.commit(next, testEnvelope(8));
+    try lane.commit(next, &testEnvelope(8));
     try std.testing.expectEqual(@as(usize, 1), lane.len());
     switch (lane.pop()) {
         .item => {},
@@ -372,7 +394,7 @@ test "rx_spsc_lane: RX SPSC rejects stale or cross-lane reservations" {
     const reservation = lane.reserve() orelse return error.TestUnexpectedResult;
     var wrong_lane = reservation;
     wrong_lane.lane_id += 1;
-    try std.testing.expectError(error.ReservationLaneMismatch, lane.commit(wrong_lane, testEnvelope(9)));
+    try std.testing.expectError(error.ReservationLaneMismatch, lane.commit(wrong_lane, &testEnvelope(9)));
     try lane.cancel(reservation);
     try std.testing.expectError(error.ReservationStateMismatch, lane.cancel(reservation));
     const counters = lane.accounting();
@@ -384,7 +406,7 @@ test "rx_spsc_lane: RX SPSC teardown cancels outstanding reservations without re
     defer lane.deinit();
     _ = lane.reserve() orelse return error.TestUnexpectedResult;
     const committed = lane.reserve() orelse return error.TestUnexpectedResult;
-    try lane.commit(committed, testEnvelope(10));
+    try lane.commit(committed, &testEnvelope(10));
     try std.testing.expectEqual(@as(usize, 1), lane.cancelPendingReservations());
     try std.testing.expectEqual(PopResult.canceled, lane.pop());
     switch (lane.pop()) {

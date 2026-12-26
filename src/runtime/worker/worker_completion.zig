@@ -30,15 +30,27 @@ pub fn publishAndDrain(self: *AppRuntimeWorker) !usize {
 }
 
 /// STAGE3: publishAndDrain 的内层实现——调用方须已持有执行上下文。
-pub fn publishAndDrainInExecution(self: *AppRuntimeWorker) !usize {
-    const event_budget = self.cfg.engine_event_budget;
-    const delivery_budget = self.cfg.shm_delivery_budget;
+/// §12.76: 空轮快路径内联到调用方（每轮 driveCompletionsInExecution 末尾
+/// 调用）：engine 无 pending 事件且无 dirty listener 时直接返回 0，避免
+/// 每轮进入原 0x218 栈帧 + 内联 drainEngineSignals 的慢函数（cycles 2.42%）。
+pub inline fn publishAndDrainInExecution(self: *AppRuntimeWorker) !usize {
+    if (self.protocolEngine()) |engine| {
+        if (engine.eventQueueDepth() == 0 and !self.sessionTable().hasDirtyListeners()) return 0;
+    } else if (!self.sessionTable().hasDirtyListeners()) {
+        return 0;
+    }
+    return publishAndDrainSlow(self);
+}
+
+noinline fn publishAndDrainSlow(self: *AppRuntimeWorker) !usize {
+    const event_budget = self.cfg_hot.engine_event_budget;
+    const delivery_budget = self.cfg_hot.shm_delivery_budget;
     const drained = try self.drainEngineSignalsBudgeted(event_budget);
     const published = try self.sessionTable().publishPending(delivery_budget);
     return drained + published;
 }
 
-pub fn driveCompletions(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, timeout_ms: i32) !usize {
+pub fn driveCompletions(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, timeout_ms: i32) !usize {
     try self.enterExecutionLoop();
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker completion execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
@@ -48,17 +60,16 @@ pub fn driveCompletions(self: *AppRuntimeWorker, backend: @import("../../backend
 
 /// 调用方须已持有执行上下文（owner 保护由外层承担）。供 driveQueueLocalShard
 /// 在整轮 IO 驱动外层进入后直调，避免内层重复 enter/leave。
-pub fn driveCompletionsInExecution(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, timeout_ms: i32) !usize {
-    const cfg = self.cfg;
+pub fn driveCompletionsInExecution(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, timeout_ms: i32) !usize {
+    const cfg = self.cfg_hot;
     // P0-CPU-OPT 2026-08-01: clock_gettime 节流。KVM 虚拟化环境下
-    // clock_gettime 内核路径 ~15µs/次（pvclock/ktime 链），忙轮询每轮
-    // 1 次实测占 IO worker ~15% CPU。now_ns 每 8 轮刷新（~1.4ms 精度
-    // 在 5.6k Hz 轮询率下），满足协议定时器 1ms 精度需求；收到包时
-    // 立即强制刷新保证时序准确。
+    // clock_gettime（libc→vDSO→kvm-clock）实测 ~180ns/次，曾被每轮调用。
+    // §12.72: §12.71 曾试 8→16 轮（~340µs），profile 无可测收益且放宽了
+    // now_ns 最大陈旧度，保守回退为 8 轮（~170µs @ ~47k poll/s/worker）。
     self.completion_poll_tick +%= 1;
     const refresh_clock = (self.completion_poll_tick & 7) == 0;
-    const now_ns: u64 = if (refresh_clock) monotonicNowNs() else self.last_now_ns;
-    if (refresh_clock) self.last_now_ns = now_ns;
+    const now_ns: u64 = if (refresh_clock) monotonicNowNs() else self.drain_hot.last_now_ns;
+    if (refresh_clock) self.drain_hot.last_now_ns = now_ns;
     if (self.is_io_worker and (cfg.completion_poll_interval == 1 or (self.completion_poll_tick % cfg.completion_poll_interval) == 1)) {
         const do_sample = self.completion_poll_tick % 64 == 0;
         const poll_t0 = if (do_sample) monotonicNowNs() else 0;

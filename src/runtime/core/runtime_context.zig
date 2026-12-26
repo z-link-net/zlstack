@@ -3,6 +3,7 @@
 //! 迁移期间 AppRuntimeWorker 仍是 Queue Owner 适配器。该
 //! 上下文拥有协议状态，使下一步迁移可以移动执行逻辑
 //! 而不移动 AF_XDP 环所有权或 App 兼容边界。
+const runtime_registry_mod = @import("runtime_registry.zig");
 const std = @import("std");
 const config = @import("../../config.zig");
 const session_mod = @import("../../core/session.zig");
@@ -14,6 +15,7 @@ const owner_mailbox = @import("../../io/owner_mailbox.zig");
 const rx_envelope = @import("../../io/rx_envelope.zig");
 const runtime_rx_mailbox = @import("../../io/runtime_rx_mailbox.zig");
 const rx_owner_command = @import("../datapath/rx_owner_command.zig");
+const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const object_identity = @import("object_identity.zig");
 const cache_line = @import("../../shared/cache_line.zig");
 const log = @import("../../common/log.zig");
@@ -25,6 +27,43 @@ var teardown_warn_limiter = log.RateLimiter.init(log.RateLimiter.DEFAULT_INTERVA
 const CacheLinePad = struct {
     bytes: [cache_line.CACHE_LINE_SIZE]u8 = undefined,
 };
+
+/// 执行上下文与运行状态命中热区：三者同处一个 64B cache line。
+/// execution_state 每轮被 enter/leave 访问（保持 L1 热），把 running 状态镜像
+/// 放进同一行后，driveQueueLocalShard 每轮无需再读 EntrySlot 上冷的
+/// entry.state（profile 中占 driveQueueLocalShard ~5% 自采样）。
+pub const ExecHot = struct {
+    /// running_state_mirror 未链接哨兵（RuntimeState 取值 0..3）。
+    pub const mirror_unlinked: u8 = 0xFF;
+    execution_state: std.atomic.Value(u64) = .init(0),
+    runtime_entry_cache: ?*runtime_registry_mod.RuntimeEntry = null,
+    /// running 状态镜像：0xFF 表示尚未链接（fallback 慢路径）；
+    /// 合并原独立的 mirror_valid 字节，热路径一次 load 即可判定。
+    running_state_mirror: std.atomic.Value(u8) = .init(mirror_unlinked),
+    /// tx_lane 有待处理 TxEnvelope（生产者 submitTxChecked 置位，
+    /// 属主 drain 消费型 swap 取走）。与 execution_state 同行避免每轮读 mailbox 深度。
+    tx_lane_pending: std.atomic.Value(bool) = .init(false),
+    /// rx_mailbox 有待处理 RxEnvelope（生产者 submitRx/submitRxValidated 置位，
+    /// 属主 drain 消费型取走）。避免每轮读 rx mailbox 头尾。
+    rx_mailbox_pending: std.atomic.Value(bool) = .init(false),
+    /// rx_owner_commands 有待处理的源 owner 终止动作（AppIoLane 生产者
+    /// enqueueRxOwnerCommand(s) 置位，属主 driveEngine 消费型取走）。
+    /// 与 execution_state 同行，避免 driveEngine 每轮读 mailbox static_head/tail。
+    rx_owner_pending: std.atomic.Value(bool) = .init(false),
+    /// worker 有保留待重试的 TxEnvelope（retainPendingTxEnvelope 置位，
+    /// 属主 driveQueueLocalShard 消费型取走）。
+    pending_tx_retry: std.atomic.Value(bool) = .init(false),
+    /// 属主 lane 的 bindingCapabilityStamp 热镜像（lane refresh 时同步写入）。
+    /// 避免 enterExecutionLoop 每轮读 AppIoLane 远端字段（冷行 load + cmp 停顿）。
+    binding_stamp_mirror: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    /// 上次已刷新的绑定戳（仅属主线程访问），与 mirror 同行一次加载比较。
+    tx_binding_stamp: u64 = std.math.maxInt(u64),
+    /// 自适应批处理当前预算（ingestBackendRx 写、driveEngineInExecution 读）。
+    current_adaptive_budget: usize = 512,
+};
+comptime {
+    if (@sizeOf(ExecHot) > 64) @compileError("ExecHot must fit in one cache line");
+}
 
 pub const RuntimeContext = struct {
     // 保持类型化 RX 准入有界。更大的突发必须仍以
@@ -86,11 +125,12 @@ pub const RuntimeContext = struct {
     app_handle: object_identity.AppRuntimeHandle = .{ .slot = 0, .generation = 1 },
     runtime_id: u16 = 0,
     generation: u32 = 0,
-    /// runningRuntimeEntry 的每 shard 查找缓存:registry 条目在进程生命周期内
-    /// 地址稳定,仅按 runtime_id 校验。
-    runtime_entry_cache: ?*@import("runtime_registry.zig").RuntimeEntry = null,
-    engine: ?*zlink.Engine = null,
-    sessions: session_mod.SessionTable = undefined,
+    /// §12.77: engine 指针必须独占 cache line——DWARF 显示原布局中它位于
+    /// exec_hot 行尾（0xb8 vs exec_hot 0x80..0xaf），exec_hot 内生产者原子
+    /// 标志被其它核每轮写入，worker 每轮 protocolEngine() 读走同一行造成
+    /// 乒乓（driveQueueLocalShard annotation 12.4% local）。align(64) 隔离。
+    engine: ?*zlink.Engine align(64) = null,
+    sessions: session_mod.SessionTable align(64) = undefined,
     cc: CongestionControlState = .{ .bbr = zlink.bbr.Bbr.init(1460, 0) },
     flow_ctrl: flow_ctrl_mod.FlowCtrlSampler = .{},
     ingress_lane: ?*queue_runtime_mod.AppIoLane.Lane = null,
@@ -127,7 +167,7 @@ pub const RuntimeContext = struct {
     /// thread_key(截断)、低 32 位 depth,0=未持有。原 execution_depth(u32)
     /// + execution_thread(u64) 双 RMW 合并为单次 RMW(enterExecutionLoop
     /// 每轮热路径,instructions 画像 self 2.38%)。
-    execution_state: std.atomic.Value(u64) = .init(0),
+    exec_hot: ExecHot align(64) = .{},
     execution_pad: CacheLinePad = .{},
 
     fn currentThreadKey() u64 {
@@ -149,7 +189,7 @@ pub const RuntimeContext = struct {
 
     pub fn configureExecutionOwner(self: *RuntimeContext, owner_id: u64, mode: ExecutionMode) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
-        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.exec_hot.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
         const current = self.execution_owner.load(.acquire);
         if (current == 0) {
             if (self.execution_owner.cmpxchgStrong(0, owner_key, .acq_rel, .acquire) != null)
@@ -166,7 +206,7 @@ pub const RuntimeContext = struct {
     pub fn revokeExecutionOwner(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
         if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
-        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.exec_hot.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
         self.execution_mode.store(@intFromEnum(ExecutionMode.draining), .release);
         self.execution_owner.store(0, .release);
     }
@@ -207,10 +247,10 @@ pub const RuntimeContext = struct {
         if (self.execution_mode.load(.acquire) != mode_raw) return error.ExecutionModeMismatch;
         const thread_bits = packExecutionThread(currentThreadKey());
         // 直接用 cmpxchg 的结果替代前置 load：稳态 0→held 只需一次原子 RMW。
-        if (self.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire)) |actual| {
+        if (self.exec_hot.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire)) |actual| {
             if ((actual >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT))
                 return error.ExecutionOwnerBusy;
-            _ = self.execution_state.fetchAdd(1, .acq_rel);
+            _ = self.exec_hot.execution_state.fetchAdd(1, .acq_rel);
         }
         if (st.depth == 0) {
             st.ctx = self;
@@ -234,27 +274,27 @@ pub const RuntimeContext = struct {
             // TLS 外层释放：state 由本线程以 depth=1 持有且高位线程键即本线程，
             // 单写者可直接 release 清空，省去每轮 leave 的 CAS RMW（并发进入者
             // 仅能在 state==0 时经 cmpxchg 获取）。
-            self.execution_state.store(0, .release);
+            self.exec_hot.execution_state.store(0, .release);
             st.* = .{};
             return;
         }
         if (self.execution_owner.load(.acquire) != owner_key)
             return error.ExecutionOwnerMismatch;
         const thread_bits = packExecutionThread(currentThreadKey());
-        const state = self.execution_state.load(.acquire);
+        const state = self.exec_hot.execution_state.load(.acquire);
         if (state == 0) return error.ExecutionNotEntered;
         if ((state >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) return error.ExecutionOwnerBusy;
         if (@as(u32, @truncate(state)) == 1) {
             // 深度 1 的唯一持有者释放：单写者 release store 清空。
-            self.execution_state.store(0, .release);
+            self.exec_hot.execution_state.store(0, .release);
         } else {
-            _ = self.execution_state.fetchSub(1, .release);
+            _ = self.exec_hot.execution_state.fetchSub(1, .release);
         }
     }
 
     pub fn executionThreadOwnsCurrent(self: *const RuntimeContext) bool {
         if (tlMatches(self)) return true;
-        const state = self.execution_state.load(.acquire);
+        const state = self.exec_hot.execution_state.load(.acquire);
         const thread_bits = packExecutionThread(currentThreadKey());
         return state != 0 and (state >> EXEC_THREAD_SHIFT) == (thread_bits >> EXEC_THREAD_SHIFT);
     }
@@ -270,7 +310,7 @@ pub const RuntimeContext = struct {
 
     pub fn executionDepth(self: *const RuntimeContext) u32 {
         if (tlMatches(self)) return ExecutionTls.state.depth;
-        return @as(u32, @truncate(self.execution_state.load(.acquire)));
+        return @as(u32, @truncate(self.exec_hot.execution_state.load(.acquire)));
     }
 
     /// 仅查询本线程 TLS 执行深度（不读共享 execution_state 原子）。
@@ -392,7 +432,7 @@ pub const RuntimeContext = struct {
     /// 在 Queue Owner 回收属于失败 Runtime 的全部租约之后
     /// 重置协议状态。队列拥有的通道绑定保持不变。
     pub fn recover(self: *RuntimeContext) !void {
-        if (self.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
+        if (self.exec_hot.execution_state.load(.acquire) != 0) return error.ExecutionOwnerBusy;
 
         // 在触碰当前 engine/table 之前构建替代会话表。
         // 若分配失败，旧上下文仍然有效，
@@ -572,7 +612,7 @@ pub const RuntimeContext = struct {
         self.generation = if (generation <= std.math.maxInt(u32)) @intCast(generation) else 0;
     }
 
-    pub fn validateRxEnvelope(self: *const RuntimeContext, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn validateRxEnvelope(self: *const RuntimeContext, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.identity().validate(.app_runtime, self.app_handle.slot, self.app_handle.generation);
         try envelope.validateTypedBoundary(envelope.source_queue_id, self.app_handle, null);
     }
@@ -583,7 +623,7 @@ pub const RuntimeContext = struct {
     pub fn submitRxValidated(
         self: *RuntimeContext,
         source_runtime: *const queue_runtime_mod.AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
     ) !void {
         try self.enterRxProducer();
         defer self.leaveRxProducer();
@@ -591,19 +631,42 @@ pub const RuntimeContext = struct {
         // 存活的 AppRuntimeIo 账本槽位及其绑定的 completion 令牌。
         source_runtime.validateRxHandoff(envelope, self.app_handle) catch return error.InvalidLease;
         self.rx_mailbox.tryPush(envelope) catch return error.MailboxFull;
+        self.exec_hot.rx_mailbox_pending.store(true, .release);
     }
 
     /// 在校验目标 RuntimeRx 身份之后，排队一个源 owner 终止动作。
-    /// 源账本仍只由 AppIoLane owner 在排空该命令时
-    /// 访问。
+    /// 源账本仍只由 AppIoLane owner 在排空该命令时访问。生产者传入
+    /// 其本地 envelope 用于前置身份校验，方法据此构造紧凑票据命令。
+    pub const OwnerCommandAction = union(enum) {
+        /// 提交（值=是否零拷贝收养）。
+        commit: bool,
+        /// 中止并重排队（值=属主重排队用的描述符）。
+        requeue: descriptor.PacketDescriptor,
+    };
+
     pub fn enqueueRxOwnerCommand(
         self: *const RuntimeContext,
         source_runtime: *queue_runtime_mod.AppIoLane,
-        command: rx_owner_command.RxOwnerCommand,
+        envelope: *const rx_envelope.RxEnvelope,
+        action: OwnerCommandAction,
     ) !void {
-        const envelope = command.envelope();
         self.validateRxEnvelope(envelope) catch return error.InvalidLease;
+        const command = switch (action) {
+            .commit => |adopted| rx_owner_command.RxOwnerCommand.commitEnvelope(envelope, adopted),
+            .requeue => |desc| rx_owner_command.RxOwnerCommand.abortEnvelope(envelope, desc),
+        };
         try source_runtime.enqueueRxOwnerCommand(command);
+    }
+
+    /// 校验并构造 commit 命令但不立即入队；供生产者在批次内累积后
+    /// 经 `AppIoLane.enqueueRxOwnerCommands` 一次批量写入邮箱。
+    pub fn rxOwnerCommitCommand(
+        self: *const RuntimeContext,
+        envelope: *const rx_envelope.RxEnvelope,
+        adopted: bool,
+    ) !rx_owner_command.RxOwnerCommand {
+        self.validateRxEnvelope(envelope) catch return error.InvalidLease;
+        return rx_owner_command.RxOwnerCommand.commitEnvelope(envelope, adopted);
     }
 
     pub fn protocolEngine(self: *RuntimeContext) ?*zlink.Engine {
@@ -674,11 +737,23 @@ pub const RuntimeContext = struct {
         return if (self.tx_lane) |lane| lane.depth() else 0;
     }
 
+    /// 消费型门控：swap 取走 tx_lane 待处理标志，调用方随后排空队列；
+    /// 若排空中断/出错须调用 markTxLaneWork 恢复。
+    pub fn takeTxLaneWork(self: *RuntimeContext) bool {
+        // load-first：空轮只读热行 bool，避免每轮 lock RMW（swap）。
+        if (!self.exec_hot.tx_lane_pending.load(.acquire)) return false;
+        return self.exec_hot.tx_lane_pending.swap(false, .acq_rel);
+    }
+
+    pub fn markTxLaneWork(self: *RuntimeContext) void {
+        self.exec_hot.tx_lane_pending.store(true, .release);
+    }
+
     pub fn revokeTxBinding(self: *RuntimeContext) void {
         if (self.tx_lane) |lane| lane.revokeBindingCapability();
     }
 
-    pub fn submitTxChecked(self: *RuntimeContext, producer_owner_id: u64, envelope: tx_envelope.TxEnvelope) TxSubmitError!void {
+    pub fn submitTxChecked(self: *RuntimeContext, producer_owner_id: u64, envelope: *const tx_envelope.TxEnvelope) TxSubmitError!void {
         const lane = self.tx_lane orelse return error.TxLaneUnavailable;
         if (lane.requiresBindingCapability()) {
             const presented = envelope.bindingCapability() orelse return error.StaleBinding;
@@ -689,11 +764,12 @@ pub const RuntimeContext = struct {
                 expected.token != presented.token)
                 return error.StaleBinding;
         }
-        if (!lane.pushWithCapability(producer_owner_id, envelope.bindingCapability(), envelope))
+        if (!lane.pushWithCapabilityRef(producer_owner_id, envelope.bindingCapability(), envelope))
             return error.QueueFull;
+        self.exec_hot.tx_lane_pending.store(true, .release);
     }
 
-    pub fn submitTx(self: *RuntimeContext, producer_owner_id: u64, envelope: tx_envelope.TxEnvelope) bool {
+    pub fn submitTx(self: *RuntimeContext, producer_owner_id: u64, envelope: *const tx_envelope.TxEnvelope) bool {
         self.submitTxChecked(producer_owner_id, envelope) catch return false;
         return true;
     }
@@ -714,10 +790,43 @@ pub const RuntimeContext = struct {
         return self.rx_mailbox.len();
     }
 
-    pub fn submitRx(self: *RuntimeContext, envelope: rx_envelope.RxEnvelope) bool {
+    /// 消费型门控（load-first）：取走 rx_mailbox 待处理标志；
+    /// 排空 budget 截断或出错时调用方须 markRxMailboxWork 恢复。
+    pub fn takeRxMailboxWork(self: *RuntimeContext) bool {
+        if (!self.exec_hot.rx_mailbox_pending.load(.acquire)) return false;
+        return self.exec_hot.rx_mailbox_pending.swap(false, .acq_rel);
+    }
+
+    pub fn markRxMailboxWork(self: *RuntimeContext) void {
+        self.exec_hot.rx_mailbox_pending.store(true, .release);
+    }
+
+    /// 消费型门控（load-first）：取走 rx_owner_commands 待处理标志；
+    /// drain 出错/中断时调用方须 markRxOwnerCommandWork 恢复。
+    pub fn takeRxOwnerCommandWork(self: *RuntimeContext) bool {
+        if (!self.exec_hot.rx_owner_pending.load(.acquire)) return false;
+        return self.exec_hot.rx_owner_pending.swap(false, .acq_rel);
+    }
+
+    pub fn markRxOwnerCommandWork(self: *RuntimeContext) void {
+        self.exec_hot.rx_owner_pending.store(true, .release);
+    }
+
+    /// 消费型门控（load-first）：取走 pending TX 重试标志。
+    pub fn takePendingTxRetryWork(self: *RuntimeContext) bool {
+        if (!self.exec_hot.pending_tx_retry.load(.acquire)) return false;
+        return self.exec_hot.pending_tx_retry.swap(false, .acq_rel);
+    }
+
+    pub fn markPendingTxRetryWork(self: *RuntimeContext) void {
+        self.exec_hot.pending_tx_retry.store(true, .release);
+    }
+
+    pub fn submitRx(self: *RuntimeContext, envelope: *const rx_envelope.RxEnvelope) bool {
         self.enterRxProducer() catch return false;
         defer self.leaveRxProducer();
         self.rx_mailbox.tryPush(envelope) catch return false;
+        self.exec_hot.rx_mailbox_pending.store(true, .release);
         return true;
     }
 };
@@ -878,7 +987,7 @@ test "runtime_context: runtime context recovery discards queued RX envelopes" {
         .target_generation = context.generation,
     };
     const consumer_token = try context.claimRxConsumer(consumer_id);
-    try std.testing.expect(context.submitRx(envelope));
+    try std.testing.expect(context.submitRx(&envelope));
     try std.testing.expectEqual(@as(usize, 1), try context.discardRxMailbox(consumer_token));
     try std.testing.expectEqual(@as(usize, 0), context.rxDepth());
     try std.testing.expectEqual(@as(usize, 0), try context.discardRxMailbox(consumer_token));
@@ -897,7 +1006,7 @@ test "runtime_context: runtime context rejects compatibility RX envelopes on val
         .target_runtime_id = 7,
         .target_generation = context.generation,
     };
-    try std.testing.expectError(error.InvalidLease, context.submitRxValidated(&source, compatibility));
+    try std.testing.expectError(error.InvalidLease, context.submitRxValidated(&source, &compatibility));
     try std.testing.expectEqual(@as(usize, 0), context.rxDepth());
 }
 
@@ -921,7 +1030,7 @@ test "runtime_context: runtime context submits and pops RX mailbox envelopes" {
     };
 
     const consumer_token = try context.claimRxConsumer(consumer_id);
-    try std.testing.expect(context.submitRx(envelope));
+    try std.testing.expect(context.submitRx(&envelope));
     try std.testing.expectEqual(@as(usize, 1), context.rxDepth());
     const popped = (try context.popRxOwned(consumer_token)) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 11), popped.descriptor.queue_id);
@@ -952,7 +1061,7 @@ test "runtime_context: runtime RX mailbox has one consumer owner" {
     try std.testing.expectError(error.RxMailboxConsumerNotOwner, context.releaseRxConsumer(stale_token));
     try context.releaseRxConsumer(replacement_token);
     context.stopRxProducers();
-    try std.testing.expect(!context.submitRx(.{
+    try std.testing.expect(!context.submitRx(&.{
         .descriptor = .{ .queue_id = 1, .buffer_id = 2, .offset = 0, .length = 1, .flow_hash = 0, .timestamp_ns = 0 },
         .packet = null,
         .source_queue_id = 1,

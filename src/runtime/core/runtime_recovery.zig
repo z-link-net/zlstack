@@ -33,12 +33,12 @@ pub fn rebindQueue(
     var round: usize = 0;
     while (round < 16) : (round += 1) {
         _ = shard.drainTxOwnerCommands(self.config.worker_budget) catch return error.RebindBusy;
-        while (shard.popPendingTxEnvelope()) |envelope| self.purgePendingTxEnvelope(envelope);
+        while (shard.popPendingTxEnvelope()) |envelope| self.purgePendingTxEnvelope(&envelope);
         var batch: [config_mod.GLOBAL_BATCH_SIZE]tx_envelope.TxEnvelope = undefined;
         while (true) {
             const count = shard.runtime_context.popTxBatch(shard.worker_id, &batch) catch break;
             if (count == 0) break;
-            for (batch[0..count]) |envelope| self.purgePendingTxEnvelope(envelope);
+            for (batch[0..count]) |*envelope| self.purgePendingTxEnvelope(envelope);
         }
         _ = shard.purgePendingEngineTx();
         _ = self.claimDetachedFallbacks(queue_id);
@@ -65,13 +65,13 @@ pub fn recoverRuntime(self: *StackRuntime, runtime_id: u16) runtime_registry_mod
     // detached 账本仍存活时回收。
     _ = shard.purgePendingEngineTx();
     while (shard.popPendingTxEnvelope()) |envelope| {
-        self.purgePendingTxEnvelope(envelope);
+        self.purgePendingTxEnvelope(&envelope);
     }
     var tx_batch: [config_mod.GLOBAL_BATCH_SIZE]tx_envelope.TxEnvelope = undefined;
     while (true) {
         const count = shard.runtime_context.popTxBatch(shard.worker_id, &tx_batch) catch break;
         if (count == 0) break;
-        for (tx_batch[0..count]) |envelope| self.purgePendingTxEnvelope(envelope);
+        for (tx_batch[0..count]) |*envelope| self.purgePendingTxEnvelope(envelope);
     }
     _ = self.claimDetachedFallbacks(queue_id);
     var recovery_round: usize = 0;

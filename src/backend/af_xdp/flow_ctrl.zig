@@ -15,6 +15,10 @@ pub const FlowCtrlSampler = struct {
     inner: zlink.FlowCtrlState = .{},
     last_sample_ns: u64 = 0,
     shm_ratio: f32 = 0.0,
+    /// §12.83: 限流激活标记（等价 inner.global_scale != 1.0），仅在
+    /// samplerSample 实际写 scale 时更新；worker 热条件直接读 bool，
+    /// 省去每轮 f32 load + vucomiss 比较序列（dprof82 2.88% local）。
+    throttle_active: bool = false,
 
     pub fn setShmWatermarkRatio(sampler: *FlowCtrlSampler, ratio: f32) void {
         sampler.shm_ratio = ratio;
@@ -26,6 +30,7 @@ pub const FlowCtrlSampler = struct {
         const cfg = config_access.get();
         if (!config_mod.rtFlowCtrlEnabled()) {
             sampler.inner.global_scale = 1.0;
+            sampler.throttle_active = false;
             return;
         }
         const interval_ns = @as(u64, config_mod.rtFlowCtrlSampleIntervalMs()) * std.time.ns_per_ms;
@@ -41,6 +46,7 @@ pub const FlowCtrlSampler = struct {
         const water_level = @max(sampler.shm_ratio, @max(rx_ratio, @max(fill_ratio, cq_ratio)));
         const scale = throttle(water_level);
         sampler.inner.global_scale = scale;
+        sampler.throttle_active = scale != 1.0;
         if (scale < 1.0) {
             _ = g_throttle_samples.fetchAdd(1, .monotonic);
         }

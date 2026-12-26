@@ -56,7 +56,7 @@ pub fn freePendingRxSlot(self: *AppIoLane) ?*PendingRxHandoff {
     return null;
 }
 
-pub fn pendingRxSlot(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) ?*PendingRxHandoff {
+pub fn pendingRxSlot(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelope) ?*PendingRxHandoff {
     const mask = RxHandoffLedger - 1;
     const buffer_id = envelope.descriptor.buffer_id;
     var idx = @as(usize, @intCast(buffer_id % RxHandoffLedger));
@@ -71,6 +71,34 @@ pub fn pendingRxSlot(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) ?*Pendi
             pending.envelope.descriptor.lease_id == envelope.descriptor.lease_id and
             pending.envelope.target_runtime_id == envelope.target_runtime_id and
             pending.envelope.target_generation == envelope.target_generation)
+        {
+            return pending;
+        }
+        if (!pending.used and !pending.tombstone) return null;
+        idx = (idx + 1) & mask;
+    }
+    return null;
+}
+
+/// `pendingRxSlot` 的紧凑票据版本。匹配字段必须与 `pendingRxSlot`
+/// 逐一对应（completion_incarnation/buffer_id/generation/lease_id/
+/// target_runtime_id/target_generation），以保证“按票据解析 == 按内嵌
+/// envelope 解析”的语义等价。
+pub fn pendingRxSlotByTicket(self: *AppIoLane, ticket: rx_owner_command.RxHandoffTicket) ?*PendingRxHandoff {
+    const mask = RxHandoffLedger - 1;
+    const buffer_id = ticket.buffer_id;
+    var idx = @as(usize, @intCast(buffer_id % RxHandoffLedger));
+    var probes: usize = 0;
+    while (probes < RxHandoffLedger) : (probes += 1) {
+        const pending = &self.pending_rx[idx];
+        if (pending.used and
+            ticket.completion_incarnation != 0 and
+            pending.envelope.lease.completion_incarnation == ticket.completion_incarnation and
+            pending.envelope.descriptor.buffer_id == buffer_id and
+            pending.envelope.descriptor.generation == ticket.generation and
+            pending.envelope.descriptor.lease_id == ticket.lease_id and
+            pending.envelope.target_runtime_id == ticket.target_runtime_id and
+            pending.envelope.target_generation == ticket.target_generation)
         {
             return pending;
         }
@@ -96,7 +124,7 @@ pub fn clearPendingRxSlot(self: *AppIoLane, pending: *PendingRxHandoff) void {
 }
 
 /// 匹配项返回时其槽锁仍被持有；由调用方释放。
-fn lockPendingRxSlot(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) ?*PendingRxHandoff {
+fn lockPendingRxSlot(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelope) ?*PendingRxHandoff {
     const mask = RxHandoffLedger - 1;
     const buffer_id = envelope.descriptor.buffer_id;
     var idx = @as(usize, @intCast(buffer_id % RxHandoffLedger));
@@ -126,7 +154,7 @@ fn lockPendingRxSlot(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) ?*Pendi
 /// detach 时捕获的源账本槽。
 pub fn validateRxHandoff(
     self: *const AppIoLane,
-    envelope: rx_envelope.RxEnvelope,
+    envelope: *const rx_envelope.RxEnvelope,
     expected_target: typed_identity.AppRuntimeHandle,
 ) !void {
     if (!self.isLive()) return error.InvalidDescriptor;
@@ -172,7 +200,7 @@ pub fn pending_rx_count(self: *const AppIoLane) usize {
 /// App 拆除期间有界邮箱满时的回退；属主在其
 /// 串行化上下文上排空该标记，此前源账本仍是
 /// 权威。
-pub fn requestRxReclaim(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) !void {
+pub fn requestRxReclaim(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelope) !void {
     const pending = lockPendingRxSlot(self, envelope) orelse return error.StaleLease;
     defer pending.reclaim_lock.unlock();
     if (envelope.packet == null) return error.InvalidDescriptor;
@@ -185,7 +213,7 @@ pub fn requestRxReclaim(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) !voi
 /// 在 backend 适配器上终端回收待处理的 typed RX envelope。
 /// 与 abort-and-requeue 不同，此路径绝不向被拆除的
 /// 入站 lane 发布描述符。
-pub fn reclaimRxHandoff(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+pub fn reclaimRxHandoff(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
     try self.assertOwner(owner_id);
     try validateRxOwnerEnvelope(self, envelope, null);
     const pending = pendingRxSlot(self, envelope) orelse return error.StaleLease;
@@ -206,8 +234,8 @@ pub fn drainRxReclaimRequests(self: *AppIoLane, owner_id: u64, budget: *usize) !
     for (&self.pending_rx) |*pending| {
         if (budget.* == 0) break;
         if (!pending.used or !pending.reclaim_requested.load(.acquire)) continue;
-        const envelope = pending.envelope;
-        reclaimRxHandoff(self, owner_id, envelope) catch |err| {
+        // 引用账本槽内 envelope，省去每条残留回收一次 424B 拷贝。
+        reclaimRxHandoff(self, owner_id, &pending.envelope) catch |err| {
             std.log.warn("AppIoLane RX residual reclaim deferred queue={} err={}", .{ self.backend_queue_id, err });
             continue;
         };
@@ -223,6 +251,19 @@ pub fn drainRxReclaimRequests(self: *AppIoLane, owner_id: u64, budget: *usize) !
 pub fn enqueueRxOwnerCommand(self: *AppIoLane, command: rx_owner_command.RxOwnerCommand) !void {
     const capability = self.bindingCapability() orelse return error.NotOwner;
     if (!self.rx_owner_commands.pushWithCapability(0, capability, command)) return error.QueueFull;
+    if (self.owner_rx_owner_hot) |slot| slot.store(true, .release);
+}
+
+/// 批量入队同源 RX 终端动作：一次锁 + 一次 static_head 更新。
+/// 返回实际入队条数（0..commands.len；未入队尾部由调用方回滚）。
+pub fn enqueueRxOwnerCommands(self: *AppIoLane, commands: []const rx_owner_command.RxOwnerCommand) usize {
+    if (commands.len == 0) return 0;
+    const capability = self.bindingCapability() orelse return 0;
+    const pushed = self.rx_owner_commands.pushBatchWithCapabilityRef(0, capability, commands);
+    if (pushed > 0) {
+        if (self.owner_rx_owner_hot) |slot| slot.store(true, .release);
+    }
+    return pushed;
 }
 
 pub fn rxOwnerCommandDepth(self: *const AppIoLane) usize {
@@ -232,7 +273,7 @@ pub fn rxOwnerCommandDepth(self: *const AppIoLane) usize {
     return @constCast(&self.rx_owner_commands).depth();
 }
 
-pub fn expectedRxTarget(envelope: rx_envelope.RxEnvelope) !typed_identity.AppRuntimeHandle {
+pub fn expectedRxTarget(envelope: *const rx_envelope.RxEnvelope) !typed_identity.AppRuntimeHandle {
     const target = envelope.target_identity orelse return error.InvalidDescriptor;
     if (target.domain != .app_runtime or target.generation == 0) return error.InvalidDescriptor;
     return .{ .slot = target.slot, .generation = target.generation };
@@ -255,7 +296,7 @@ pub fn descriptorIdentityMatches(
 
 pub fn validateRxOwnerEnvelope(
     self: *const AppIoLane,
-    envelope: rx_envelope.RxEnvelope,
+    envelope: *const rx_envelope.RxEnvelope,
     command_descriptor: ?descriptor.PacketDescriptor,
 ) !void {
     if (envelope.source_queue_id != self.backend_queue_id) return error.InvalidDescriptor;
@@ -344,14 +385,14 @@ pub fn reclaimPhysicalPacket(packet: *zlink.buffer.PacketBuf) void {
 pub fn executeAbortAndRequeue(
     self: *AppIoLane,
     owner_id: u64,
-    command: anytype,
+    envelope: *const rx_envelope.RxEnvelope,
+    command_descriptor: descriptor.PacketDescriptor,
 ) rx_owner_command.Result {
-    const envelope = command.envelope;
-    validateRxOwnerEnvelope(self, envelope, command.descriptor) catch return .stale_rejected;
+    validateRxOwnerEnvelope(self, envelope, command_descriptor) catch return .stale_rejected;
     const packet = envelope.packet orelse return .stale_rejected;
 
     self.abortRxHandoff(owner_id, envelope) catch return .stale_rejected;
-    var restored = command.descriptor;
+    var restored = command_descriptor;
     restored.queue_id = self.backend_queue_id;
     restored.buffer_id = @as(u32, @truncate(@intFromPtr(packet)));
     restored.offset = packet.data_off;
@@ -374,7 +415,7 @@ pub fn executeAbortAndRequeue(
 pub fn executeCommit(
     self: *AppIoLane,
     owner_id: u64,
-    envelope: rx_envelope.RxEnvelope,
+    envelope: *const rx_envelope.RxEnvelope,
     adopted: bool,
 ) rx_owner_command.Result {
     _ = owner_id;
@@ -427,17 +468,22 @@ pub fn executeCommit(
 
 /// 在 backend 适配器的串行化上下文上执行一条命令。校验
 /// 使用待处理账本与完整 typed 身份，绝不使用生产者 ID。
+/// 命令仅携带紧凑身份票据；权威 envelope 从源待处理账本按同一
+/// 身份元组解析（`pendingRxSlotByTicket` 与 `pendingRxSlot` 匹配字段严格
+/// 一致，且槽仅由本次属主 drain 释放，故命令处理前 pending.envelope
+/// 恒为生产者当初的快照 → 语义等价，同时避免内嵌 424B envelope）。
 pub fn executeRxOwnerCommand(
     self: *AppIoLane,
     owner_id: u64,
     command: rx_owner_command.RxOwnerCommand,
 ) !rx_owner_command.Result {
     try self.assertOwner(owner_id);
+    const pending = pendingRxSlotByTicket(self, command.ticket()) orelse return .stale_rejected;
+    // 直接引用账本内 envelope（*const），避免每命令一次 424B 值拷贝。
+    const envelope = &pending.envelope;
     return switch (command) {
-        .abort_and_requeue => |abort| executeAbortAndRequeue(self, owner_id, abort),
-        .commit => |commit| blk: {
-            break :blk executeCommit(self, owner_id, commit.envelope, commit.adopted);
-        },
+        .abort_and_requeue => |abort| executeAbortAndRequeue(self, owner_id, envelope, abort.descriptor),
+        .commit => |commit| executeCommit(self, owner_id, envelope, commit.adopted),
     };
 }
 

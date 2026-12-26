@@ -226,7 +226,7 @@ pub fn executeSourceDetach(self: *AppRuntimeWorker, request: TxOwnerWork) !void 
     };
     try envelope.attachBinding(target_snapshot);
     envelope.descriptor.queue_id = @intCast(target_idx);
-    target_worker.runtime_context.submitTxChecked(target_worker.worker_id, envelope) catch |err| {
+    target_worker.runtime_context.submitTxChecked(target_worker.worker_id, &envelope) catch |err| {
         if (envelope.detachedHandle()) |handle| {
             terminalizeDetachedPhysicalFallback(
                 rt,
@@ -933,14 +933,15 @@ pub fn pendingEngineTxCount(self: *const AppRuntimeWorker) usize {
 /// 当邮箱准入或 backend 发送暂时不可用时，保留
 /// typed TX envelope。这保留包、租约与绑定
 /// 纪元，供后续 QueueOwner 重试。
-pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: tx_envelope.TxEnvelope) bool {
+pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: *const tx_envelope.TxEnvelope) bool {
     self.pending_tx_envelope_lock.lock();
     defer self.pending_tx_envelope_lock.unlock();
     if (self.pending_tx_envelope_count == self.pending_tx_envelopes.len) return false;
     const tail = (self.pending_tx_envelope_head + self.pending_tx_envelope_count) % self.pending_tx_envelopes.len;
-    self.pending_tx_envelopes[tail] = envelope;
+    self.pending_tx_envelopes[tail] = envelope.*;
     self.pending_tx_envelope_count += 1;
     self.pending_tx_envelope_hint.store(self.pending_tx_envelope_count, .release);
+    self.runtime_context.exec_hot.pending_tx_retry.store(true, .release);
     return true;
 }
 
@@ -967,7 +968,7 @@ pub fn retryPendingTxEnvelopes(self: *AppRuntimeWorker) void {
     self.pending_tx_envelope_lock.lock();
     defer self.pending_tx_envelope_lock.unlock();
     while (self.pending_tx_envelope_count != 0) {
-        const envelope = self.pending_tx_envelopes[self.pending_tx_envelope_head];
+        const envelope = &self.pending_tx_envelopes[self.pending_tx_envelope_head];
         var submit_ready = true;
         if (envelope.detachedHandle()) |handle| {
             const snapshot = handle.snapshot() catch null;
@@ -1018,8 +1019,8 @@ pub fn popPendingTxEnvelope(self: *AppRuntimeWorker) ?tx_envelope.TxEnvelope {
     return envelope;
 }
 
-pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
-    const cfg = self.cfg;
+pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
+    const cfg = self.cfg_hot;
     const tx_batch_target: u32 = 64;
     const tx_force_flush_stride: u32 = 1;
     var total_sent: usize = 0;
@@ -1115,11 +1116,11 @@ pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @i
 
 /// 将一批 TX 包发送到 backend 并释放成功发送的
 /// 包。返回 backend 接受的包数。
-pub fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
+pub fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
     const tx_send_t0 = if (do_sample) runtime_tx.monotonicNowNs() else 0;
     // B3 只读能力检查：标注 TX 退化原因，不重路由 sendBatchPkt 权威分支。
     // 生产 AF_XDP 指针批量接线→reason=none→计数 inert；能力不足保持复制/错误路径。
-    const caps = backend_select.capabilitiesOf(backend);
+    const caps = backend_select.capabilitiesOf(backend.*);
     const decision = backend_select.evaluateTxCapability(caps, backend.sendBatchPkt != null);
     if (decision.reason != .none) execution_paths.recordTxCapabilityDegraded();
     var sent_count: usize = 0;

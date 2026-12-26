@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const PaddedAtomic = @import("../../common/cache_line_atomic.zig").PaddedAtomic;
+const schedule = @import("state_schedule.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const limits = @import("limits.zig");
@@ -23,7 +24,6 @@ pub const RetryTimerState = struct {
 /// UDS 重试/唤醒状态结构体（2026-12-20 收敛：原 10 个模块级变量 → 单一结构体）。
 pub const RetryWakeState = struct {
     retry_timers: [MAX_SHARDS]RetryTimerState = [_]RetryTimerState{.{}} ** MAX_SHARDS,
-    retry_work_pending: [MAX_SHARDS]PaddedAtomic(bool, false) = [_]PaddedAtomic(bool, false){.{}} ** MAX_SHARDS,
     retry_wake_fd: i32 = -1,
     listener_retry_timer_fd: i32 = -1,
     delivery_wake_fds: [UDS_WORKER_COUNT]i32 = [_]i32{-1} ** UDS_WORKER_COUNT,
@@ -52,11 +52,11 @@ pub fn deinitRetryTimers() void {
         timer.fd = -1;
         timer.armed.store(false, .release);
     }
-    for (&shared.retry_work_pending) |*pending| pending.store(false, .release);
+    for (&schedule.flags.hot) |*h| h.retry_work_pending.store(false, .release);
 }
 
 pub fn markRetryWork(shard_idx: u16) void {
-    if (shard_idx < MAX_SHARDS) shared.retry_work_pending[shard_idx].store(true, .release);
+    if (shard_idx < MAX_SHARDS) schedule.flags.hot[shard_idx].retry_work_pending.store(true, .release);
 }
 
 pub fn takeRetryWork(shard_idx: u16) bool {
@@ -64,7 +64,7 @@ pub fn takeRetryWork(shard_idx: u16) bool {
     // 先 acquire load 快速判空，避免每轮 forwardShmTraffic 都执行 xchg
     // （即使无工作；profile 中该 xchg 占 forwardShmTraffic 自采样 30%）。
     // 真为 true 时再 swap 消费；load(false) 后新置的 true 保留给下一轮。
-    const pending = &shared.retry_work_pending[shard_idx];
+    const pending = &schedule.flags.hot[shard_idx].retry_work_pending;
     if (!pending.load(.acquire)) return false;
     return pending.swap(false, .acq_rel);
 }

@@ -107,7 +107,7 @@ test "app_runtime_lanes: App runtime RX SPSC gate is opt-in and reserves before 
     try std.testing.expect((try enabled.reserveRx(&source)) == null);
     try std.testing.expectEqual(@as(u64, 1), enabled.rxSpscAccounting().reserved);
     try std.testing.expectEqual(@as(u64, 1), enabled.rxSpscAccounting().pending);
-    try enabled.commitRx(first, .{
+    try enabled.commitRx(first, &.{
         .descriptor = .{
             .queue_id = 43,
             .buffer_id = 1,
@@ -176,7 +176,7 @@ test "app_runtime_lanes: App runtime RX SPSC gate is opt-in and reserves before 
     for (0..8) |iteration| {
         const ticket_a = (try enabled.reserveRx(&source)) orelse return error.TestUnexpectedResult;
         const ticket_b = (try enabled.reserveRx(&source_b)) orelse return error.TestUnexpectedResult;
-        try enabled.commitRx(ticket_a, .{
+        try enabled.commitRx(ticket_a, &.{
             .descriptor = .{
                 .queue_id = 43,
                 .buffer_id = @intCast(100 + iteration),
@@ -190,7 +190,7 @@ test "app_runtime_lanes: App runtime RX SPSC gate is opt-in and reserves before 
             .target_runtime_id = 0x8004,
             .target_generation = 1,
         });
-        try enabled.commitRx(ticket_b, .{
+        try enabled.commitRx(ticket_b, &.{
             .descriptor = .{
                 .queue_id = 44,
                 .buffer_id = @intCast(200 + iteration),
@@ -247,8 +247,8 @@ test "app_runtime_lanes: App runtime RX SPSC isolates consumers by AppShard" {
 
     const shard_zero = (try lanes.reserveRxForShard(0, &source)) orelse return error.TestUnexpectedResult;
     const shard_one = (try lanes.reserveRxForShard(1, &source)) orelse return error.TestUnexpectedResult;
-    try lanes.commitRx(shard_zero, testRxEnvelope(90));
-    try lanes.commitRx(shard_one, testRxEnvelope(91));
+    try lanes.commitRx(shard_zero, &testRxEnvelope(90));
+    try lanes.commitRx(shard_one, &testRxEnvelope(91));
     try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscReadyDepthForShard(0));
     try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscReadyDepthForShard(1));
     try std.testing.expectEqual(@as(usize, 2), lanes.rxSpscReadyDepth());

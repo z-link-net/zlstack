@@ -750,6 +750,11 @@ pub const SessionTable = struct {
         try self.completions.pushBatch(evs);
     }
 
+    /// §12.76: 空 dirty_listeners 快路径（publishAndDrainInExecution 每轮调用）。
+    pub inline fn hasDirtyListeners(self: *const SessionTable) bool {
+        return self.dirty_listeners.items.len != 0;
+    }
+
     // 完成事件在 ABI 边界合成，而非由数据面发出。
     // 发布待处理的完成事件，遍历脏监听器列表并推送 accept_ready 事件
     pub fn publishPending(self: *SessionTable, budget: usize) !usize {
@@ -812,6 +817,11 @@ pub const SessionTable = struct {
     // 获取完成队列深度（用于调试和监控）
     pub fn completionDepth(self: *const SessionTable) usize {
         return self.completions.len();
+    }
+
+    /// 无锁判断是否有待处理完成事件（供每轮门控，避免 len() 的互斥锁）。
+    pub fn hasPendingCompletions(self: *const SessionTable) bool {
+        return self.completions.hasPending();
     }
 
     // 统计当前活跃连接数

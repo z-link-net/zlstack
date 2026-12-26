@@ -445,16 +445,16 @@ pub fn emitLockAndDrainDiagnostics(rt: *runtime.StackRuntime) void {
 
     {
         const shard0 = &rt.shards[0];
-        const state_str = @tagName(shard0.drain_state);
+        const state_str = @tagName(shard0.drain_hot.drain_state);
         const pworker_state = if (rt.processing_workers.len > 0) blk: {
             const pw = &rt.shards[rt.processing_workers[0].cpu];
-            break :blk @tagName(pw.drain_state);
+            break :blk @tagName(pw.drain_hot.drain_state);
         } else "none";
         std.log.warn("NAPI_STATE: shard0[{s} empty={d} nonempty={d} busy_count={d} idle_count={d} poll_loops={d}] | pworker0[{s} empty={d} nonempty={d} busy_count={d} idle_count={d} poll_loops={d}]", .{
-            state_str,                                                                                                          shard0.consecutive_empty,                                                                                           shard0.consecutive_nonempty,
-            shard0.drain_state_busy_count,                                                                                      shard0.drain_state_idle_count,                                                                                      shard0.busy_poll_loops,
-            pworker_state,                                                                                                      if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].consecutive_empty else @as(u32, 0),      if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].consecutive_nonempty else @as(u32, 0),
-            if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_state_busy_count else @as(u64, 0), if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_state_idle_count else @as(u64, 0), if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].busy_poll_loops else @as(u64, 0),
+            state_str,                                                                                                          shard0.drain_hot.consecutive_empty,                                                                                      shard0.drain_hot.consecutive_nonempty,
+            shard0.drain_state_busy_count,                                                                                      shard0.drain_state_idle_count,                                                                                           shard0.busy_poll_loops,
+            pworker_state,                                                                                                      if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_hot.consecutive_empty else @as(u32, 0), if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_hot.consecutive_nonempty else @as(u32, 0),
+            if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_state_busy_count else @as(u64, 0), if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].drain_state_idle_count else @as(u64, 0),      if (rt.processing_workers.len > 0) rt.shards[rt.processing_workers[0].cpu].busy_poll_loops else @as(u64, 0),
         });
     }
 }

@@ -89,7 +89,7 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
                 continue;
             };
         }
-        total += shard.driveCompletions(self.backend, shard_timeout) catch |err| {
+        total += shard.driveCompletions(&self.backend, shard_timeout) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
                 std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });

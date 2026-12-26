@@ -173,14 +173,14 @@ pub fn purgePendingTxEnvelopes(self: *StackRuntime) usize {
     var purged: usize = 0;
     for (self.shards) |*shard| {
         while (shard.popPendingTxEnvelope()) |envelope| {
-            self.purgePendingTxEnvelope(envelope);
+            self.purgePendingTxEnvelope(&envelope);
             purged += 1;
         }
         var batch: [config_mod.GLOBAL_BATCH_SIZE]tx_envelope.TxEnvelope = undefined;
         while (true) {
             const count = shard.runtime_context.popTxBatch(shard.worker_id, &batch) catch break;
             if (count == 0) break;
-            for (batch[0..count]) |envelope| {
+            for (batch[0..count]) |*envelope| {
                 self.purgePendingTxEnvelope(envelope);
                 purged += 1;
             }
@@ -255,8 +255,8 @@ pub fn claimAllDetachedFallbacks(self: *StackRuntime) usize {
     return self.claimDetachedFallbacks(null);
 }
 
-pub fn purgePendingTxEnvelope(self: *StackRuntime, input: tx_envelope.TxEnvelope) void {
-    var envelope = input;
+pub fn purgePendingTxEnvelope(self: *StackRuntime, input: *const tx_envelope.TxEnvelope) void {
+    const envelope = input;
     const packet = envelope.packet orelse {
         if (envelope.detachedHandle()) |handle| {
             if (self.detached_tx_registry) |registry| {
@@ -273,7 +273,7 @@ pub fn purgePendingTxEnvelope(self: *StackRuntime, input: tx_envelope.TxEnvelope
         return;
     };
     if (envelope.detachedHandle() != null) {
-        if (!self.abortDetachedEnvelope(&envelope, packet)) {
+        if (!self.abortDetachedEnvelope(envelope, packet)) {
             std.log.warn("purgePendingTxEnvelope: detached owner action deferred queue={} buffer={}", .{ envelope.descriptor.queue_id, envelope.descriptor.buffer_id });
             // 即使 owner 邮箱拒绝了仅含值的动作，终止回执也可能已被声明。
             // 保持物理回调存活，并从物理 owner 的队列重试；

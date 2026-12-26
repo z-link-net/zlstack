@@ -103,8 +103,8 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
             // 更新，必须用 monotonicNowNs() 直接获取当前时间。
             {
                 const cleanup_now_ns = monotonicNowNs();
-                if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, cfg_now.processing_cleanup_interval_ms) * std.time.ns_per_ms) {
-                    shard.last_cleanup_ns = cleanup_now_ns;
+                if (cleanup_now_ns -% shard.drain_hot.last_cleanup_ns >= @as(u64, cfg_now.processing_cleanup_interval_ms) * std.time.ns_per_ms) {
+                    shard.drain_hot.last_cleanup_ns = cleanup_now_ns;
                     rt.cleanupClosedConns(shard);
                 }
             }
@@ -161,7 +161,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
         // 峰值低不会阻塞，但负载不均/瞬时包间隙大时 streak 仍可冲过阈值 →
         // 周期性深度阻塞（gdb 实证 IO worker 压测中 poll(5ms)，P99 164→488ms、
         // 吞吐 5204→4489）。时间判定无频率依赖：500ms 无包才阻塞。
-        const idle_since_ns = shard.last_now_ns -% shard.last_rx_ns;
+        const idle_since_ns = shard.drain_hot.last_now_ns -% shard.drain_hot.last_rx_ns;
         const idle_block_us = cfg_now.io_idle_block_us;
         const idle_block_ns: u64 = if (idle_block_us == 0) std.math.maxInt(u64) else @as(u64, idle_block_us) * std.time.ns_per_us;
         const idle_deep_ns: u64 = @as(u64, cfg_now.io_idle_deep_block_ms) * std.time.ns_per_ms;
@@ -186,8 +186,8 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
                 uds_state.prepareDrainShardSleep(shard_idx_u)
             else
                 false;
-            if (sched.flags.tx_dispatch_has_work[shard_idx_u].load(.seq_cst) or
-                sched.flags.tx_work_pending[shard_idx_u].load(.seq_cst) or
+            if (sched.flags.hot[shard_idx_u].tx_dispatch_has_work.load(.seq_cst) or
+                sched.flags.hot[shard_idx_u].tx_work_pending.load(.seq_cst) or
                 shard.app_lent_mailbox.depth() != 0 or app_pending)
             {
                 uds_state.setShardSleeping(shard_idx_u, false);
@@ -195,10 +195,14 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
                 effective_timeout = 0;
             }
         }
-        // 阻塞 poll 的附加监听 fd：跨 shard TX dispatch ready_efd。
+        // 阻塞 poll 的附加监听 fd：跨 shard TX dispatch ready_efd + app tx_efd 直连。
+        // P0-WAKE-DIRECT: tx_efd 直连消灭 app→UDS worker→noteAppTxReady→
+        // wakeSleepingShard→ready_efd 的多跳唤醒链，IO worker poll 直接感知
+        // app 的 TX eventfd 写入。
         if (cfg_now.backend == .af_xdp and effective_timeout > 0) {
             if (shard_idx_u < uds_state.MAX_SHARDS) {
                 af_xdp.setBlockingExtraFd(txd.tables.tx_dispatches[shard_idx_u].ready_efd);
+                af_xdp.setBlockingTxEfd(uds_state.getShardAppTxEfd(shard_idx_u));
             }
             af_xdp.setBlockingPollTimeoutNs(blockingPollTimeoutNs(effective_timeout, idle_since_ns >= idle_deep_ns));
         }
@@ -206,6 +210,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
             if (effective_timeout > 0) {
                 if (cfg_now.backend == .af_xdp) {
                     af_xdp.setBlockingExtraFd(-1);
+                    af_xdp.setBlockingTxEfd(-1);
                     af_xdp.setBlockingPollTimeoutNs(0);
                 }
                 uds_state.setShardSleeping(shard_idx_u, false);
@@ -216,14 +221,22 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
         if (effective_timeout > 0) {
             if (cfg_now.backend == .af_xdp) {
                 af_xdp.setBlockingExtraFd(-1);
+                af_xdp.setBlockingTxEfd(-1);
                 af_xdp.setBlockingPollTimeoutNs(0);
             }
             uds_state.setShardSleeping(shard_idx_u, false);
             if (shard_idx_u < uds_state.MAX_SHARDS) uds_state.clearDrainShardSleep(shard_idx_u);
         }
+        // P0-WAKE-DIRECT: tx_efd 直连唤醒后设置 tx_work_pending，
+        // 使后续 drain 逻辑立即识别 TX 工作到达。
+        if (af_xdp.consumeBlockingTxEfdFired()) {
+            if (shard_idx_u < uds_state.MAX_SHARDS) {
+                sched.flags.hot[shard_idx_u].tx_work_pending.store(true, .release);
+            }
+        }
 
         if (work > 0) {
-            shard.idle_streak = 0;
+            shard.drain_hot.idle_streak = 0;
             // 恢复 drain_state=.active 推进：让 forwardShmTraffic 能从 .active
             // 推进到 .busy（需 consecutive_nonempty >= BUSY_THRESHOLD=4）。
             // .busy 状态触发 BUSY poll 机制（shm_forward.zig），是高性能的关键。
@@ -232,9 +245,9 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
             //
             // 空闲 CPU 优化不在这里做 —— 由 .idle 状态的无连接 sleep 处理
             // （有连接时 spinLoopHint，无连接时多级 sleep）。
-            shard.drain_state = .active;
-            shard.consecutive_empty = 0;
-            shard.consecutive_nonempty = 0;
+            shard.drain_hot.drain_state = .active;
+            shard.drain_hot.consecutive_empty = 0;
+            shard.drain_hot.consecutive_nonempty = 0;
         } else {
             // P0-FIX 2026-08-01: streak 只由 driveEngine 的 RX 判定管理
             // （ingestBackendRx 的 n_rx>0 → streak=0，无包 → +1）。
@@ -276,7 +289,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
             else
                 false;
             if (shard.shard_idx < uds_state.MAX_SHARDS and
-                (app_pending or sched.flags.tx_work_pending[shard.shard_idx].load(.seq_cst) or sched.flags.tx_dispatch_has_work[shard.shard_idx].load(.seq_cst)))
+                (app_pending or sched.flags.hot[shard.shard_idx].tx_work_pending.load(.seq_cst) or sched.flags.hot[shard.shard_idx].tx_dispatch_has_work.load(.seq_cst)))
             {
                 uds_state.setShardSleeping(shard.shard_idx, false);
                 uds_state.clearDrainShardSleep(shard.shard_idx);
@@ -291,7 +304,7 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
             const deep_idle = effective_timeout >= @as(i32, @intCast(cfg_now.io_idle_deep_poll_timeout_s));
             af_xdp.setBlockingPollTimeoutNs(blockingPollTimeoutNs(effective_timeout, deep_idle));
         }
-        _ = shard.driveCompletions(rt.backend, effective_timeout) catch |err| {
+        _ = shard.driveCompletions(&rt.backend, effective_timeout) catch |err| {
             if (cfg_now.backend == .af_xdp and effective_timeout > 0) {
                 af_xdp.setBlockingExtraFd(-1);
                 af_xdp.setBlockingPollTimeoutNs(0);
@@ -326,8 +339,8 @@ fn waitOnImpl(worker_id: u16, timeout_ms: i32, comptime include_completion_depth
     }
     {
         const cleanup_now_ns = tail_now_ns;
-        if (cleanup_now_ns -% shard.last_cleanup_ns >= @as(u64, cfg_now.io_cleanup_interval_ms) * std.time.ns_per_ms) {
-            shard.last_cleanup_ns = cleanup_now_ns;
+        if (cleanup_now_ns -% shard.drain_hot.last_cleanup_ns >= @as(u64, cfg_now.io_cleanup_interval_ms) * std.time.ns_per_ms) {
+            shard.drain_hot.last_cleanup_ns = cleanup_now_ns;
             rt.cleanupClosedConns(shard);
         }
     }

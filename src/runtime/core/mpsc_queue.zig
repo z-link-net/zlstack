@@ -53,6 +53,11 @@ pub fn MpscQueue(comptime T: type) type {
         // 生产者：多个线程并发写入，带自旋锁保证多生产者线程安全
         // 区分成功、队列满与高竞争超时，消除 nanosleep 系统调用
         pub fn pushDetailed(self: *Self, item: T) PushResult {
+            return self.pushDetailedRef(&item);
+        }
+
+        /// 引用版本：直接把 item.* 写入环槽，避免大元素按值形参二次拷贝。
+        pub fn pushDetailedRef(self: *Self, item: *const T) PushResult {
             var retries: usize = 0;
             while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 if (retries < 32) {
@@ -73,13 +78,17 @@ pub fn MpscQueue(comptime T: type) type {
                 return .full;
             }
 
-            self.buffer[head & self.mask] = item;
+            self.buffer[head & self.mask] = item.*;
             self.head.store(head + 1, .release);
             return .ok;
         }
 
         pub fn push(self: *Self, item: T) bool {
-            return self.pushDetailed(item) == .ok;
+            return self.pushDetailedRef(&item) == .ok;
+        }
+
+        pub fn pushRef(self: *Self, item: *const T) bool {
+            return self.pushDetailedRef(item) == .ok;
         }
 
         // 消费者：单个线程读取

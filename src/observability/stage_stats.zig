@@ -284,15 +284,19 @@ pub const StageStats = struct {
 };
 
 pub const StageStatsPlain = struct {
+    // §12.63 热行：以下三个计数每轮 drive 循环都会 +1，置于结构头部；
+    // 配合 AppRuntimeWorker 中 `shard_stage_stats align(64)` 使三者同处
+    // 第一条 cache line（原布局 backend_rx_calls 在线 0、zlink_ingest_calls
+    // 越到线 1，每轮两条冷行 RMW）。
     poll_calls: u64 = 0,
+    backend_rx_calls: u64 = 0,
+    zlink_ingest_calls: u64 = 0,
     poll_ns: u64 = 0,
     poll_max_ns: u64 = 0,
     ingest_calls: u64 = 0,
     ingest_ns: u64 = 0,
-    backend_rx_calls: u64 = 0,
     backend_rx_ns: u64 = 0,
     backend_rx_max_ns: u64 = 0,
-    zlink_ingest_calls: u64 = 0,
     zlink_ingest_ns: u64 = 0,
     drain_calls: u64 = 0,
     drain_ns: u64 = 0,

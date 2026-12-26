@@ -195,6 +195,47 @@ pub fn driveCompletions(self: *StackRuntime, timeout_ms: i32) !usize {
     };
 }
 
+noinline fn handleRuntimeRxDrainFailure(shard: *worker_mod.AppRuntimeWorker, err: anyerror) usize {
+    const runtime_context = shard.runtime_context;
+    runtime_context.markRxMailboxWork();
+    std.log.err("runtime RX drain {} failed: {}", .{ runtime_context.runtime_id, err });
+    return 0;
+}
+
+noinline fn handleQueueLocalDriveFailure(
+    self: *StackRuntime,
+    shard: *worker_mod.AppRuntimeWorker,
+    err: anyerror,
+) usize {
+    if (err == error.ExecutionOwnerBusy) return 0;
+    std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
+    self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
+        std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });
+    };
+    return 0;
+}
+
+noinline fn logLeaveExecutionFailure(shard: *worker_mod.AppRuntimeWorker, err: anyerror) void {
+    std.log.err("queue-local Runtime {} execution release failed: {}", .{ shard.queue_id, err });
+}
+
+/// §12.71: cleanupClosedConns 在空 session 表（IO worker 常态）下仅做
+/// 早退，但函数调用序言/0x188 栈帧与寄存器保存仍按 ~167k/s 执行；调用点
+/// 先做与函数内一致的廉价早退判断（max==0 或 free_conn_top>=max）。
+inline fn cleanupClosedConnsIfNeeded(self: *StackRuntime, shard: *worker_mod.AppRuntimeWorker) void {
+    const session = shard.sessionTable();
+    if (session.max_conns == 0 or session.free_conn_top >= session.max_conns) return;
+    cleanupClosedConns(self, shard);
+}
+
+noinline fn driveCompletionsFallback(
+    shard: *worker_mod.AppRuntimeWorker,
+    backend: *const backend_trait.BackendOps,
+    timeout_ms: i32,
+) !usize {
+    return shard.driveCompletions(backend, timeout_ms);
+}
+
 /// 精确驱动一个物理队列。每个 AF_XDP IO worker 都会调用 `waitOn(worker_id)`，
 /// 因此它不得进入多队列调度器：否则会让多个 IO 线程
 /// 并发进入另一个队列的 RuntimeContext，
@@ -202,7 +243,10 @@ pub fn driveCompletions(self: *StackRuntime, timeout_ms: i32) !usize {
 pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32) !usize {
     if (worker_id >= self.shards.len) return 0;
     const shard = &self.shards[worker_id];
-    const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse return 0;
+    // 本轮内 runtime_context 指针不变；缓存到局部变量避免各分支反复加载
+    // shard->runtime_context 再解引用 engine/owner 字段。
+    const runtime_context = shard.runtime_context;
+    const runtime_entry = self.runningRuntimeEntry(runtime_context) orelse return 0;
     // 整轮 IO 驱动（driveCompletions + SHM 转发 + flushTxAgg + cleanup）共用一次
     // 执行上下文进入：内层 enterExecutionLoop/advance 走 TLS 嵌套快路径，避免
     // 每轮多次 execution_state CAS RMW；同时把 SHM 转发纳入 owner 保护。
@@ -211,59 +255,89 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
         execution_entered = true;
     } else |_| {}
     defer if (execution_entered) {
-        shard.runtime_context.leaveExecution(shard.worker_id) catch |err| {
-            std.log.err("queue-local Runtime {} execution release failed: {}", .{ shard.queue_id, err });
-        };
+        runtime_context.leaveExecution(shard.worker_id) catch |err| logLeaveExecutionFailure(shard, err);
     };
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
     // rxOwnerCommands 由同轮 driveEngineInExecution 顶部以 maxInt 预算排空
     // （driveCompletions -> driveEngine 必经），此处不再重复检查/排空同一邮箱。
-    if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
-        _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
-            std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
-            return 0;
-        };
+    if (runtime_entry.queue_id != null and runtime_context.takeRxMailboxWork()) {
+        const rx_drained = self.drainRuntimeRx(@intCast(runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| return handleRuntimeRxDrainFailure(shard, err);
+        // budget 截断时保守重标，下一轮继续排空（循环到 pop 为空才小于 budget）。
+        if (rx_drained >= self.config.protocol_ingest_budget) runtime_context.markRxMailboxWork();
     }
     const work = (if (execution_entered)
-        shard.driveCompletionsInExecution(self.backend, timeout_ms)
+        shard.driveCompletionsInExecution(&self.backend, timeout_ms)
     else
-        shard.driveCompletions(self.backend, timeout_ms)) catch |err| {
-        if (err == error.ExecutionOwnerBusy) return 0;
-        std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
-        self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
-            std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });
-        };
-        return 0;
-    };
-    // heartbeat 复用 driveCompletions 每 8 轮刷新的 last_now_ns，省去每轮
-    // 一次 clock_gettime（watchdog 为秒级窗口，µs~ms 级偏差无影响）。
-    const progress_now_ns = shard.last_now_ns;
-    runtime_entry.last_heartbeat_ns = progress_now_ns;
-    runtime_entry.last_progress_ns = progress_now_ns;
-    self.completion_sink.flushShard(@intCast(shard.shard_idx));
-    if (shard.protocolEngine() != null and
-        (shard.runtime_context.txDepth() != 0 or shard.pendingTxEnvelopeHint() != 0))
-    {
-        if (shard.protocolEngine()) |engine| {
+        driveCompletionsFallback(shard, &self.backend, timeout_ms)) catch |err| return handleQueueLocalDriveFailure(self, shard, err);
+    output_sink_compat.flushShardFast(self.completion_sink, @intCast(shard.shard_idx));
+    if (runtime_context.protocolEngine()) |engine| {
+        const tx_taken = runtime_context.takeTxLaneWork();
+        const retry_taken = runtime_context.takePendingTxRetryWork();
+        if (tx_taken or retry_taken) {
+            errdefer {
+                if (tx_taken) runtime_context.markTxLaneWork();
+                if (retry_taken) runtime_context.markPendingTxRetryWork();
+            }
             const sent = try __tx_aggregate.flushTxAggQueue(self, shard);
+            // 仍有保留未提交 envelope（QueueFull 等）时重标，下一轮继续。
+            if (shard.pendingTxEnvelopeHint() != 0) runtime_context.markPendingTxRetryWork();
             _ = engine;
-            cleanupClosedConns(self, shard);
+            if ((shard.completion_poll_tick & 63) == 0) cleanupClosedConnsIfNeeded(self, shard);
+            // heartbeat 复用 driveCompletions 每 16 轮刷新的 last_now_ns，省去每轮
+            // 一次 clock_gettime（watchdog 为秒级窗口，µs~ms 级偏差无影响）。
+            // 放在本轮最后写：缩短 EntrySlot 行在 L1 被 forwardShmTraffic/flush
+            // 逐出的窗口，使下一轮 runningRuntimeEntry 的 entry.state 读取更易命中。
+            const progress_now_ns = shard.drain_hot.last_now_ns;
+            if (shard.drain_hot.last_heartbeat_written_ns != progress_now_ns) {
+                shard.drain_hot.last_heartbeat_written_ns = progress_now_ns;
+                runtime_entry.last_heartbeat_ns = progress_now_ns;
+                runtime_entry.last_progress_ns = progress_now_ns;
+            }
             return work + sent;
         }
     }
-    cleanupClosedConns(self, shard);
+    // §12.75: 每 64 轮（~1.3ms @47k rounds/s）才做一次空表判断/清理；
+    // 原每轮读取 SessionTable 冷字段（max_conns/free_conn_top）占
+    // driveQueueLocalShard ~14% local。终态超时窗口为秒级，1ms 级延迟无影响。
+    if ((shard.completion_poll_tick & 63) == 0) cleanupClosedConnsIfNeeded(self, shard);
+    const progress_now_ns = shard.drain_hot.last_now_ns;
+    if (shard.drain_hot.last_heartbeat_written_ns != progress_now_ns) {
+        shard.drain_hot.last_heartbeat_written_ns = progress_now_ns;
+        runtime_entry.last_heartbeat_ns = progress_now_ns;
+        runtime_entry.last_progress_ns = progress_now_ns;
+    }
     return work;
 }
 
 pub const runtimeIsRunning = __runtime_recovery.runtimeIsRunning;
 
-pub inline fn runningRuntimeEntry(self: *StackRuntime, ctx: *@import("runtime_context.zig").RuntimeContext) ?*runtime_registry_mod.RuntimeEntry {
-    if (ctx.runtime_entry_cache) |entry| {
+noinline fn slowRunningRuntimeEntry(
+    self: *StackRuntime,
+    ctx: *runtime_context_mod.RuntimeContext,
+) ?*runtime_registry_mod.RuntimeEntry {
+    // 未链接 mirror（测试/早期初始化）走旧缓存+registry 慢路径。
+    if (ctx.exec_hot.runtime_entry_cache) |entry| {
         if (entry.runtime_id == ctx.runtime_id) return if (entry.state == .running) entry else null;
     }
     const entry = self.runtime_registry.get(ctx.runtime_id) orelse return null;
-    ctx.runtime_entry_cache = entry;
+    ctx.exec_hot.runtime_entry_cache = entry;
     return if (entry.state == .running) entry else null;
+}
+
+pub inline fn runningRuntimeEntry(self: *StackRuntime, ctx: *runtime_context_mod.RuntimeContext) ?*runtime_registry_mod.RuntimeEntry {
+    // 热行快路径：running_state_mirror 以 mirror_unlinked(0xFF) 表示未链接，
+    // running(1) 直接命中 runtime_entry_cache；稳态单次 load+cmp，未链接/非
+    // running 分支均为冷路径。
+    const mirror_state = ctx.exec_hot.running_state_mirror.load(.acquire);
+    if (mirror_state == @intFromEnum(runtime_registry_mod.RuntimeState.running)) {
+        @branchHint(.likely);
+        return ctx.exec_hot.runtime_entry_cache;
+    }
+    if (mirror_state == runtime_context_mod.ExecHot.mirror_unlinked) {
+        @branchHint(.unlikely);
+        return slowRunningRuntimeEntry(self, ctx);
+    }
+    return null;
 }
 
 fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
@@ -302,7 +376,7 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
                 continue;
             };
         }
-        total += shard.driveCompletions(self.backend, timeout_ms) catch |err| {
+        total += shard.driveCompletions(&self.backend, timeout_ms) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
                 std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });
@@ -397,8 +471,8 @@ pub fn driveOnce(self: *StackRuntime) !usize {
     const now_ns = monotonicNowNs();
     var total: usize = 0;
     for (self.shards, 0..) |*shard, shard_idx| {
-        total += try shard.driveAt(self.backend, now_ns);
-        self.completion_sink.flushShard(@intCast(shard_idx));
+        total += try shard.driveAt(&self.backend, now_ns);
+        output_sink_compat.flushShardFast(self.completion_sink, @intCast(shard_idx));
     }
     return total;
 }
@@ -408,16 +482,16 @@ pub fn driveAndPublish(self: *StackRuntime) !usize {
     const now_ns = monotonicNowNs();
     var total: usize = 0;
     for (self.shards, 0..) |*shard, shard_idx| {
-        total += try shard.driveAndPublish(self.backend, now_ns);
-        self.completion_sink.flushShard(@intCast(shard_idx));
+        total += try shard.driveAndPublish(&self.backend, now_ns);
+        output_sink_compat.flushShardFast(self.completion_sink, @intCast(shard_idx));
     }
     return total;
 }
 
 pub fn driveAndPublishOn(self: *StackRuntime, worker_id: u16) !usize {
     if (worker_id >= self.shards.len) return 0;
-    const result = try self.shards[worker_id].driveAndPublish(self.backend, monotonicNowNs());
-    self.completion_sink.flushShard(worker_id);
+    const result = try self.shards[worker_id].driveAndPublish(&self.backend, monotonicNowNs());
+    output_sink_compat.flushShardFast(self.completion_sink, worker_id);
     return result;
 }
 
@@ -426,7 +500,7 @@ pub fn driveAt(self: *StackRuntime, now_ns: u64) !usize {
     var total: usize = 0;
     const active_count = self.activeProtocolShardCount();
     for (self.shards[0..active_count]) |*shard| {
-        total += try shard.driveAt(self.backend, now_ns);
+        total += try shard.driveAt(&self.backend, now_ns);
     }
     return total;
 }
@@ -446,7 +520,7 @@ pub fn driveAtOnQueue(self: *StackRuntime, queue_id: u32, now_ns: u64) !usize {
     if (self.active_backend == .af_xdp) {
         af_xdp_backend.setCurrentBackendQueue(queue_id, @intCast(shard.worker_id));
     }
-    return shard.driveAt(self.backend, now_ns);
+    return shard.driveAt(&self.backend, now_ns);
 }
 
 pub fn waitShutdownFlag(self: *StackRuntime, timeout_ms: i32) !bool {

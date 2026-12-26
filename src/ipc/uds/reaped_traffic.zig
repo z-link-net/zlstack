@@ -186,7 +186,7 @@ pub fn drainAllReapedTraffic() void {
     const rt = zig_api.runtimeHandle();
     for (0..rt.shards.len) |s| {
         if (rt.shards[s].protocolEngine() == null) continue;
-        if (rt.shards[s].sessionTable().completionDepth() == 0) continue;
+        if (!rt.shards[s].sessionTable().hasPendingCompletions()) continue;
         drainReapedTraffic(@intCast(s), 512);
     }
 }

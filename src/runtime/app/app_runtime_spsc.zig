@@ -18,7 +18,7 @@ pub fn reserveRxEnvelopeToShard(self: *AppRuntime, shard_index: usize, source: *
 pub fn commitReservedRx(
     self: *AppRuntime,
     reservation: runtime_lanes.AppRuntimeBackendBindings.RxReservation,
-    envelope: rx_envelope.RxEnvelope,
+    envelope: *const rx_envelope.RxEnvelope,
 ) !void {
     return self.lanes.commitRx(reservation, envelope);
 }

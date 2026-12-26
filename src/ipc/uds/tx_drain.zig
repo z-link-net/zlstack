@@ -910,7 +910,7 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
         state.setAppTxScheduled(app, true);
         const drain_shard = app.drain_shard;
         if (drain_shard < state.MAX_SHARDS) {
-            sched.flags.tx_work_pending[drain_shard].store(true, .release);
+            sched.flags.hot[drain_shard].tx_work_pending.store(true, .release);
         }
     }
     if (!ring_has_pending) {
@@ -920,7 +920,7 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
             state.setAppTxScheduled(app, true);
             const drain_shard = app.drain_shard;
             if (drain_shard < state.MAX_SHARDS) {
-                sched.flags.tx_work_pending[drain_shard].store(true, .release);
+                sched.flags.hot[drain_shard].tx_work_pending.store(true, .release);
             }
         }
     }
@@ -995,47 +995,28 @@ test "tx_drain: TX work published during a drain remains pending for the next sc
     try std.testing.expect(takeTxWork(&work_flag, true));
 }
 
-pub fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
+threadlocal var drain_tx_tick: u32 = 0;
+
+/// 内联快路径：无本 shard TX 工作/ARP 到期时直接返回 false，避免每次空轮
+/// 承担 drainTxTrafficSlow 的大栈帧（[MAX_DRAIN_APPS]*App）与寄存器保存序言。
+pub inline fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     if (shard_idx >= state.MAX_SHARDS) return false;
-
-    // 分布式 app TX drain：每个 app 的 SHM TX ring 由固定 drain shard
-    // 独占消费（app.drain_shard = (app_id-1) % shard_count）。
-    // 替代旧的"所有 app 都由 shard 0 统一 drain"架构单点：
-    // - 多 app 时 TX drain 负载按 shard 均匀分布，消除 IO worker 0 独占
-    // TX 弹出/派发导致的饱和（8 队列扩展失败根因之一）；
-    // - 每个 shard 只扫描属于自己 drain 的 app 子集，避免 4x 重复扫描；
-    // - 单 app 时仍由单一 shard 独占（SPSC 语义不变，第一个 app 仍映射
-    // shard 0，与旧行为一致）。
-    // noteAppTxReady 只设置本 shard 的 tx_work_pending[shard_idx]。
-    const work_flag = &sched.flags.tx_work_pending[shard_idx];
-
-    // ── 采样统计：每 1024 次采样一次，避免高频调用下的 atomic 开销 ──
-    // 用 thread-local 计数器避免跨 CPU 的 cache line 竞争
-    const tlr = struct {
-        threadlocal var tick: u32 = 0;
-    };
-    tlr.tick +%= 1;
-    const do_sample = (tlr.tick & 1023) == 0;
-
-    // P10.4: 兜底强制扫描，防止 tx_work_pending wake-loss race 导致 TX
-    // stall。正常路径由 noteAppTxReady/eventfd 发布工作位并唤醒 owner；
-    // force scan 只覆盖通知丢失的恢复路径。
-    // 回归修复 2026-10-18：force_scan 周期恢复为 32768。1024 会令 busy-poll
-    // 空闲态下 drain_apps_lock 获取频率从 ~523/s 升至 ~16k/s（30× 空闲 CPU
-    // 回归），且与本提交"降低空转锁竞争"的意图相反。wake-loss 恢复由
-    // drainRetainedApps 的 work_flag 保持逻辑 + stuck-retry 守卫独立覆盖，
-    // 不再依赖热 force_scan。原 32768 注释：busy-poll 下每 256 轮在空闲时
-    // 导致 67k calls/sec 竞争 drain_apps_lock，消耗近 400% CPU。
-    const force_scan = (tlr.tick & 32767) == 0;
-
-    // 快速路径：无本 shard TX 工作待处理时直接跳过（force_scan 时绕过）
-    const deadline = sched.flags.udp_arp_retry_deadline[shard_idx].load(.acquire);
+    const work_flag = &sched.flags.hot[shard_idx].tx_work_pending;
+    drain_tx_tick +%= 1;
+    const tick = drain_tx_tick;
+    const force_scan = (tick & 32767) == 0;
+    const deadline = sched.flags.hot[shard_idx].udp_arp_retry_deadline.load(.acquire);
     const now_ns = if (deadline != std.math.maxInt(u64)) @import("../../runtime/core/runtime_tx.zig").monotonicNowNs() else 0;
     const due = deadline != std.math.maxInt(u64) and now_ns >= deadline;
-    if (due) _ = sched.flags.udp_arp_retry_deadline[shard_idx].swap(std.math.maxInt(u64), .acq_rel);
     const has_work = takeTxWork(work_flag, force_scan);
-    const poll_pending = !has_work and !due and (tlr.tick & 15) == 0 and state.drainShardHasPendingTx(shard_idx);
+    const poll_pending = !has_work and !due and (tick & 15) == 0 and state.drainShardHasPendingTx(shard_idx);
     if (!has_work and !due and !poll_pending) return false;
+    return drainTxTrafficSlow(shard_idx, cfg, tick, due, now_ns, force_scan);
+}
+
+fn drainTxTrafficSlow(shard_idx: u16, cfg: *const config.Config, tick: u32, due: bool, now_ns: u64, force_scan: bool) bool {
+    if (due) _ = sched.flags.hot[shard_idx].udp_arp_retry_deadline.swap(std.math.maxInt(u64), .acq_rel);
+    const do_sample = (tick & 1023) == 0;
 
     // ── 批量锁获取：只在本 drain shard 的固定槽位表上做快照 ──
     // P10.5: TX drain 不再扫描全局 App 注册表。固定槽位由 App 发布/摘除

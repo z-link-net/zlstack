@@ -111,29 +111,29 @@ pub const TxEnvelope = struct {
 
     /// 严格类型化校验。缺少类型化字段即为无效信封，
     /// 而不是回退到遗留检查的借口。
-    pub fn validate(self: TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
+    pub fn validate(self: *const TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
         try self.validateLegacyPacket(queue_id, buffer_bytes);
         const packet = self.packet orelse return error.NullPacket;
         try self.validateTypedFields(@as(u32, @truncate(@intFromPtr(packet))), buffer_bytes);
     }
 
     /// 面向类型化之前 Queue Owner 生产者的显式兼容适配器。
-    pub fn validateLegacy(self: TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
+    pub fn validateLegacy(self: *const TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
         try self.validateLegacyPacket(queue_id, buffer_bytes);
     }
 
-    pub fn valid(self: TxEnvelope, queue_id: u32) bool {
+    pub fn valid(self: *const TxEnvelope, queue_id: u32) bool {
         self.validate(queue_id, null) catch return false;
         return true;
     }
 
-    pub fn validLegacy(self: TxEnvelope, queue_id: u32) bool {
+    pub fn validLegacy(self: *const TxEnvelope, queue_id: u32) bool {
         self.validateLegacy(queue_id, null) catch return false;
         return true;
     }
 
     /// 在 AppRuntimeIo 采用该描述符之前使用的严格边界。
-    pub fn validateTypedBoundary(self: TxEnvelope, queue_id: u32, buffer_bytes: u32) TxEnvelopeError!void {
+    pub fn validateTypedBoundary(self: *const TxEnvelope, queue_id: u32, buffer_bytes: u32) TxEnvelopeError!void {
         try self.validate(queue_id, buffer_bytes);
     }
 
@@ -183,7 +183,7 @@ pub const TxEnvelope = struct {
         self.adopted = true;
     }
 
-    fn targetOwned(self: TxEnvelope) TxEnvelopeError!bool {
+    fn targetOwned(self: *const TxEnvelope) TxEnvelopeError!bool {
         if (self.detached) |handle| {
             const snapshot = handle.snapshot() catch return error.InvalidLease;
             return switch (snapshot.phase) {
@@ -194,7 +194,7 @@ pub const TxEnvelope = struct {
         return self.adopted;
     }
 
-    fn validateLegacyPacket(self: TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
+    fn validateLegacyPacket(self: *const TxEnvelope, queue_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
         const target_owned = try self.targetOwned();
         const packet = self.packet orelse return error.NullPacket;
         const packet_id = @as(u32, @truncate(@intFromPtr(packet)));
@@ -229,7 +229,7 @@ pub const TxEnvelope = struct {
         }
     }
 
-    fn validateTypedFields(self: TxEnvelope, packet_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
+    fn validateTypedFields(self: *const TxEnvelope, packet_id: u32, buffer_bytes: ?u32) TxEnvelopeError!void {
         const buffer = self.buffer_identity orelse return error.InvalidLease;
         const queue = self.physical_queue_identity orelse return error.InvalidLease;
         const lease = self.typed_lease orelse return error.InvalidLease;

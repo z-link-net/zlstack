@@ -57,9 +57,11 @@ pub fn enterExecutionLoop(self: *AppRuntimeWorker) !void {
     }
     // 稳态快路径：绑定戳未变化时跳过 BindingCapability(48B) 复制与
     // selectedExecutionMode 重算（指令画像中本函数 self 5.3%）。
-    if (self.queue_runtime) |queue_runtime| {
-        const stamp = queue_runtime.bindingCapabilityStamp();
-        if (stamp == self.tx_binding_stamp) {
+    if (self.queue_runtime != null) {
+        // 绑定戳镜像在 ExecHot 热行（与 execution_state 同行），避免每轮读
+        // AppIoLane 远端 binding_stamp_cache 冷行。
+        const stamp = self.runtime_context.exec_hot.binding_stamp_mirror.load(.acquire);
+        if (stamp == self.runtime_context.exec_hot.tx_binding_stamp) {
             self.runtime_context.enterExecution(self.worker_id, self.runtime_context.executionMode()) catch |err| switch (err) {
                 error.ExecutionOwnerMismatch, error.ExecutionModeMismatch => {
                     const configured = self.selectedExecutionMode();
@@ -71,7 +73,7 @@ pub fn enterExecutionLoop(self: *AppRuntimeWorker) !void {
             return;
         }
         self.refreshTxBindingCapability();
-        self.tx_binding_stamp = stamp;
+        self.runtime_context.exec_hot.tx_binding_stamp = stamp;
     } else {
         self.refreshTxBindingCapability();
     }
@@ -90,7 +92,7 @@ pub fn enterExecutionLoop(self: *AppRuntimeWorker) !void {
 
 /// 单轮驱动：回收、TX owner 命令、RX ingest、engine TX flush。
 /// AppShard 只负责协议推进/事件发布；物理 TX 提交始终是 QueueOwner 职责。
-pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
+pub fn driveEngine(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
     try self.enterExecutionLoop();
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
@@ -101,31 +103,31 @@ pub fn driveEngine(self: *AppRuntimeWorker, backend: @import("../../backend/trai
 /// STAGE3: driveEngine 的内层实现——调用方须已通过 enterExecutionLoop 持有
 /// 执行上下文(owner 保护由外层承担)。供 driveCompletions 消除每轮嵌套的
 /// enter/leave(TLS+原子守卫第二次进入);外部单调用方仍走 driveEngine。
-pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
+pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !void {
     if (self.hasPendingReclaimWork()) {
-        self.processPendingFreePacketsBudgeted(self.cfg.reclaim_budget);
+        self.processPendingFreePacketsBudgeted(self.cfg_hot.reclaim_budget);
     }
     if (self.tx_owner_commands.depth() != 0) {
-        _ = self.drainTxOwnerCommands(self.cfg.tx_submit_budget) catch |err| {
+        _ = self.drainTxOwnerCommands(self.cfg_hot.tx_submit_budget) catch |err| {
             std.log.err("AppRuntimeWorker TX owner command drain failed queue={} err={}", .{ self.queue_id, err });
         };
     }
     if (self.queue_runtime) |queue_runtime| {
-        // 邮箱由生产者驱动。避免在每次空 IO 迭代时进入有界
-        // pop/reclaim 路径；下一次 owner
-        // 迭代仍会观察到本次检查之后发布的命令。
-        if (queue_runtime.rxOwnerCommandDepth() != 0) {
+        // 邮箱由生产者驱动；生产者 enqueueRxOwnerCommand(s) 置位属主
+        // ExecHot 热行标志，空轮不读邮箱 static_head/tail。
+        if (self.runtime_context.takeRxOwnerCommandWork()) {
             _ = queue_runtime.drainRxOwnerCommands(self.worker_id, std.math.maxInt(usize)) catch |err| {
+                self.runtime_context.markRxOwnerCommandWork();
                 std.log.err("AppRuntimeWorker RX owner command drain failed queue={} err={}", .{ self.queue_id, err });
             };
         }
     }
     self.expireIngressFlows(now_ns);
     const engine = self.protocolEngine() orelse return;
-    const tx_budget = if (self.cfg.adaptive_batching)
-        self.current_adaptive_budget
+    const tx_budget = if (self.cfg_hot.adaptive_batching)
+        self.runtime_context.exec_hot.current_adaptive_budget
     else
-        self.cfg.tx_submit_budget;
+        self.cfg_hot.tx_submit_budget;
     _ = self.drainTypedTxDescriptors(engine, tx_budget);
     // queue-0 owner 直接提交借出 chunk（零拷贝 TX）。
     if (self.app_lent_mailbox.depth() != 0) {
@@ -141,10 +143,10 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../b
             self.shard_stage_stats.ingest_ns += ingest_ns;
         }
         if (n_rx > 0) {
-            self.idle_streak = 0;
-            self.last_rx_ns = now_ns;
+            self.drain_hot.idle_streak = 0;
+            self.drain_hot.last_rx_ns = now_ns;
         } else {
-            self.idle_streak +%= 1;
+            self.drain_hot.idle_streak +%= 1;
         }
         // AppShard 负责协议推进/事件发布。
         // 物理 TX 提交仍是 QueueOwner 的职责：
@@ -161,10 +163,10 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../b
             n_rx = self.ingestBackendRx(engine, backend, now_ns) catch 0;
         }
         if (n_rx > 0) {
-            self.idle_streak = 0;
-            self.last_rx_ns = now_ns;
+            self.drain_hot.idle_streak = 0;
+            self.drain_hot.last_rx_ns = now_ns;
         } else {
-            self.idle_streak +%= 1;
+            self.drain_hot.idle_streak +%= 1;
         }
         // AppShard 负责协议推进/事件发布。
         // P0-PERF: 批量化到 pc_batch 而非每轮 atomic fetchAdd。
@@ -175,11 +177,11 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: @import("../../b
     }
     // P0-PERF: flow_ctrl 采样、telemetry 和 GC 仅在非空闲时执行；
     // idle_streak >= threshold 时 worker 即将进入休眠，采样/GC 无意义。
-    if (self.idle_streak < idle_streak_threshold) {
+    if (self.drain_hot.idle_streak < idle_streak_threshold) {
         // flow_ctrl 默认关闭；关闭且 scale 已为 1.0 时无需每轮进 samplerSample
         // 读取多个 config 原子。scale != 1.0（throttle 中或刚被关闭需复位）时
         // 保持每轮采样以维持原行为；其余每 32 轮兜底检查一次 enabled 状态。
-        if ((self.completion_poll_tick & 31) == 0 or self.runtime_context.flow_ctrl.inner.global_scale != 1.0) {
+        if (self.runtime_context.flow_ctrl.throttle_active or (self.completion_poll_tick & 31) == 0) {
             self.runtime_context.flow_ctrl.samplerSample(self.queue_id, now_ns);
         }
         self.probe_update_tick +%= 1;
@@ -203,8 +205,8 @@ pub const processSingleEvent = __worker_event_dispatch.processSingleEvent;
 /// 在时间/事件预算内推进协议状态机。
 pub fn advanceWithBudget(self: *AppRuntimeWorker, now_ns: u64) !void {
     const start_ns = monotonicNowNs();
-    const time_budget_ns = @as(u64, self.cfg.advance_time_budget_us) * std.time.ns_per_us;
-    try self.runtime_context.advanceWithTimeBudget(now_ns, @max(@as(usize, self.cfg.timer_budget), 1), time_budget_ns);
+    const time_budget_ns = @as(u64, self.cfg_hot.advance_time_budget_us) * std.time.ns_per_us;
+    try self.runtime_context.advanceWithTimeBudget(now_ns, @max(@as(usize, self.cfg_hot.timer_budget), 1), time_budget_ns);
     const elapsed_ns = monotonicNowNs() - start_ns;
     const budget_ns = time_budget_ns;
     if (budget_ns != 0 and elapsed_ns > budget_ns) {
@@ -214,24 +216,27 @@ pub fn advanceWithBudget(self: *AppRuntimeWorker, now_ns: u64) !void {
 }
 
 /// 驱动引擎一轮并发布/排空 completion。now_ns 由外层循环缓存传入，避免每轮读时钟。
-pub fn driveAndPublish(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+pub fn driveAndPublish(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
     try self.driveEngine(backend, now_ns);
     return __worker_completion.publishAndDrain(self);
 }
 
 /// 驱动引擎一轮并排空 engine 事件（事件预算内）。now_ns 由外层循环缓存传入。
-pub fn driveOnce(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+pub fn driveOnce(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
     try self.driveEngine(backend, now_ns);
     try self.enterExecutionLoop();
     defer self.runtime_context.leaveExecution(self.worker_id) catch |err| {
         std.log.err("AppRuntimeWorker driveOnce execution owner release failed queue={} worker={} err={}", .{ self.queue_id, self.worker_id, err });
     };
-    return self.drainEngineSignalsBudgeted(self.cfg.engine_event_budget);
+    return self.drainEngineSignalsBudgeted(self.cfg_hot.engine_event_budget);
 }
 
 /// 在指定时刻驱动引擎一轮并发布/排空 completion。
-pub fn driveAt(self: *AppRuntimeWorker, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+pub fn driveAt(self: *AppRuntimeWorker, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
     __worker_telemetry.maybeLogNoProgressWatchdog(self);
     try self.driveEngine(backend, now_ns);
+    // §12.81: 单步/测试语义：driveEngine 仅按阈值发布，单步入口立即冲刷
+    // 全部批次计数（保持 execution_paths/pipeline 单轮可见性）。
+    self.pc_batch.flushAll();
     return __worker_completion.publishAndDrain(self);
 }

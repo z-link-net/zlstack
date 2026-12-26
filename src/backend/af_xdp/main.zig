@@ -927,9 +927,16 @@ inline fn doRecvBatchPkt(out: []*anyopaque) !usize {
     // 数据包释放会直接发布到队列属主的 FreeRing。
     // P0-CPU-OPT 2026-08-01: 只冲刷属主队列，避免对其他队列热缓存行的
     // 跨核原子读（空闲时每迭代 ~24µs 空转，详见 free_ring_manager 注释）。
-    const poll_flush = free_ring_manager.flushPendingForCtx(ctx);
-    if (poll_flush.owner_mismatches != 0) {
-        std.log.err("af_xdp.poll: FreeRing owner mismatches: {any}", .{poll_flush});
+    // §12.79: FreeRing 共享行（producer/published/consumer/head/tail 同行，
+    // 跨核写）的 countPending 读取占 recvBatchPkt ~18% local；用已有
+    // poll_fd_calls 奇偶按轮降频（poll 每轮 +1；测试未 poll 时恒 0 照常
+    // 冲刷；避免 TLS RMW 自耗 ~7% local）。每 2 轮冲刷一次，
+    // pending/overflow 各 8192 容量兜底。
+    if ((ctx.poll_fd_calls & 1) == 0) {
+        const poll_flush = free_ring_manager.flushPendingForCtx(ctx);
+        if (poll_flush.owner_mismatches != 0) {
+            std.log.err("af_xdp.poll: FreeRing owner mismatches: {any}", .{poll_flush});
+        }
     }
     return rx_path.doRecvBatchPkt(out, &current_ctx, flushFreeRingLocal, &loopback);
 }
@@ -964,6 +971,8 @@ pub const xdp_statistics = main_poll.xdp_statistics;
 pub const getGlobalRxDrops = main_poll.getGlobalRxDrops;
 pub const setBlockingExtraFd = main_poll.setBlockingExtraFd;
 pub const setBlockingPollTimeoutNs = main_poll.setBlockingPollTimeoutNs;
+pub const setBlockingTxEfd = main_poll.setBlockingTxEfd;
+pub const consumeBlockingTxEfdFired = main_poll.consumeBlockingTxEfdFired;
 
 pub fn stats() trait.BackendStats {
     return .{

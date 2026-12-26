@@ -25,10 +25,10 @@ pub const AdaptiveBatchTuner = struct {
         };
     }
 
-    /// 采样节拍：每 8 轮返回 true，调用者再读取 ingress.depth() 并 update。
+    /// 采样节拍：每 16 轮返回 true，调用者再读取 ingress.depth() 并 update。
     pub fn shouldSampleUpdate(self: *AdaptiveBatchTuner) bool {
         self.update_tick +%= 1;
-        return (self.update_tick & 7) == 0;
+        return (self.update_tick & 15) == 0;
     }
 
     /// 中间轮复用的已缓存预算。

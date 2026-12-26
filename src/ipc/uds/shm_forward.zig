@@ -414,8 +414,8 @@ pub noinline fn drainTargetTxDispatch(shard_idx: u16, cfg: *const config.Config)
     // 在检查队列前消费观察到的通知。在空检查后用 CAS
     // 清除布尔值可能抹掉并发生产者的
     // true -> true 发布。与本次扫描竞态的生产者会保留其位。
-    if (sched.flags.tx_dispatch_has_work[shard_idx].load(.acquire)) {
-        _ = sched.flags.tx_dispatch_has_work[shard_idx].swap(false, .acq_rel);
+    if (sched.flags.hot[shard_idx].tx_dispatch_has_work.load(.acquire)) {
+        _ = sched.flags.hot[shard_idx].tx_dispatch_has_work.swap(false, .acq_rel);
     }
     if (dispatch.retry_head == null and state.txQueueDepth(shard_idx) == 0) {
         return false;
@@ -717,10 +717,10 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
     const fwd_tick = forward_shm_tick;
     const sample_lat = (fwd_tick & 63) == 0;
     const rt = zig_api.runtimeHandle();
-    const lat: ?*[worker_stage.SHM_FWD_STAGES]trace.LatencyHistogram = if (!sample_lat) null else blk: {
-        if (shard_idx >= rt.shards.len) break :blk null;
-        break :blk &rt.shards[shard_idx].shm_fwd_lat;
-    };
+    // 一次性解析 shard 指针并复用：AppRuntimeWorker 极大（~1.6MB 步长），
+    // 原实现每处 rt.shards[shard_idx] 都重复 bounds 检查 + imul + 基址计算。
+    const shard: ?*@TypeOf(rt.shards[0]) = if (shard_idx < rt.shards.len) &rt.shards[shard_idx] else null;
+    const lat: ?*[worker_stage.SHM_FWD_STAGES]trace.LatencyHistogram = if (!sample_lat) null else if (shard) |sh| &sh.shm_fwd_lat else null;
 
     // 跟踪是否有数据通过 drainTargetTxDispatch → zig_api.send() 写入 TCP 发送缓冲区。
     // IO worker waitOn 用此返回值守卫"二次 advance"，SHM 空闲时跳过 O(connections) 遍历。
@@ -729,18 +729,22 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
     // ── 子操作 1: drainReapedTraffic ──
     // IO worker 没有 engine；跳过以避免 reapOn 空检查开销
     // P0-优化: 先检查 completion queue depth，空队列时跳过 drainReapedTraffic + ScopeTimer
-    if (shard_idx < rt.shards.len and rt.shards[shard_idx].protocolEngine() != null and rt.shards[shard_idx].sessionTable().completionDepth() > 0) {
-        const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.reaped)]) else null;
-        defer if (t) |timer| timer.stop();
-        reaped_traffic_mod.drainReapedTraffic(shard_idx, shm_budget);
+    if (shard) |sh| {
+        if (sh.protocolEngine() != null and sh.sessionTable().hasPendingCompletions()) {
+            const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.reaped)]) else null;
+            defer if (t) |timer| timer.stop();
+            reaped_traffic_mod.drainReapedTraffic(shard_idx, shm_budget);
+        }
     }
 
     // ── 子操作 2: drainDeliveryAcks ──
     // 快路径：仅在确有 ack 可排空时测量
-    if (state.hasDeliveryAcks(shard_idx)) {
+    if (state.takeDeliveryAckWork(shard_idx)) {
         const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.acks)]) else null;
         defer if (t) |timer| timer.stop();
-        traffic_retry_mod.drainDeliveryAcks(shard_idx, shm_budget);
+        if (traffic_retry_mod.drainDeliveryAcks(shard_idx, shm_budget)) {
+            state.markDeliveryAckWork(shard_idx);
+        }
     }
 
     // ── 子操作 3: retryPendingForShard ──
@@ -776,7 +780,7 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         // 尾部按需设置，不再需要高频 force_check 兜底。
         // 延长至 1024 后 force_check 降至 1.6K 次/秒/shard，空调用再减 4x。
         const force_check = (fwd_tick & 1023) == 0;
-        if (force_check or sched.flags.tx_dispatch_has_work[shard_idx].load(.acquire)) {
+        if (force_check or sched.flags.hot[shard_idx].tx_dispatch_has_work.load(.acquire)) {
             const t = if (lat) |l| trace.ScopeTimer.start(&l[@intFromEnum(worker_stage.ShmFwdStage.tx_dispatch)]) else null;
             defer if (t) |timer| timer.stop();
             did_send = drainTargetTxDispatch(shard_idx, cfg) or did_send;
@@ -789,43 +793,41 @@ pub fn forwardShmTrafficBudgeted(shard_idx: u16, shm_budget: usize, cfg: *const 
         _ = tx_drain_mod.drainTxTraffic(shard_idx, cfg);
     }
 
-    if (shard_idx < rt.shards.len) {
-        const shard = &rt.shards[shard_idx];
+    if (shard) |sh| {
         if (tx_did_work) {
-            shard.consecutive_nonempty += 1;
-            shard.consecutive_empty = 0;
-            if (shard.drain_state == .idle) {
-                shard.drain_state = .active;
+            sh.drain_hot.consecutive_nonempty += 1;
+            sh.drain_hot.consecutive_empty = 0;
+            if (sh.drain_hot.drain_state == .idle) {
+                sh.drain_hot.drain_state = .active;
             }
-            if (shard.drain_state == .active and shard.consecutive_nonempty >= worker_stage.BUSY_THRESHOLD) {
-                shard.drain_state = .busy;
-                shard.drain_state_busy_count += 1;
+            if (sh.drain_hot.drain_state == .active and sh.drain_hot.consecutive_nonempty >= worker_stage.BUSY_THRESHOLD) {
+                sh.drain_hot.drain_state = .busy;
+                sh.drain_state_busy_count += 1;
             }
         } else {
-            shard.consecutive_empty += 1;
-            shard.consecutive_nonempty = 0;
-            if (shard.drain_state == .busy and shard.consecutive_empty >= worker_stage.BUSY_DEGRADE_THRESHOLD) {
-                shard.drain_state = .active;
-                shard.consecutive_empty = 0;
+            sh.drain_hot.consecutive_empty += 1;
+            sh.drain_hot.consecutive_nonempty = 0;
+            if (sh.drain_hot.drain_state == .busy and sh.drain_hot.consecutive_empty >= worker_stage.BUSY_DEGRADE_THRESHOLD) {
+                sh.drain_hot.drain_state = .active;
+                sh.drain_hot.consecutive_empty = 0;
             }
-            if (shard.drain_state == .active and shard.consecutive_empty >= worker_stage.IDLE_THRESHOLD) {
-                shard.drain_state = .idle;
-                shard.drain_state_idle_count += 1;
+            if (sh.drain_hot.drain_state == .active and sh.drain_hot.consecutive_empty >= worker_stage.IDLE_THRESHOLD) {
+                sh.drain_hot.drain_state = .idle;
+                sh.drain_state_idle_count += 1;
             }
         }
     }
 
-    if (shard_idx < rt.shards.len) {
-        const shard = &rt.shards[shard_idx];
-        if (shard.drain_state == .busy and !tx_did_work and shard.idle_streak < 3) {
+    if (shard) |sh| {
+        if (sh.drain_hot.drain_state == .busy and !tx_did_work and sh.drain_hot.idle_streak < 3) {
             var poll_iter: u32 = 0;
             while (poll_iter < worker_stage.BUSY_POLL_ITERATIONS) : (poll_iter += 1) {
-                shard.busy_poll_loops += 1;
+                sh.busy_poll_loops += 1;
                 zig_api.processBackendCompletions();
                 std.atomic.spinLoopHint();
                 if (tx_drain_mod.drainTxTraffic(shard_idx, cfg)) {
-                    shard.consecutive_nonempty += 1;
-                    shard.consecutive_empty = 0;
+                    sh.drain_hot.consecutive_nonempty += 1;
+                    sh.drain_hot.consecutive_empty = 0;
                     did_send = drainTargetTxDispatch(shard_idx, cfg) or did_send;
                     // 继续下一轮 busy poll
                     poll_iter = 0;
@@ -893,17 +895,17 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     _ = pool.header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
     // 生产路径：noteAppTxReady 创建 schedule 条目并设置 drain shard 唤醒标志
     state.noteAppTxReady(&app);
-    try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
-    try std.testing.expect(!sched.flags.tx_work_pending[0].load(.acquire));
+    try std.testing.expect(sched.flags.hot[1].tx_work_pending.load(.acquire));
+    try std.testing.expect(!sched.flags.hot[0].tx_work_pending.load(.acquire));
 
     // 非 drain shard（shard 0）不触碰该 app：唤醒标志保持，ring 不被消费
     try std.testing.expect(!tx_drain_mod.drainTxTraffic(0, cfg_injection.get()));
-    try std.testing.expect(sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(sched.flags.hot[1].tx_work_pending.load(.acquire));
 
     // drain shard（shard 1）消费 ring；测试环境目标队列未初始化（ready_efd=-1），
     // 派发失败 → restoreTxSchedule 恢复 pending_head，条目不能丢失
     try std.testing.expect(tx_drain_mod.drainTxTraffic(1, cfg_injection.get()));
-    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(!sched.flags.hot[1].tx_work_pending.load(.acquire));
     const head = state.appPendingTxHead(&app) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(conn_id, head.desc.conn_id);
     try std.testing.expectEqual(@as(u16, 0), zabi.Handle.decodeShard(head.desc.conn_id));
@@ -920,7 +922,7 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     try std.testing.expect(!state.appIsAwakeForShard(&app, 2));
 
     try std.testing.expect((pool.header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0);
-    try std.testing.expect(!sched.flags.tx_work_pending[1].load(.acquire));
+    try std.testing.expect(!sched.flags.hot[1].tx_work_pending.load(.acquire));
     try std.testing.expect(state.drainShardHasPendingTx(1));
     var sampled_drain = false;
     for (0..16) |_| {

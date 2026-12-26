@@ -12,6 +12,7 @@ const queue_runtime_mod = @import("../runtime/app/app_io_lane.zig");
 const ingress_router = @import("../runtime/datapath/ingress_router.zig");
 const runtime_context = @import("../runtime/core/runtime_context.zig");
 const execution_paths = @import("../observability/execution_path_counters.zig");
+const rx_owner_command = @import("../runtime/datapath/rx_owner_command.zig");
 const zlink = @import("zlink");
 
 fn expectTypedItemAt(position: usize) !void {
@@ -82,18 +83,20 @@ fn scratchRecvBatch(out: [][]u8, lens: []usize) anyerror!usize {
     return 1;
 }
 
-fn scratchBackend() backend_trait.BackendOps {
-    return .{
-        .init = liveInit,
-        .deinit = liveDeinit,
-        .send = liveSend,
-        .recv = liveRecv,
-        .sendBatch = liveSendBatch,
-        .recvBatch = scratchRecvBatch,
-        .recvBatchPkt = null,
-        .poll = livePoll,
-        .stats = liveStats,
-    };
+const scratch_backend_ops: backend_trait.BackendOps = .{
+    .init = liveInit,
+    .deinit = liveDeinit,
+    .send = liveSend,
+    .recv = liveRecv,
+    .sendBatch = liveSendBatch,
+    .recvBatch = scratchRecvBatch,
+    .recvBatchPkt = null,
+    .poll = livePoll,
+    .stats = liveStats,
+};
+
+fn scratchBackend() *const backend_trait.BackendOps {
+    return &scratch_backend_ops;
 }
 
 fn queueScratchFrame(engine: *zlink.Engine, queue_id: u32, dst_port: u16) !void {
@@ -153,18 +156,20 @@ fn liveFreePacket(buffer: *zlink.buffer.Buffer) void {
     }
 }
 
-fn liveBackend() backend_trait.BackendOps {
-    return .{
-        .init = liveInit,
-        .deinit = liveDeinit,
-        .send = liveSend,
-        .recv = liveRecv,
-        .sendBatch = liveSendBatch,
-        .recvBatch = liveRecvBatch,
-        .recvBatchPkt = liveRecvBatchPkt,
-        .poll = livePoll,
-        .stats = liveStats,
-    };
+const live_backend_ops: backend_trait.BackendOps = .{
+    .init = liveInit,
+    .deinit = liveDeinit,
+    .send = liveSend,
+    .recv = liveRecv,
+    .sendBatch = liveSendBatch,
+    .recvBatch = liveRecvBatch,
+    .recvBatchPkt = liveRecvBatchPkt,
+    .poll = livePoll,
+    .stats = liveStats,
+};
+
+fn liveBackend() *const backend_trait.BackendOps {
+    return &live_backend_ops;
 }
 
 fn makeTcpPacket(engine: *zlink.Engine, queue_id: u32, dst_port: u16) !*zlink.buffer.PacketBuf {
@@ -685,7 +690,7 @@ test "rx_production_path: P3 production RX nonzero COPY metadata reaches typed e
     try std.testing.expectEqual(expected_length, envelope.descriptor.length);
     try std.testing.expectEqual(packet.data_off, envelope.packet.?.data_off);
     try std.testing.expectEqual(packet.data_len, envelope.packet.?.data_len);
-    try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{ .envelope = envelope, .descriptor = envelope.descriptor } });
+    try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope), .descriptor = envelope.descriptor } });
     _ = try fixture.shard.driveAt(liveBackend(), 501);
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.ingress.depth());
     const requeued = (try fixture.shard.queue_runtime.?.pop(fixture.shard.worker_id)) orelse return error.TestUnexpectedResult;
@@ -711,13 +716,13 @@ test "rx_production_path: P3 typed RX owner-command full retains real packet res
     var stale = envelope;
     stale.target_generation +%= 1;
     const stale_command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = stale,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&stale),
         .descriptor = stale.descriptor,
     } };
     for (0..queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity) |_| {
         try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(stale_command);
     }
-    try context.submitRxValidated(fixture.shard.queue_runtime.?, envelope);
+    try context.submitRxValidated(fixture.shard.queue_runtime.?, &envelope);
 
     try std.testing.expectEqual(@as(usize, 0), try fixture.app_ctx.stack_runtime.drainTypedRx(601, 1));
     try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.rxResidualCount());
@@ -798,7 +803,7 @@ test "rx_production_path: P3 typed RX requeue-full reclaims source PacketBuf exa
     const envelope = (try context.popRxOwned(token)) orelse return error.TestUnexpectedResult;
     try context.releaseRxConsumer(token);
     const command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = envelope,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
         .descriptor = envelope.descriptor,
     } };
     const filler = @import("../dispatch/descriptor_dispatch.zig").PacketDescriptor{ .queue_id = fixture.shard.queue_id, .buffer_id = 0xdead, .offset = 0, .length = 1, .flow_hash = 0, .timestamp_ns = 0 };
@@ -870,13 +875,13 @@ test "rx_production_path: P3 AppRuntimeWorker teardown drains stale RX owner com
     var stale = envelope;
     stale.target_generation +%= 1;
     const stale_command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .envelope = stale,
+        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&stale),
         .descriptor = stale.descriptor,
     } };
     for (0..queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity) |_| {
         try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(stale_command);
     }
-    try context.submitRxValidated(fixture.shard.queue_runtime.?, envelope);
+    try context.submitRxValidated(fixture.shard.queue_runtime.?, &envelope);
 
     // 当属主邮箱已满时，AppRuntime teardown 无法入队其回滚，
     // 因此源账本保留给 QueueOwner 崩溃恢复。
@@ -952,7 +957,7 @@ fn expectSpscBatchFailureConservation(owner_full: bool, exhaust_pool: bool) !voi
         var envelope = stale orelse return error.TestUnexpectedResult;
         envelope.target_generation +%= 1;
         for (0..queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity) |_| {
-            try source.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{ .envelope = envelope, .descriptor = envelope.descriptor } });
+            try source.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope), .descriptor = envelope.descriptor } });
         }
     }
 

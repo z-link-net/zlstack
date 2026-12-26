@@ -329,10 +329,19 @@ pub fn sendBatch(bufs: [][]const u8, current_ctx: *?*RealCtx, ensureLazyInitFn: 
         _ = current_ctx.*.?.tx_bytes.fetchAdd(total_tx_bytes, .monotonic);
         current_ctx.*.?.tx_kick_count += @intCast(count);
         current_ctx.*.?.tx_kick_pending = true;
-        // 自适应 TX kick：小批次 (count<=2，如 H1 11B 响应/H3 小突发) 立即 kick，
-        // 同时 noteTxKick 写入 50us 去重窗口，避免后续 flushTxKick 重复 sendto；
-        // 大批次累积到 threshold 后内联 kick。
-        if (count <= 2 or current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold) {
+        // 自适应 TX kick：threshold 快路径保持即时。§12.67：小批次
+        // count<=2 立即 kick 无去重窗口（实测占 sendto ~21%：H1 每响应
+        // batch=1 一次 syscall，NAPI 运行中为 no-op wake + spinlock）；
+        // 改为同受 txKickIntervalNs 窗口门控，未到期由 flushTxKick 每轮
+        // 兜底（同间隔判据），延迟上界不变、突发 TX 语义保留。
+        const kick_now = current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold or
+            (count <= 2 and blk: {
+                const iv = txKickIntervalNs();
+                if (iv == 0) break :blk true;
+                const now_ns = monotonicNowNs();
+                break :blk now_ns -% current_ctx.*.?.tx_kick_last_ns.load(.monotonic) >= iv;
+            });
+        if (kick_now) {
             noteTxKick(current_ctx.*.?);
             if (current_ctx.*.?.xsk_fd) |fd| {
                 counters.incTxWakeupSendto();
@@ -504,8 +513,15 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
         _ = current_ctx.*.?.tx_bytes.fetchAdd(total_tx_bytes, .monotonic);
         current_ctx.*.?.tx_kick_count += @intCast(count);
         current_ctx.*.?.tx_kick_pending = true;
-        // 自适应 TX kick：见 sendBatch；小批次立即 kick 并由 50us 窗口去重。
-        if (count <= 2 or current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold) {
+        // 自适应 TX kick：见 sendBatch；§12.67 小批次受同一 interval 去重。
+        const kick_now = current_ctx.*.?.tx_kick_count >= current_ctx.*.?.tx_kick_threshold or
+            (count <= 2 and blk: {
+                const iv = txKickIntervalNs();
+                if (iv == 0) break :blk true;
+                const now_ns = monotonicNowNs();
+                break :blk now_ns -% current_ctx.*.?.tx_kick_last_ns.load(.monotonic) >= iv;
+            });
+        if (kick_now) {
             noteTxKick(current_ctx.*.?);
             if (current_ctx.*.?.xsk_fd) |fd| {
                 counters.incTxWakeupSendto();
@@ -527,8 +543,9 @@ pub fn doSendBatchPkt(pkts: []*anyopaque, current_ctx: *?*RealCtx, ensureLazyIni
 // (producer - consumer > 0)，无条件 sendto 通知内核，作为重试机制。
 // use_need_wakeup=true 模式保持原有 tx_kick_pending 节流逻辑。
 
-pub fn flushTxKick(current_ctx: *?*RealCtx) void {
-    const ctx = current_ctx.* orelse return;
+/// 供已解引用 ctx 的调用方（main_poll.poll 入口已 orelse 检查）直接使用：
+/// 省去每轮重新读取 threadlocal `current_ctx` 与 optional 检查。
+pub fn flushTxKickForCtx(ctx: *RealCtx) void {
     const fd = ctx.xsk_fd orelse return;
     const tx_ring = ctx.tx_ring orelse return;
 
@@ -590,6 +607,11 @@ pub fn flushTxKick(current_ctx: *?*RealCtx) void {
             @intFromEnum(eno),
         });
     }
+}
+
+pub fn flushTxKick(current_ctx: *?*RealCtx) void {
+    const ctx = current_ctx.* orelse return;
+    flushTxKickForCtx(ctx);
 }
 
 test "tx_path: txKickDue batches by threshold or interval" {

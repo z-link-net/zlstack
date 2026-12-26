@@ -17,6 +17,7 @@ const AppRuntimeWorker = worker_mod.AppRuntimeWorker;
 const physical_rx_reclaim = @import("physical_rx_reclaim.zig");
 const runtime_tx = @import("../core/runtime_tx.zig");
 const rx_batch_mod = @import("rx_batch.zig");
+const rx_owner_command = @import("rx_owner_command.zig");
 const ingress_router_mod = @import("ingress_router.zig");
 const ingress_parser = @import("ingress_parser.zig");
 const trace = @import("../../observability/trace.zig");
@@ -101,7 +102,7 @@ pub fn consumeRxBudget(budget: usize, count: usize) !usize {
     return budget - count;
 }
 
-pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
+pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
     const n = try ingestBackendRxIntoScratch(self, engine, backend, std.math.maxInt(usize));
     // mpsc_aggregate 路径：ingestBackendRx 会调用 incRxPackets，但本函数被
     // driveManyToMany 直接使用，必须在此补上计数器递增，否则 watchdog 看到的
@@ -217,18 +218,18 @@ pub fn activeIngressRouter(self: *AppRuntimeWorker) ?*ingress_router_mod.Ingress
 
 pub fn expireIngressFlows(self: *AppRuntimeWorker, now_ns: u64) void {
     if (!self.is_io_worker) return;
-    if (now_ns < self.last_flow_expire_ns + @as(u64, self.cfg.ingress_flow_expire_interval_ms) * std.time.ns_per_ms) return;
+    if (now_ns < self.last_flow_expire_ns + @as(u64, self.cfg_hot.ingress_flow_expire_interval_ms) * std.time.ns_per_ms) return;
     self.last_flow_expire_ns = now_ns;
     const router = activeIngressRouter(
         self,
     ) orelse return;
     const expired = router.expireIdle(
         now_ns,
-        @as(u64, self.cfg.ingress_flow_idle_ms) * std.time.ns_per_ms,
-        self.cfg.ingress_flow_expire_budget,
+        @as(u64, self.cfg_hot.ingress_flow_idle_ms) * std.time.ns_per_ms,
+        self.cfg_hot.ingress_flow_expire_budget,
     );
     if (expired > 0) {
-        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, self.cfg.ingress_flow_expire_budget });
+        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, self.cfg_hot.ingress_flow_expire_budget });
     }
 }
 
@@ -338,7 +339,6 @@ pub fn recordIngressPath(self: *AppRuntimeWorker, item: *rx_batch_mod.Item, reje
     // P0-PERF: 批量化到 pc_batch，避免每包 3 次 atomic fetchAdd。
     self.pc_batch.recordIngressPathBatch(
         owner == .queue_owner,
-        owner == .app_runtime,
         rejected,
     );
     item.path_recorded = true;
@@ -584,13 +584,6 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
             }
         }
     }
-    if (flow_key.src_port == 20003 or flow_key.dst_port == 20003 or flow_key.src_port == 20006 or flow_key.dst_port == 20006) {
-        std.log.warn("[PORT_TRACK] submitTypedRxItem port={} target_shard={} is_syn={}", .{
-            if (flow_key.src_port == 8080) flow_key.dst_port else flow_key.src_port,
-            target_shard,
-            isInitialTcpSyn(packet),
-        });
-    }
     const spsc_reservation = if (!direct) blk: {
         break :blk ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
             if (err == error.SpscDisabled) break :blk null;
@@ -628,7 +621,7 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         return .consumed;
     }
 
-    const envelope = source.detachRxLeaseWithHandleAndMetadata(
+    const envelope = source.detachRxLeaseWithHandleAndMetadataInto(
         self.worker_id,
         packet,
         target,
@@ -687,10 +680,7 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
             envelope,
             now_ns,
         ) catch |err| {
-            _ = source.executeRxOwnerCommand(self.worker_id, .{ .abort_and_requeue = .{
-                .envelope = envelope,
-                .descriptor = envelope.descriptor,
-            } }) catch |rollback_err| {
+            _ = source.executeRxOwnerCommand(self.worker_id, rx_owner_command.RxOwnerCommand.abortEnvelope(envelope, envelope.descriptor)) catch |rollback_err| {
                 source.requestRxReclaim(envelope) catch {
                     swallowed.note(.runtime_best_effort);
                 };
@@ -905,7 +895,7 @@ pub fn ingestPacketBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, batch: 
         }
     }
 
-    if (!self.cfg.zero_copy) {
+    if (!self.cfg_hot.zero_copy) {
         var copied: [config.GLOBAL_BATCH_SIZE]*zlink.buffer.PacketBuf = undefined;
         var copied_count: usize = 0;
         for (source_packets) |pkt| {
@@ -989,20 +979,20 @@ pub fn fastPathArpPackets(
     return batch.len();
 }
 
-pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
     var total_count: usize = 0;
-    const cfg = self.cfg;
+    const cfg = self.cfg_hot;
     // 带 EWMA 自适应批处理的 RX 轮询与协议注入。
-    // 每 8 轮才读取跨核 ingress.depth() 并更新 EWMA，其余轮复用缓存预算
+    // 每 16 轮才读取跨核 ingress.depth() 并更新 EWMA，其余轮复用缓存预算
     // （消费者侧 SPSC 索引缓存行弹跳是 ingestBackendRx 最大自采样来源）。
     const adaptive_budget: usize = if (cfg.adaptive_batching) blk: {
         if (self.adaptive_tuner.shouldSampleUpdate()) {
             const q_depth = if (self.queue_runtime) |qr| qr.ingress.depth() else 0;
-            break :blk self.adaptive_tuner.update(self.last_rx_count, q_depth);
+            break :blk self.adaptive_tuner.update(self.drain_hot.last_rx_count, q_depth);
         }
         break :blk self.adaptive_tuner.budget();
     } else cfg.protocol_ingest_budget;
-    self.current_adaptive_budget = adaptive_budget;
+    self.runtime_context.exec_hot.current_adaptive_budget = adaptive_budget;
 
     var ingest_budget: usize = adaptive_budget;
     const poll_budget: usize = if (cfg.adaptive_batching)
@@ -1036,18 +1026,18 @@ pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: 
             self.shard_stage_stats.rx_poll_yields += 1;
         }
     }
-    self.last_rx_count = total_count;
-    self.last_queue_depth = self.adaptive_tuner.cached_depth;
+    self.drain_hot.last_rx_count = total_count;
+    self.drain_hot.last_queue_depth = self.adaptive_tuner.cached_depth;
     return total_count;
 }
 
 pub fn ingestBackendRxIntoScratch(
     self: *AppRuntimeWorker,
     maybe_engine: ?*zlink.Engine,
-    backend: @import("../../backend/trait.zig").BackendOps,
+    backend: *const @import("../../backend/trait.zig").BackendOps,
     max_packets: usize,
 ) !usize {
-    const cfg = self.cfg;
+    const cfg = self.cfg_hot;
     const scratch_cap = self.rx_scratch_slices.len;
     const batch_limit = boundedRxBatchLimit(config.GLOBAL_BATCH_SIZE, cfg.batch_size, scratch_cap, max_packets);
     if (batch_limit == 0) return 0;
