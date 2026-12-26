@@ -100,7 +100,7 @@ worker_idle_sleep_med_us = 1000
 # 三级空闲 (完全无流量) 深度休眠时长 (毫秒, 默认 10ms, 彻底降低空闲 CPU 与功耗)
 worker_idle_sleep_max_ms = 10
 # IO Worker 空闲阻塞检测阈值 (微秒, 默认 1000µs, 0=纯忙轮询)
-io_idle_block_us = 20
+io_idle_block_us = 1000
 
 # ============================================================================
 # 运行时超时/退避/容量调优 (Runtime Timeout/Backoff Tuning)

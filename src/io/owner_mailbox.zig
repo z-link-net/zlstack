@@ -87,7 +87,7 @@ pub fn OwnerMailbox(comptime T: type) type {
                 if (retries < 10) {
                     std.atomic.spinLoopHint();
                 } else {
-                    var ts = std.os.linux.timespec{ .sec = 0, .nsec = 1000 };
+                    var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_us };
                     _ = std.os.linux.nanosleep(&ts, null);
                 }
                 retries += 1;
@@ -164,7 +164,7 @@ pub fn OwnerMailbox(comptime T: type) type {
                 if (retries < 10) {
                     std.atomic.spinLoopHint();
                 } else {
-                    var ts = std.os.linux.timespec{ .sec = 0, .nsec = 1000 };
+                    var ts = std.os.linux.timespec{ .sec = 0, .nsec = std.time.ns_per_us };
                     _ = std.os.linux.nanosleep(&ts, null);
                 }
                 retries += 1;

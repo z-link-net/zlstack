@@ -35,10 +35,13 @@ pub fn enqueueProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolComma
     }
 }
 
+/// 命令等待/完成入队共用的自旋上限（超过后转 futex 睡眠或 sched_yield）。
+const protocol_spin_limit: usize = 2048;
+
 pub fn waitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolCommand) !void {
     var spins: usize = 0;
     while (!command.done.load(.acquire)) : (spins += 1) {
-        if (spins < 2048) {
+        if (spins < protocol_spin_limit) {
             std.atomic.spinLoopHint();
         } else {
             command.waiter_sleeping.store(true, .seq_cst);
@@ -81,7 +84,7 @@ pub fn dispatchCommandCompletion(command: *ProtocolCommand) void {
         var spins: usize = 0;
         while (!queue.push(command)) {
             spins += 1;
-            if (spins < 1024) std.atomic.spinLoopHint() else _ = std.os.linux.sched_yield();
+            if (spins < protocol_spin_limit) std.atomic.spinLoopHint() else _ = std.os.linux.sched_yield();
         }
         return;
     }

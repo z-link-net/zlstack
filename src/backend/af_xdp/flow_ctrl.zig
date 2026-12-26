@@ -40,10 +40,21 @@ pub const FlowCtrlSampler = struct {
         const telemetry = af_xdp.debugQueueTelemetry(queue_id);
 
         const rx_ratio = occRatio(telemetry.rx_ring_occupancy, cfg.af_xdp_rx_entries);
-        const fill_ratio = occRatio(telemetry.fill_ring_occupancy, cfg.af_xdp_fill_entries);
+        // §12.85: Fill Ring occupancy 是用户态空闲接收缓冲数量，健康基线为
+        // fill_entries - rx_entries（HW RX 环从 fill ring 预取 rx_entries 项，
+        // 实测 16384-8192=8192+3）。旧代码直接以 fill_occ/fill_entries 当压力，
+        // 稳态即 >=0.5 → 永久误限流 scale=0.7（TCP rcv_wnd 70%）且
+        // throttle_active 恒 true 使 samplerSample 每轮调用。改为按消耗量
+        // 计算压力：baseline(满) 压力 0，fill ring 耗尽时趋近 1。
+        const fill_usable: f32 = @floatFromInt(if (cfg.af_xdp_fill_entries > cfg.af_xdp_rx_entries)
+            cfg.af_xdp_fill_entries - cfg.af_xdp_rx_entries
+        else
+            1);
+        const fill_healthy = @min(@as(f32, 1.0), @as(f32, @floatFromInt(telemetry.fill_ring_occupancy)) / fill_usable);
+        const fill_pressure = 1.0 - fill_healthy;
         const cq_ratio = occRatio(telemetry.completion_ring_occupancy, cfg.af_xdp_comp_entries);
 
-        const water_level = @max(sampler.shm_ratio, @max(rx_ratio, @max(fill_ratio, cq_ratio)));
+        const water_level = @max(sampler.shm_ratio, @max(rx_ratio, @max(fill_pressure, cq_ratio)));
         const scale = throttle(water_level);
         sampler.inner.global_scale = scale;
         sampler.throttle_active = scale != 1.0;

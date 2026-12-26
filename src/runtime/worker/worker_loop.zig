@@ -178,9 +178,10 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: *const @import("
     // P0-PERF: flow_ctrl 采样、telemetry 和 GC 仅在非空闲时执行；
     // idle_streak >= threshold 时 worker 即将进入休眠，采样/GC 无意义。
     if (self.drain_hot.idle_streak < idle_streak_threshold) {
-        // flow_ctrl 默认关闭；关闭且 scale 已为 1.0 时无需每轮进 samplerSample
-        // 读取多个 config 原子。scale != 1.0（throttle 中或刚被关闭需复位）时
-        // 保持每轮采样以维持原行为；其余每 32 轮兜底检查一次 enabled 状态。
+        // §12.85: flow_ctrl.throttle_active 仅在真实拥塞压力下为 true
+        // （fill ring 按消耗量计算压力，健康基线不再误触发）；稳态
+        // scale == 1.0 时每 32 轮兜底采样一次，避免每轮 config/atomic 读取；
+        // 限流激活或刚关闭需复位 scale 时保持每轮采样以即时恢复。
         if (self.runtime_context.flow_ctrl.throttle_active or (self.completion_poll_tick & 31) == 0) {
             self.runtime_context.flow_ctrl.samplerSample(self.queue_id, now_ns);
         }

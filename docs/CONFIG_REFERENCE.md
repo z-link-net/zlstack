@@ -4,7 +4,7 @@
 > 不要手工编辑；改字段后运行 `python3 scripts/lib/gen_config_reference.py`，
 > `scripts/gate/ci_gate.sh` 会用 `--check` 校验是否过期。
 
-当前共 **235** 个 `Config` 字段。标量和枚举字段可用
+当前共 **248** 个 `Config` 字段。标量和枚举字段可用
 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级：环境变量 > TOML > 默认值）；`dns` 使用 TOML。
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
@@ -16,7 +16,6 @@
 | `debug` | `bool` | `false` | `ZLSTACK_DEBUG` | 启用调试日志与采样。 |
 | `pcap` | `bool` | `false` | `ZLSTACK_PCAP` | 启用 PCAP 抓包（取决于后端）。 |
 | `backend` | `BackendKind` | `if (builtin.is_test) .tap else .af_xdp` | `ZLSTACK_BACKEND` | 使用的网络后端。 |
-| `af_xdp_port` | `?u16` | `null` | `ZLSTACK_AF_XDP_PORT` | AF_XDP 模拟或指定绑定使用的本地端口。 |
 | `diag_path` | `?[]const u8` | `obs_config.DEFAULT_DIAG_PATH` | `ZLSTACK_DIAG_PATH` | 诊断输出文件路径。 |
 | `af_xdp_fail_reason_path` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_FAIL_REASON_PATH` | AF_XDP 启动失败原因落盘路径；null 时回退环境变量/内置默认。 |
 | `fail_fast` | `bool` | `true` | `ZLSTACK_FAIL_FAST` | 启动错误时立即退出。 |
@@ -25,6 +24,7 @@
 | `prometheus_port` | `u16` | `9100` | `ZLSTACK_PROMETHEUS_PORT` | Prometheus HTTP 指标导出器监听端口。 |
 | `zero_copy` | `bool` | `true` | `ZLSTACK_ZERO_COPY` | 在支持时使用零拷贝 RX/TX。 |
 | `typed_rx_zero_copy` | `bool` | `true` | `ZLSTACK_TYPED_RX_ZERO_COPY` | 类型化 RX 零拷贝接管：把物理 QueueOwner 缓冲区直接交给 App 引擎，而不是将载荷复制到其池中。需要基础 零拷贝姿态；此时源提交仅关闭自身账本，由 缓冲区自身的物理回收回调将最终的 pool.free 路由 回 QueueOwner。零拷贝（true）是默认生产姿态。 |
+| `lent_async_tx` | `bool` | `true` | `ZLSTACK_LENT_TX_ASYNC` | Stage1 LENT/拷贝 TX 异步提交（SHM Ring Dataplane V2）：批量命令提交即返回，结果经 App done 队列由 drain 线程批量收割，替代逐批同步命令往返；false 回退既有同步路径。仅 AF_XDP 后端生效，需重启。详见 docs/shm-ring-dataplane-v2-plan.md。 |
 | `tx_zero_copy_mode` | `TxZeroCopyMode` | `.auto` | `ZLSTACK_TX_ZERO_COPY_MODE` | TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。 |
 | `lend_high_watermark` | `u32` | `75` | `ZLSTACK_LEND_HIGH_WATERMARK` | 直接 UMEM 块借出高水位百分比（0..100）。空闲块 >= high 时切换到 zero_copy。 |
 | `lend_low_watermark` | `u32` | `25` | `ZLSTACK_LEND_LOW_WATERMARK` | 直接 UMEM 块借出低水位百分比（0..100）。空闲块 <= low 时切换到复制。 |
@@ -45,9 +45,6 @@
 | `quic_new_conn_placement` | `QuicNewConnPlacement` | `.flow_hash` | `ZLSTACK_QUIC_NEW_CONN_PLACEMENT` | 新建 QUIC 连接（Initial 长头且表 miss）时的分片选择策略（设计 20261106 §4.1.3）。 默认 `.flow_hash` 即完全沿用五元组路由（特性一关闭态）；`.round_robin`/`.least_loaded` 才启用显式 placement，配合出向 SCID 学习（f1d）才能保 same-source 不变量。 |
 | `typed_tx_descriptor` | `bool` | `true` | `ZLSTACK_TYPED_TX_DESCRIPTOR` | 类型化 TX 描述符开关。兼容性 AppTxCopy 仍可用， 直到该开关具备独立的计量与回滚验证。 |
 | `processing_workers` | `u16` | `0` | `ZLSTACK_PROCESSING_WORKERS` | 处理工作线程总数（第 2 层），0 表示自动。 |
-| `adaptive_low_load_qps` | `u32` | `10000` | `ZLSTACK_ADAPTIVE_LOW_LOAD_QPS` | 自适应阈值：低负载 QPS（低于此值直接处理）。 |
-| `adaptive_high_load_qps` | `u32` | `50000` | `ZLSTACK_ADAPTIVE_HIGH_LOAD_QPS` | 自适应阈值：高负载 QPS（高于此值启用分发）。 |
-| `adaptive_sample_interval_ms` | `u32` | `100` | `ZLSTACK_ADAPTIVE_SAMPLE_INTERVAL_MS` | 自适应采样间隔（毫秒）。 |
 | `pressure_aware_rebalance` | `bool` | `false` | `ZLSTACK_PRESSURE_AWARE_REBALANCE` | 显式启用新流的压力感知放置。即使启用， 能力/健康门禁仍然强制生效。 已有流永不迁移。 |
 | `pressure_aware_production_enable` | `bool` | `false` | `ZLSTACK_PRESSURE_AWARE_PRODUCTION_ENABLE` | 压力感知放置的显式生产开关。这是一个 独立开关，避免生产环境仅凭实验性再平衡开关 被误开启。 |
 | `pressure_aware_health_window_ms` | `u32` | `1000` | `ZLSTACK_PRESSURE_AWARE_HEALTH_WINDOW_MS` | 新流放置启用前，运行时必须在该时间窗内保持健康。 零值非法，按 fail-closed 处理。 |
@@ -71,7 +68,6 @@
 | `explicit_iface_mac` | `bool` | `false` | `ZLSTACK_EXPLICIT_IFACE_MAC` |  |
 | `explicit_iface_mtu` | `bool` | `false` | `ZLSTACK_EXPLICIT_IFACE_MTU` |  |
 | `explicit_iface_gateway` | `bool` | `false` | `ZLSTACK_EXPLICIT_IFACE_GATEWAY` |  |
-| `explicit_iface_ipv6` | `bool` | `false` | `ZLSTACK_EXPLICIT_IFACE_IPV6` |  |
 | `ooo_mode` | `@import("zlink").config.OooMode` | `.list` | `ZLSTACK_OOO_MODE` | zlink 引擎中的乱序报文处理模式。 |
 | `af_xdp_iface` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_IFACE` | AF_XDP：网络接口名。 |
 | `af_xdp_queue` | `u32` | `0` | `ZLSTACK_AF_XDP_QUEUE` | AF_XDP：硬件队列 ID。 |
@@ -88,17 +84,13 @@
 | `af_xdp_use_need_wakeup` | `bool` | `false` | `ZLSTACK_AF_XDP_USE_NEED_WAKEUP` |  |
 | `af_xdp_tx_kick_threshold` | `u32` | `32` | `ZLSTACK_AF_XDP_TX_KICK_THRESHOLD` | AF_XDP：TX 触发批量阈值（默认 32）。 |
 | `af_xdp_fake_xsk` | `bool` | `false` | `ZLSTACK_AF_XDP_FAKE_XSK` |  |
-| `af_xdp_try_xsk` | `bool` | `false` | `ZLSTACK_AF_XDP_TRY_XSK` |  |
-| `af_xdp_bind_try` | `bool` | `false` | `ZLSTACK_AF_XDP_BIND_TRY` |  |
 | `af_xdp_pin_cores` | `bool` | `true` | `ZLSTACK_AF_XDP_PIN_CORES` |  |
-| `af_xdp_poll_fd` | `bool` | `true` | `ZLSTACK_AF_XDP_POLL_FD` |  |
 | `af_xdp_xskmap_pin` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_XSKMAP_PIN` | AF_XDP：在 BPF 文件系统中固定 XSKMAP 的路径。 |
 | `af_xdp_portsmap_pin` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_PORTSMAP_PIN` | AF_XDP：在 BPF 文件系统中固定 ports map 的路径。 |
 | `af_xdp_port_owners_pin` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_PORT_OWNERS_PIN` | AF_XDP：在 BPF 文件系统中固定 owner-state map 的路径。 |
 | `af_xdp_config_pin` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_CONFIG_PIN` | AF_XDP：在 BPF 文件系统中固定运行时 xdp_config map 的路径。 |
 | `enable_af_xdp` | `bool` | `true` | `ZLSTACK_ENABLE_AF_XDP` | AF_XDP：启用 AF_XDP 逻辑（总开关）。 |
 | `af_xdp_software_rss` | `bool` | `true` | `ZLSTACK_AF_XDP_SOFTWARE_RSS` |  |
-| `af_xdp_mode` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_MODE` | AF_XDP：加载器模式（"plugin" 或 "standalone"）。 |
 | `af_xdp_zc_policy` | `ZcPolicy` | `.prefer` | `ZLSTACK_AF_XDP_ZC_POLICY` | AF_XDP 零拷贝策略：require、prefer、allow_copy。 - require：必须使用 XDP_ZEROCOPY 绑定。若内核返回 EBUSY/EOPNOTSUPP，拒绝回退到 XDP_COPY 并以 fail-closed 退出。 - prefer：优先尝试 XDP_ZEROCOPY，不支持/繁忙时回退到 XDP_COPY（记录警告日志）。 - allow_copy：直接绑定或允许回退到 XDP_COPY。 |
 | `dpdk_port` | `[]const u8` | `"eth0"` | `ZLSTACK_DPDK_PORT` | DPDK：网络端口名。 |
 | `dpdk_interface` | `?[]const u8` | `null` | `ZLSTACK_DPDK_INTERFACE` | DPDK 网卡；null 表示由网络探测确定。 |
@@ -155,8 +147,10 @@
 | `stale_runtime_timeout_ms` | `u32` | `5000` | `ZLSTACK_STALE_RUNTIME_TIMEOUT_MS` | stale runtime 心跳窗口（毫秒）。 |
 | `heap_trim_interval_ms` | `u32` | `15000` | `ZLSTACK_HEAP_TRIM_INTERVAL_MS` | 采样器触发的堆内存修剪间隔（毫秒）。 |
 | `io_idle_deep_block_ms` | `u32` | `5000` | `ZLSTACK_IO_IDLE_DEEP_BLOCK_MS` | IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。 |
-| `io_idle_poll_timeout_s` | `u32` | `1` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_S` | IO worker 常规空闲阻塞 poll 超时（秒）。 |
-| `io_idle_deep_poll_timeout_s` | `u32` | `5` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_S` | IO worker 深空闲阻塞 poll 超时（秒），同时作为非 AF_XDP 后端的超时上限。 |
+| `io_idle_poll_timeout_s` | `u32` | `1` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_S` | IO worker 常规空闲阻塞 poll 超时（历史命名为 `_s`，实际按毫秒传给 poll）。 |
+| `io_idle_deep_poll_timeout_s` | `u32` | `5` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_S` | IO worker 深空闲阻塞 poll 超时（毫秒语义），同时作为非 AF_XDP 后端的超时上限。 |
+| `io_idle_poll_timeout_us` | `u32` | `250` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_US` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）。内核 zero-copy 下 `poll(xsk_fd)` 不按包唤醒，µs 档把首包唤醒延迟从 1ms 压到 250µs；被毫秒档钳制（只提前不推迟）；`0`=禁用回退毫秒档。 |
+| `io_idle_deep_poll_timeout_us` | `u32` | `0` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_US` | AF_XDP 深空闲阻塞 poll 的 ppoll µs 超时；`0`=沿用 5ms 深档（默认禁用：深空闲下 µs 级唤醒仍要跑完整 poll 簿记，实测空闲 IO worker 8–19% CPU/线程）。 |
 | `io_cleanup_interval_ms` | `u32` | `100` | `ZLSTACK_IO_CLEANUP_INTERVAL_MS` | IO worker 已关闭连接清理间隔（毫秒）。 |
 | `processing_cleanup_interval_ms` | `u32` | `5` | `ZLSTACK_PROCESSING_CLEANUP_INTERVAL_MS` | processing worker 已关闭连接清理间隔（毫秒）。 |
 | `processing_idle_sleep_us` | `u32` | `1000` | `ZLSTACK_PROCESSING_IDLE_SLEEP_US` | processing worker 每轮空闲休眠时长（微秒）。 |
@@ -239,11 +233,33 @@
 | `ipv6_reassembly_timeout_ms` | `u64` | `30000` | `ZLSTACK_IPV6_REASSEMBLY_TIMEOUT_MS` |  |
 | `tcp_syn_cookie_slot_sec` | `u64` | `64` | `ZLSTACK_TCP_SYN_COOKIE_SLOT_SEC` |  |
 | `tcp_syn_cookie_accepted_slots` | `u32` | `2` | `ZLSTACK_TCP_SYN_COOKIE_ACCEPTED_SLOTS` |  |
+| `dos_max_syn_per_sec` | `u32` | `200_000` | `ZLSTACK_DOS_MAX_SYN_PER_SEC` |  |
+| `dos_max_udp_per_sec` | `u32` | `100_000` | `ZLSTACK_DOS_MAX_UDP_PER_SEC` |  |
+| `dos_max_icmp_per_sec` | `u32` | `10_000` | `ZLSTACK_DOS_MAX_ICMP_PER_SEC` |  |
+| `dos_max_half_open_connections` | `u32` | `1024` | `ZLSTACK_DOS_MAX_HALF_OPEN_CONNECTIONS` |  |
+| `dos_max_connections_per_ip` | `u32` | `100` | `ZLSTACK_DOS_MAX_CONNECTIONS_PER_IP` |  |
+| `dos_enable_syn_cookie` | `bool` | `true` | `ZLSTACK_DOS_ENABLE_SYN_COOKIE` |  |
+| `dos_enable_udp_limit` | `bool` | `true` | `ZLSTACK_DOS_ENABLE_UDP_LIMIT` |  |
+| `dos_enable_icmp_limit` | `bool` | `true` | `ZLSTACK_DOS_ENABLE_ICMP_LIMIT` |  |
 | `queues` | `?[]const QueueConfig` | `null` | `ZLSTACK_QUEUES` |  |
 | `apps` | `?[]const AppConfig` | `null` | `ZLSTACK_APPS` |  |
 | `frozen` | `std.atomic.Value(bool)` | `.init(false)` | `ZLSTACK_FROZEN` | 冻结标志：init 完成后置为 true，之后禁止修改热路径字段 管理 API 可通过 runtimeMutable() 写入允许运行时变更的字段 |
 | `rt_max_tcp_conn` | `std.atomic.Value(u32)` | `.init(16384)` | `ZLSTACK_RT_MAX_TCP_CONN` | 运行时可变字段：通过原子操作访问，避免与 worker 热路径读竞态 这些字段不在 worker 热路径中直接读取（仅在 init 阶段拷贝到 worker 本地配置） |
 | `rt_tcp_msl_ms` | `std.atomic.Value(u32)` | `.init(100)` | `ZLSTACK_RT_TCP_MSL_MS` |  |
+| `rt_stats_sample_interval_ms` | `std.atomic.Value(u32)` | `.init(1000)` | `ZLSTACK_RT_STATS_SAMPLE_INTERVAL_MS` |  |
+| `rt_stats_idle_sleep_us` | `std.atomic.Value(u32)` | `.init(10000)` | `ZLSTACK_RT_STATS_IDLE_SLEEP_US` |  |
+| `rt_heap_trim_interval_ms` | `std.atomic.Value(u32)` | `.init(15000)` | `ZLSTACK_RT_HEAP_TRIM_INTERVAL_MS` |  |
+| `rt_flow_ctrl_enabled` | `std.atomic.Value(u8)` | `.init(1)` | `ZLSTACK_RT_FLOW_CTRL_ENABLED` |  |
+| `rt_flow_ctrl_sample_interval_ms` | `std.atomic.Value(u32)` | `.init(10)` | `ZLSTACK_RT_FLOW_CTRL_SAMPLE_INTERVAL_MS` |  |
+| `rt_reclaim_gc_budget` | `std.atomic.Value(u32)` | `.init(512)` | `ZLSTACK_RT_RECLAIM_GC_BUDGET` |  |
+| `rt_reclaim_gc_scan_limit` | `std.atomic.Value(u32)` | `.init(4096)` | `ZLSTACK_RT_RECLAIM_GC_SCAN_LIMIT` |  |
+| `rt_reclaim_terminal_timeout_ms` | `std.atomic.Value(u32)` | `.init(1000)` | `ZLSTACK_RT_RECLAIM_TERMINAL_TIMEOUT_MS` |  |
+| `rt_reclaim_closed_force_timeout_ms` | `std.atomic.Value(u32)` | `.init(2000)` | `ZLSTACK_RT_RECLAIM_CLOSED_FORCE_TIMEOUT_MS` |  |
+| `rt_time_wait_reclaim_timeout_ms` | `std.atomic.Value(u32)` | `.init(1000)` | `ZLSTACK_RT_TIME_WAIT_RECLAIM_TIMEOUT_MS` |  |
+| `rt_ingress_pressure_idle_ms` | `std.atomic.Value(u32)` | `.init(10000)` | `ZLSTACK_RT_INGRESS_PRESSURE_IDLE_MS` |  |
+| `rt_ingress_pressure_expire_budget` | `std.atomic.Value(u32)` | `.init(128)` | `ZLSTACK_RT_INGRESS_PRESSURE_EXPIRE_BUDGET` |  |
+| `rt_cid_route_idle_ms` | `std.atomic.Value(u32)` | `.init(10000)` | `ZLSTACK_RT_CID_ROUTE_IDLE_MS` |  |
+| `rt_cid_route_expire_budget` | `std.atomic.Value(u32)` | `.init(128)` | `ZLSTACK_RT_CID_ROUTE_EXPIRE_BUDGET` |  |
 
 ### 运行时诊断
 

@@ -233,7 +233,8 @@ pub fn shutdownLentAsync(app: *App) void {
     const la = app.lent_async orelse return;
     la.closing.store(true, .release);
     const util = @import("../../runtime/core/runtime_tx.zig");
-    const deadline = util.monotonicNowNs() + 100 * std.time.ns_per_ms;
+    // allow-hardcoded: 应用销毁收口等待上限 100ms（未做配置项，仅 teardown 冷路径）。
+    const deadline = util.monotonicNowNs() + std.time.ns_per_s / 10;
     while (la.pending != 0 and util.monotonicNowNs() < deadline) {
         if (!reapAppAsyncCompletions(app)) _ = std.os.linux.sched_yield();
     }

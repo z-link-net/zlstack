@@ -74,50 +74,49 @@ fn doSysPollNs(pfds: []std.posix.pollfd, timeout_ns: u64) usize {
     );
 }
 
-/// STAGE3 共享的 RX 静默连续轮计数：yield 退避、NAPI 快速路径与节流统一
-/// 使用同一活跃度信号（单轮 ring 空不代表静默——包被即时消费）。
-threadlocal var rx_quiet_streak: u32 = 0;
-
-/// 阻塞 poll 时的附加监听 fd（跨 shard TX dispatch ready_efd）。
-/// 由 waitOn（IO worker 空闲退避）在调用 driveCompletions 前设置。
-/// threadlocal：每个 IO worker 线程各自持有，无需跨线程同步。
-pub threadlocal var blocking_extra_fd: i32 = -1;
+/// IO worker 线程局部轮询状态（原 5 个分散 threadlocal 合并为单实例，守顶层变量棘轮）。
+/// 每个 IO worker 线程各自持有，无需跨线程同步。
+const PollTls = struct {
+    /// STAGE3 共享的 RX 静默连续轮计数：yield 退避、NAPI 快速路径与节流统一
+    /// 使用同一活跃度信号（单轮 ring 空不代表静默——包被即时消费）。
+    rx_quiet_streak: u32 = 0,
+    /// 阻塞 poll 时的附加监听 fd（跨 shard TX dispatch ready_efd）。
+    /// 由 waitOn（IO worker 空闲退避）在调用 driveCompletions 前设置。
+    blocking_extra_fd: i32 = -1,
+    /// 阻塞 poll 时的 app TX eventfd 直连监听。
+    /// 消灭 app→UDS worker→noteAppTxReady→wakeSleepingShard→ready_efd 的多跳
+    /// 唤醒链：IO worker 直接 poll app 的 tx_efd，eventfd write 后立即返回。
+    blocking_tx_efd: i32 = -1,
+    /// 标记本次 poll 是否因 tx_efd 触发（供调用方设置 tx_work_pending）。
+    blocking_tx_efd_fired: bool = false,
+    /// 睡眠态阻塞 poll 的 µs 粒度超时（0=回退 poll() 毫秒超时）。
+    /// 实测（ixgbe zero-copy 内核路径）：包进入 RX ring 时 poll(xsk_fd) 几乎
+    /// 不早返回，睡眠唤醒实际靠超时——1ms/5ms 超时直接给低中载首包加
+    /// ~0.5-5ms 延迟（strace 实证 c1 场景 poll 大量 =0 Timeout）。waitOn 按
+    /// io_idle_(deep_)poll_timeout_us 分档下发，用 ppoll 把唤醒延迟压到 µs 级；
+    /// eventfd/ready_efd 事件唤醒不受影响，timeout 上限仍被毫秒档钳制。
+    blocking_poll_timeout_ns: u64 = 0,
+};
+threadlocal var poll_tls: PollTls = .{};
 
 pub fn setBlockingExtraFd(fd: i32) void {
-    blocking_extra_fd = fd;
+    poll_tls.blocking_extra_fd = fd;
 }
 
-/// 阻塞 poll 时的 app TX eventfd 直连监听。
-/// 消灭 app→UDS worker→noteAppTxReady→wakeSleepingShard→ready_efd 的多跳
-/// 唤醒链：IO worker 直接 poll app 的 tx_efd，eventfd write 后立即返回。
-/// threadlocal：与 blocking_extra_fd 同生命周期。
-pub threadlocal var blocking_tx_efd: i32 = -1;
-/// 标记本次 poll 是否因 tx_efd 触发（供调用方设置 tx_work_pending）。
-threadlocal var blocking_tx_efd_fired: bool = false;
-
 pub fn setBlockingTxEfd(fd: i32) void {
-    blocking_tx_efd = fd;
+    poll_tls.blocking_tx_efd = fd;
 }
 
 /// 读取并清除 tx_efd 触发标记。返回 true 表示本次阻塞 poll 因 app
 /// TX eventfd 写入而唤醒，调用方应设置 tx_work_pending。
 pub fn consumeBlockingTxEfdFired() bool {
-    const fired = blocking_tx_efd_fired;
-    blocking_tx_efd_fired = false;
+    const fired = poll_tls.blocking_tx_efd_fired;
+    poll_tls.blocking_tx_efd_fired = false;
     return fired;
 }
 
-/// 睡眠态阻塞 poll 的 µs 粒度超时（0=回退 poll() 毫秒超时）。
-/// 实测（ixgbe zero-copy 内核路径）：包进入 RX ring 时 poll(xsk_fd) 几乎
-/// 不早返回，睡眠唤醒实际靠超时——1ms/5ms 超时直接给低中载首包加
-/// ~0.5-5ms 延迟（strace 实证 c1 场景 poll 大量 =0 Timeout）。waitOn 按
-/// io_idle_(deep_)poll_timeout_us 分档下发，用 ppoll 把唤醒延迟压到 µs 级；
-/// eventfd/ready_efd 事件唤醒不受影响，timeout 上限仍被毫秒档钳制。
-/// threadlocal：与 blocking_extra_fd 同生命周期。
-pub threadlocal var blocking_poll_timeout_ns: u64 = 0;
-
 pub fn setBlockingPollTimeoutNs(ns: u64) void {
-    blocking_poll_timeout_ns = ns;
+    poll_tls.blocking_poll_timeout_ns = ns;
 }
 
 /// 排空 eventfd 计数，避免计数器残留导致下次 poll 立即返回（忙轮询）。
@@ -189,9 +188,9 @@ inline fn rxHasData(ctx: *const types_mod.RealCtx) bool {
 noinline fn blockingWaitForRx(ctx: *types_mod.RealCtx, timeout_ms: i32) bool {
     if (rxHasData(ctx)) return true;
     const fd = ctx.xsk_fd orelse return false;
-    const extra_fd = blocking_extra_fd;
-    const tx_fd = blocking_tx_efd;
-    blocking_tx_efd_fired = false;
+    const extra_fd = poll_tls.blocking_extra_fd;
+    const tx_fd = poll_tls.blocking_tx_efd;
+    poll_tls.blocking_tx_efd_fired = false;
     var pfds: [3]std.posix.pollfd = undefined;
     var nfds: usize = 1;
     pfds[0] = .{
@@ -219,8 +218,8 @@ noinline fn blockingWaitForRx(ctx: *types_mod.RealCtx, timeout_ms: i32) bool {
         };
         nfds += 1;
     }
-    const prc = if (blocking_poll_timeout_ns > 0)
-        doSysPollNs(pfds[0..nfds], blocking_poll_timeout_ns)
+    const prc = if (poll_tls.blocking_poll_timeout_ns > 0)
+        doSysPollNs(pfds[0..nfds], poll_tls.blocking_poll_timeout_ns)
     else
         doSysPollMulti(pfds[0..nfds], timeout_ms);
     if (prc > 0) counters.incPollWake();
@@ -231,7 +230,7 @@ noinline fn blockingWaitForRx(ctx: *types_mod.RealCtx, timeout_ms: i32) bool {
     // app tx_efd 直连唤醒：排空计数并标记，调用方据此设置 tx_work_pending。
     if (tx_fd != -1 and (pfds[tx_idx].revents & std.posix.POLL.IN) != 0) {
         drainBlockingEfd(tx_fd);
-        blocking_tx_efd_fired = true;
+        poll_tls.blocking_tx_efd_fired = true;
         return true;
     }
     return rxHasData(ctx);
@@ -299,10 +298,10 @@ noinline fn logDebugStats(ctx: *types_mod.RealCtx) void {
             const tx_completion_ts = pc.tx_completion_ts.load(.monotonic);
             // 当前 completion lag = now - last_submit_ts（仅当有在途描述符时有意义）
             const comp_lag_us: u64 = if (tx_desc_busy_global > 0 and tx_submit_ts > 0)
-                (if (tx_completion_ts > tx_submit_ts) (tx_completion_ts - tx_submit_ts) / 1000 else 0)
+                (if (tx_completion_ts > tx_submit_ts) (tx_completion_ts - tx_submit_ts) / std.time.ns_per_us else 0)
             else
                 0;
-            const comp_max_us = tx_completion_max_ns / 1000;
+            const comp_max_us = tx_completion_max_ns / std.time.ns_per_us;
 
             const fill_reserve_peak = ctx.fill_reserve_peak.load(.monotonic);
             std.log.warn("XDP_DIAG|q={}|rx_drop={}|rx_invalid={}|tx_invalid_kern={}|rx_ring_full={}|fill_empty={}|fill_lvl={}|reserve_peak={}|rx_occ={}|tx_occ={}|cq_occ={}|tx_enqueue={}|tx_alloc={}|tx_submit={}|cq_completion={}|tx_region_used={}|tx_region_total={}|tx_region_peak={}|tx_comp_lag_us={}|tx_comp_max_us={}|tx_free={}|tx_invalid_usr={}|tx_ring_full={}", .{
@@ -399,7 +398,7 @@ noinline fn maybeTimeThrottledKick(ctx: *types_mod.RealCtx) void {
 noinline fn idlePeriodicWakeup(ctx: *types_mod.RealCtx) void {
     const now_ns = monotonicNowNs();
     if (now_ns == 0) return;
-    const now_us: u64 = now_ns / 1000;
+    const now_us: u64 = now_ns / std.time.ns_per_us;
     const last_wake = ctx.last_idle_wakeup_us.load(.monotonic);
     if (now_us -% last_wake < 100_000) return;
     _ = ctx.last_idle_wakeup_us.store(now_us, .monotonic);
@@ -478,9 +477,9 @@ pub fn poll(timeout_ms: i32) !usize {
         const r_prod = @atomicLoad(u32, rx.producer, .acquire);
         rx_nonempty = r_prod -% r_cons != 0;
         if (rx_nonempty) {
-            rx_quiet_streak = 0;
+            poll_tls.rx_quiet_streak = 0;
         } else {
-            rx_quiet_streak +%= 1;
+            poll_tls.rx_quiet_streak +%= 1;
         }
     }
     // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
@@ -491,7 +490,7 @@ pub fn poll(timeout_ms: i32) !usize {
     // syscall+schedule+re-account）。静默间隔收紧为 256 轮（8x 降频），
     // active 1024 保留；softirq/NAPI 仍有 IRQ 返回路径、1ms 下界 kick 与
     // tick64 fill 救活兜底，出让周期上界 ~0.2ms。
-    if ((poll_fd_calls & 0xff) == 0 and (rx_quiet_streak >= 64 or (poll_fd_calls & 0x3ff) == 0)) {
+    if ((poll_fd_calls & 0xff) == 0 and (poll_tls.rx_quiet_streak >= 64 or (poll_fd_calls & 0x3ff) == 0)) {
         _ = std.os.linux.sched_yield();
     }
     // §12.69: 移除 tick64 条件 NAPI 救活 kick。§12.67 的 streak>=64 门控仍

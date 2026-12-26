@@ -43,9 +43,19 @@ comptime {
         @compileError("ShardScheduleHot fields must share one cache line");
 }
 
+/// 每 shard TX drain 采样节拍（原 tx_drain.zig 顶层 threadlocal）。
+/// 仅对应 shard 的 owner 线程读写，无需原子；按 64B 隔离避免多 shard false sharing。
+pub const DrainTick = struct {
+    value: u32 = 0,
+    _pad: [60]u8 = undefined,
+};
+
 pub const ScheduleState = struct {
     /// 每 shard 热调度标志（独立 64B 行，请通过单行一次性读取）。
     hot: [MAX_SHARDS]ShardScheduleHot align(64) = [_]ShardScheduleHot{.{}} ** MAX_SHARDS,
+
+    /// 每 shard TX drain 采样节拍（force_scan / poll_pending / 采样门控共用）。
+    drain_tick: [MAX_SHARDS]DrainTick align(64) = [_]DrainTick{.{}} ** MAX_SHARDS,
 
     /// 各 shard 的 IO worker 是否正阻塞在 poll 中（空闲退避）。
     /// 由 waitOn 在进入阻塞 poll 前设置、返回后清除。

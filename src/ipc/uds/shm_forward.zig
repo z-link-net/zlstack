@@ -677,18 +677,16 @@ pub fn replayPendingForConn(session: ?*session_mod.SessionTable, conn_id: u64) v
     state.signalRetryWork();
 }
 
-var shm_budget_cache = std.atomic.Value(usize).init(0);
-
 /// SHM 单轮转发预算：默认 512，可用 ZLSTACK_SHM_FWD_BUDGET 覆盖（进程启动后首次读取）。
 fn shmForwardBudget() usize {
-    const cached = shm_budget_cache.load(.monotonic);
+    const cached = state.shared.shm_fwd_budget.load(.monotonic);
     if (cached != 0) return cached;
     var budget: usize = 512;
     if (std.c.getenv("ZLSTACK_SHM_FWD_BUDGET")) |raw| {
         budget = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch 512;
         if (budget == 0) budget = 512;
     }
-    shm_budget_cache.store(budget, .monotonic);
+    state.shared.shm_fwd_budget.store(budget, .monotonic);
     return budget;
 }
 
@@ -913,11 +911,11 @@ test "shm_forward: drainTxTraffic drains only apps assigned to the shard" {
     const saved_adaptive = state.shared.g_adaptive_poll_wake.swap(true, .acq_rel);
     defer state.shared.g_adaptive_poll_wake.store(saved_adaptive, .release);
     app.worker_count = 2;
-    _ = pool.header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_WORKER_SLEEPING_MASK, .seq_cst);
+    for (&pool.header.app_sleep_slots) |*slot| slot.sleeping.store(0, .seq_cst);
     try std.testing.expect(state.appIsAwakeForShard(&app, 0));
-    const worker_bit_0 = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(0).?;
-    _ = pool.header.flags.fetchOr(worker_bit_0, .seq_cst);
+    zabi.shm_pool.appSleepSlot(pool.header, 0).sleeping.store(1, .seq_cst);
     try std.testing.expect(!state.appIsAwakeForShard(&app, 0));
+    try std.testing.expect(!state.appIsAwake(&app));
     try std.testing.expect(state.appIsAwakeForShard(&app, 1));
     try std.testing.expect(!state.appIsAwakeForShard(&app, 2));
 

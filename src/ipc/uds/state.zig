@@ -55,6 +55,8 @@ pub const UdsState = struct {
     worker_app_slots: [UDS_WORKER_COUNT][MAX_UDS_WORKER_APPS]?*App = [_][MAX_UDS_WORKER_APPS]?*App{[_]?*App{null} ** MAX_UDS_WORKER_APPS} ** UDS_WORKER_COUNT,
     worker_app_slot_locks: [UDS_WORKER_COUNT]app_mod.Mutex = [_]app_mod.Mutex{.{}} ** UDS_WORKER_COUNT,
     g_adaptive_poll_wake: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// SHM 单轮转发预算缓存（ZLSTACK_SHM_FWD_BUDGET 首次解析后固化，0=未解析）。
+    shm_fwd_budget: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 /// UDS 全局状态唯一实例（原 11 个模块级变量收敛为单一结构体）。
@@ -726,16 +728,16 @@ pub fn initAdaptivePollWake() void {
     }
 }
 
-/// need_wakeup 判定（P1-PERF 2026-09-08 (Task4)）。
-/// 每个 app worker 进入 epoll_wait 睡眠前会 fetchAdd(app_sleeping_count)，
-/// 醒来后 fetchSub；daemon 在此读 acquire barrier。计数为 0 表示全部
-/// worker 都在忙轮询（未睡眠），其 epoll/drainRxRing 会自行消费已 commit
-/// 的 desc，投递路径可跳过 write(eventfd) 内核调用。
-/// 多 worker 共享 pool 时计数语义保证：只要有任意 worker 睡眠（计数>0），
-/// 严格写 eventfd 唤醒，绝不遗漏。
+/// need_wakeup 判定（P1-PERF 2026-09-08 (Task4)，v7 改为独立睡眠槽）。
+/// 每个 app worker 在睡眠/唤醒边沿只 store 自身独占 cacheline 槽位；
+/// daemon 在此按 worker 读对应槽位。全部槽位为 0 表示全部 worker 都在
+/// 忙轮询（未睡眠），其 epoll/drainRxRing 会自行消费已 commit 的 desc，
+/// 投递路径可跳过 write(eventfd) 内核调用。
+/// 多 worker 共享 pool 时 per-worker 槽位语义保证：只要目标 worker（或全局
+/// 兼容槽）睡眠，就严格写对应 eventfd 唤醒，绝不遗漏。
 pub fn appIsAwake(app: *App) bool {
     if (!shared.g_adaptive_poll_wake.load(.acquire)) return false;
-    return app.shm_pool.header.app_sleeping_count.load(.acquire) == 0;
+    return !zabi.shm_pool.appSleepingAny(app.shm_pool.header, app.worker_count);
 }
 
 pub fn appIsAwakeForShard(app: *App, shard_idx: usize) bool {
@@ -750,13 +752,13 @@ pub fn appIsAwakeForShard(app: *App, shard_idx: usize) bool {
     }
     // Stage3-①: 与 App.rxEfdForShard 共用同一映射，禁止漂移。
     const target_worker = App.workerRxTargetIndex(shard_count, worker_count, shard_idx);
-    const bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(target_worker) orelse return appIsAwake(app);
-    return (header.flags.load(.seq_cst) & bit) == 0;
+    if (target_worker >= zabi.shm_pool.MAX_SLEEP_WORK_SLOTS) return appIsAwake(app);
+    return !zabi.shm_pool.appSleepingFor(header, target_worker);
 }
 
 pub fn appDeliveryAwake(app: *App, shard_idx: usize, rx_efd: i32) bool {
     // Stage3-①: 共享 rx_efd 或本 shard 归属 worker 的 per-worker efd 均按
-    // per-worker 睡眠位判定（映射公式一致），per-conn legacy fd 沿用全局计数。
+    // per-worker 睡眠槽判定（映射公式一致），per-conn legacy fd 沿用全局判定。
     if (app.rx_efd >= 0 and (rx_efd == app.rx_efd or rx_efd == app.rxEfdForShard(shard_idx))) return appIsAwakeForShard(app, shard_idx);
     return appIsAwake(app);
 }

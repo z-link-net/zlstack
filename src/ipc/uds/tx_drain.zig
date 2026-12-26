@@ -914,7 +914,12 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
         }
     }
     if (!ring_has_pending) {
-        _ = header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+        // §12.86 (T3.1): 先 load 检查 APP_TX_PENDING，已清零时跳过跨进程
+        // header.flags 的 seq_cst locked fetchAnd RMW（每轮 flush 一次，多数
+        // 轮标志已为 0；app 若在 load 后置位则由下方 index 复查/下轮保留）。
+        if ((header.flags.load(.seq_cst) & zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING) != 0) {
+            _ = header.flags.fetchAnd(~zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
+        }
         if (header.tx_read_index.load(.acquire) != header.tx_write_index.load(.acquire)) {
             _ = header.flags.fetchOr(zabi.shm_pool.ShmWakeFlags.APP_TX_PENDING, .seq_cst);
             state.setAppTxScheduled(app, true);
@@ -995,15 +1000,14 @@ test "tx_drain: TX work published during a drain remains pending for the next sc
     try std.testing.expect(takeTxWork(&work_flag, true));
 }
 
-threadlocal var drain_tx_tick: u32 = 0;
-
 /// 内联快路径：无本 shard TX 工作/ARP 到期时直接返回 false，避免每次空轮
 /// 承担 drainTxTrafficSlow 的大栈帧（[MAX_DRAIN_APPS]*App）与寄存器保存序言。
 pub inline fn drainTxTraffic(shard_idx: u16, cfg: *const config.Config) bool {
     if (shard_idx >= state.MAX_SHARDS) return false;
     const work_flag = &sched.flags.hot[shard_idx].tx_work_pending;
-    drain_tx_tick +%= 1;
-    const tick = drain_tx_tick;
+    const tick_slot = &sched.flags.drain_tick[shard_idx].value;
+    tick_slot.* +%= 1;
+    const tick = tick_slot.*;
     const force_scan = (tick & 32767) == 0;
     const deadline = sched.flags.hot[shard_idx].udp_arp_retry_deadline.load(.acquire);
     const now_ns = if (deadline != std.math.maxInt(u64)) @import("../../runtime/core/runtime_tx.zig").monotonicNowNs() else 0;

@@ -6,6 +6,7 @@ const stats_mod = @import("stats.zig");
 const os_compat = @import("../common/os_compat.zig");
 const lock_metrics = @import("../runtime/core/protocol_lock_metrics.zig");
 const swallowed = @import("../common/swallowed.zig");
+const tx_extra_mod = @import("mgmt_writer_tx_extra.zig");
 const lend_queue_mod = @import("../backend/af_xdp/lend_queue.zig");
 const mgmt_writer_prometheus_mod = @import("mgmt_writer_prometheus.zig");
 const state_obs = @import("../ipc/uds/state_observability.zig");
@@ -387,14 +388,6 @@ fn lendSnapshot() ?LendSnapshot {
     return if (have) snap else null;
 }
 
-/// 统计 FLAG_LENT 描述符处理结果。`ok` 表示描述符
-/// 被发送路径接受（包括复制回退或排队后缀
-/// 重试）；不表示报文已到达 NIC 或在 CQ 上完成。
-const LentTxDispatchCounters = struct {
-    ok: u64,
-    failed: u64,
-};
-
 /// 由物理 QueueOwner 拥有的运行期生命周期计数器。drained 与
 /// bytes 仅在借出的 UMEM PacketBuf 进入引擎 TX 环后推进。
 /// 字节数统计完整帧，包括链路/网络/传输头。
@@ -469,19 +462,6 @@ fn writeAppLentAccountingJson(writer: anytype, accounting: ?AppLentAccounting) v
     }
 }
 
-fn lentTxDispatchCounters() LentTxDispatchCounters {
-    return .{
-        .ok = state_obs.counters.tx_flush_lent_ok.load(.monotonic),
-        .failed = state_obs.counters.tx_flush_lent_failed.load(.monotonic),
-    };
-}
-
-fn writeLentTxDispatchCountersText(writer: anytype, counters: LentTxDispatchCounters) void {
-    writer.print("tx_flush_lent_ok={d}\ntx_flush_lent_failed={d}\n", .{ counters.ok, counters.failed }) catch {
-        swallowed.note(.mgmt_io);
-    };
-}
-
 pub fn writeTxText(writer: anytype) void {
     const s = stats_mod.globalStats().snapshot();
     const q = af_xdp.debugQueueTelemetry(config_access.get().af_xdp_queue);
@@ -496,7 +476,7 @@ pub fn writeTxText(writer: anytype) void {
     const fi = state_obs.counters.tx_flush_items.load(.monotonic);
     const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
     const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
-    const lent_tx_dispatch = lentTxDispatchCounters();
+    const lent_tx_dispatch = tx_extra_mod.lentTxDispatchCounters();
     const app_lent = appLentRuntimeAccounting();
     writer.print(
         "tx_packets={d}\ntx_bytes={d}\ntx_ring_occupancy={d}\ncompletion_ring_occupancy={d}\ncopy_calls={d}\ncopy_bytes={d}\ncopy_len_le_64={d}\ncopy_len_65_128={d}\ncopy_len_129_512={d}\ncopy_len_gt_512={d}\napp_tx_mode={s}\napp_tx_typed_enqueued={d}\napp_tx_typed_dequeued={d}\napp_tx_typed_pending={d}\napp_tx_typed_mailbox_drops={d}\napp_tx_typed_validation_drops={d}\napp_tx_typed_drained={d}\napp_tx_typed_bytes={d}\napp_tx_copy_enqueued={d}\napp_tx_copy_dequeued={d}\napp_tx_copy_pending={d}\napp_tx_copy_mailbox_drops={d}\napp_tx_copy_drained={d}\napp_tx_copy_ring_drops={d}\ndelivery_queue_depth_avg={d}\ndelivery_queue_depth_max={d}\ndelivery_queue_depth_samples={d}\nflush_avg_batch={d}\nflush_items={d}\n",
@@ -534,7 +514,7 @@ pub fn writeTxText(writer: anytype) void {
     ) catch {
         swallowed.note(.mgmt_io);
     };
-    writeLentTxDispatchCountersText(writer, lent_tx_dispatch);
+    tx_extra_mod.writeLentTxDispatchCountersText(writer, lent_tx_dispatch);
     // B5 链路证实：UDP TX dispatch 入口计数（与 tx_submit 结局成对）。
     writer.print("tx_udp_dispatched={d}\n", .{state_obs.counters.tx_udp_dispatched.load(.monotonic)}) catch {
         swallowed.note(.mgmt_io);
@@ -553,13 +533,7 @@ pub fn writeTxText(writer: anytype) void {
             swallowed.note(.mgmt_io);
         };
     }
-    // Stage2 观测:typed-RX 收养/克隆比例(数据面零拷贝生效性)。
-    writer.print("rx_adopted_total={d}\nrx_clone_total={d}\n", .{
-        state_obs.counters.rx_adopted_total.load(.monotonic),
-        state_obs.counters.rx_clone_total.load(.monotonic),
-    }) catch {
-        swallowed.note(.mgmt_io);
-    };
+    tx_extra_mod.writeRxAdoptCloneText(writer);
 }
 
 pub fn writeZlinkText(writer: anytype) void {
@@ -873,7 +847,7 @@ fn writeTxJsonBody(writer: anytype) void {
     const fi = state_obs.counters.tx_flush_items.load(.monotonic);
     const fd = state_obs.counters.tx_flush_dispatched.load(.monotonic);
     const flush_avg_batch: u64 = if (fd > 0) fi / fd else 0;
-    const lent_tx_dispatch = lentTxDispatchCounters();
+    const lent_tx_dispatch = tx_extra_mod.lentTxDispatchCounters();
     const app_lent = appLentRuntimeAccounting();
     var lend_buf: [192]u8 = undefined;
     const lend_json: []const u8 = if (lendSnapshot()) |lend|
@@ -1259,7 +1233,7 @@ test "mgmt_writer: tx views serialize lent dispatch counters with dispatch-only 
 
     var text_buf: [128]u8 = undefined;
     var text_stream = os_compat.io.FixedBufferStream.init(&text_buf);
-    writeLentTxDispatchCountersText(&text_stream.writer(), lentTxDispatchCounters());
+    tx_extra_mod.writeLentTxDispatchCountersText(&text_stream.writer(), tx_extra_mod.lentTxDispatchCounters());
     try std.testing.expectEqualStrings(
         "tx_flush_lent_ok=1234\ntx_flush_lent_failed=56\n",
         text_stream.getWritten(),
