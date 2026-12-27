@@ -89,6 +89,10 @@ pub const AppRuntime = struct {
     rx_spsc_cursors: []usize = &.{},
     rx_clone_fail_count: u32 = 0,
     rx_ingest_diag_count: u32 = 0,
+    /// P0 观测：以 envelope 既有 timestamp 采样 RX 交接驻留最大年龄，只在
+    /// 每次非空 drain 首个有效包计算，不增加逐包时钟读取。
+    rx_ring_age_max_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    rx_ring_age_samples: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 创建该运行时的配置快照；热路径从此处读取 per-runtime 开关
     /// （如 typed_rx_zero_copy），而非进程全局配置，
     /// 以便测试夹具和不同 App 各自不同。
@@ -102,6 +106,16 @@ pub const AppRuntime = struct {
     /// 直接交给 App Engine 的物理缓冲区数量。
     pub fn rxAdoptions(self: *const AppRuntime) u64 {
         return self.rx_adoptions.load(.monotonic);
+    }
+
+    pub fn noteRxRingAge(self: *AppRuntime, rx_timestamp_ns: u64, now_ns: u64) void {
+        if (rx_timestamp_ns == 0 or now_ns <= rx_timestamp_ns) return;
+        const age_ns = now_ns - rx_timestamp_ns;
+        _ = self.rx_ring_age_samples.fetchAdd(1, .monotonic);
+        var current = self.rx_ring_age_max_ns.load(.monotonic);
+        while (age_ns > current) {
+            current = self.rx_ring_age_max_ns.cmpxchgStrong(current, age_ns, .monotonic, .monotonic) orelse break;
+        }
     }
 
     /// 为一次 typed handoff 物化 RX cargo。启用 mem 零拷贝且源缓冲区上存在
@@ -855,25 +869,64 @@ pub const AppRuntime = struct {
                 @import("../../ipc/uds/tx_schedule.zig").wakeShards(wake_mask);
             }
         }
+        // 每次 flush 调用只解析一次 AppRuntime context；本批中的
+        // 所有 TX 帧都属于该 App。
+        const manager = @import("app_context.zig").getAppStackManager();
+        const ctx_opt = manager.getAppContextForRuntimeHandleRetained(self.runtimeHandle());
+        defer if (ctx_opt) |c| c.releaseIngress();
+
+        if (global_runtime == null or ctx_opt == null) {
+            while (shard.tx_ready_pending.pop()) |packet| controlPacketFreeCallback(packet);
+            const batch_limit = @min(packets.len, budget);
+            const count = shard.protocol.flushTx(packets[0..batch_limit]) catch 0;
+            for (packets[0..count]) |packet| engine.pool.free(packet);
+            std.log.warn("AppRuntime TX fallback has no global IO runtime app_id={}", .{self.app_id});
+            return 0;
+        }
+        const runtime = global_runtime.?;
+        const app_ctx = ctx_opt.?;
+
+        // D3.4: 优先重试 TX-ready 背压暂存，保持 FIFO；mailbox 仍满则停止本轮。
         while (total < budget) {
-            const batch_limit = @min(packets.len, budget - total);
+            const pending_packet = shard.tx_ready_pending.peek() orelse break;
+            const target_shard = runtime.enqueueAppTxDescriptorForOwnerNoWake(app_ctx, self.runtimeHandle(), pending_packet) catch |err| {
+                if (err == error.AppTxDescriptorMailboxFull) {
+                    _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                    break;
+                }
+                _ = shard.tx_ready_pending.pop();
+                controlPacketFreeCallback(pending_packet);
+                std.log.warn("AppRuntime TX-ready pending dropped app_id={} err={}", .{ self.app_id, err });
+                continue;
+            };
+            _ = shard.tx_ready_pending.pop();
+            wake_mask |= (@as(u64, 1) << @intCast(target_shard));
+            total += 1;
+        }
+
+        // D3.4: 仅按暂存环剩余空间 flush 新 Engine TX（包含 ACK/重传输出）；
+        // 暂存环满即停止 flush，把背压交回协议引擎，而不是静默丢帧。
+        while (total < budget) {
+            const free_slots = shard.tx_ready_pending.freeSlots();
+            if (free_slots == 0) {
+                _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                break;
+            }
+            const batch_limit = @min(packets.len, budget - total, free_slots);
             const count = shard.protocol.flushTx(packets[0..batch_limit]) catch break;
             if (count == 0) break;
-            // 每次 flush 调用只解析一次 AppRuntime context；本批中的
-            // 所有 TX 帧都属于该 App，因此 owner 快路径跳过逐帧的
-            // 全局 retain 查找及其 ingress 引用。
-            const manager = @import("app_context.zig").getAppStackManager();
-            const ctx = manager.getAppContextForRuntimeHandleRetained(self.runtimeHandle());
-            defer if (ctx) |c| c.releaseIngress();
             for (packets[0..count]) |packet| {
-                if (global_runtime == null or ctx == null) {
-                    engine.pool.free(packet);
-                    std.log.warn("AppRuntime TX fallback has no global IO runtime app_id={}", .{self.app_id});
-                    continue;
-                }
                 packet.free_cb = controlPacketFreeCallback;
                 packet.free_ctx = @ptrCast(&engine.pool);
-                const target_shard = global_runtime.?.enqueueAppTxDescriptorForOwnerNoWake(ctx.?, self.runtimeHandle(), packet) catch |err| {
+                const target_shard = runtime.enqueueAppTxDescriptorForOwnerNoWake(app_ctx, self.runtimeHandle(), packet) catch |err| {
+                    if (err == error.AppTxDescriptorMailboxFull) {
+                        _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                        if (!shard.tx_ready_pending.push(packet)) {
+                            controlPacketFreeCallback(packet);
+                            std.log.err("AppRuntime TX-ready pending overflow app_id={} shard={}", .{ self.app_id, shard_index });
+                        }
+                        continue;
+                    }
                     controlPacketFreeCallback(packet);
                     std.log.warn("AppRuntime TX zero-copy enqueue dropped app_id={} err={}", .{ self.app_id, err });
                     continue;
@@ -1226,3 +1279,16 @@ pub const AppRuntime = struct {
         }
     }
 };
+
+test "app_runtime: rx ring age sampler keeps max and skips invalid timestamps" {
+    var rt: AppRuntime = undefined;
+    rt.rx_ring_age_max_ns = std.atomic.Value(u64).init(0);
+    rt.rx_ring_age_samples = std.atomic.Value(u64).init(0);
+    rt.noteRxRingAge(0, 1000);
+    rt.noteRxRingAge(1200, 1000);
+    try std.testing.expectEqual(@as(u64, 0), rt.rx_ring_age_samples.load(.monotonic));
+    rt.noteRxRingAge(900, 1000);
+    rt.noteRxRingAge(700, 1000);
+    try std.testing.expectEqual(@as(u64, 2), rt.rx_ring_age_samples.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 300), rt.rx_ring_age_max_ns.load(.monotonic));
+}

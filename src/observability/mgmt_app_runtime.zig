@@ -182,7 +182,7 @@ pub fn writeAppRuntimeJson(writer: anytype, rt: *runtime.StackRuntime) void {
         }) catch {
             swallowed.note(.mgmt_io);
         };
-        writer.print(",\"rx_spsc_lane_count\":{d},\"rx_spsc_ready_lane_count\":{d},\"rx_spsc_total_depth\":{d},\"rx_spsc_max_depth\":{d},\"rx_spsc_total_pops\":{d},\"rx_spsc_schedule_rounds\":{d},\"rx_spsc_scheduled_picks\":{d},\"rx_spsc_rotated_picks\":{d},\"rx_spsc_max_ready_wait_rounds\":{d},\"rx_spsc_ready_wait_violations\":{d},\"protocol_rx_frames\":{d},\"protocol_tx_frames\":{d},\"protocol_tcp_segments\":{d},\"protocol_dropped_frames\":{d},\"protocol_listener_lookup_hits\":{d},\"protocol_listener_lookup_misses\":{d},\"protocol_stage_tx_push_ok\":{d},\"protocol_stage_tx_push_fail\":{d},\"protocol_event_queue_depth\":{d},\"protocol_event_queue_dropped\":{d},\"protocol_tx_ring_depth\":{d},\"worker_event_pressure_yields\":{d},\"failure_reason\":\"{s}\",\"physical_owners\":[", .{
+        writer.print(",\"rx_spsc_lane_count\":{d},\"rx_spsc_ready_lane_count\":{d},\"rx_spsc_total_depth\":{d},\"rx_spsc_max_depth\":{d},\"rx_spsc_total_pops\":{d},\"rx_spsc_schedule_rounds\":{d},\"rx_spsc_scheduled_picks\":{d},\"rx_spsc_rotated_picks\":{d},\"rx_spsc_max_ready_wait_rounds\":{d},\"rx_spsc_ready_wait_violations\":{d},\"protocol_rx_frames\":{d},\"protocol_tx_frames\":{d},\"protocol_tcp_segments\":{d},\"protocol_dropped_frames\":{d},\"protocol_listener_lookup_hits\":{d},\"protocol_listener_lookup_misses\":{d},\"protocol_stage_tx_push_ok\":{d},\"protocol_stage_tx_push_fail\":{d},\"protocol_event_queue_depth\":{d},\"protocol_event_queue_dropped\":{d},\"protocol_tx_ring_depth\":{d},\"worker_event_pressure_yields\":{d},\"direct_tx_consumed\":{d},\"direct_tx_bytes\":{d},\"direct_tx_dropped\":{d},\"direct_tx_retries\":{d},\"direct_tx_lane_age_ns_sum\":{d},\"direct_tx_lane_age_ns_max\":{d},\"direct_tx_send_ns_sum\":{d},\"direct_tx_send_ns_max\":{d},\"direct_tx_budget_yields\":{d},\"direct_tx_pending_full\":{d}", .{
             info.rx_spsc_lane_count,
             info.rx_spsc_ready_lane_count,
             info.rx_spsc_total_depth,
@@ -205,6 +205,26 @@ pub fn writeAppRuntimeJson(writer: anytype, rt: *runtime.StackRuntime) void {
             info.protocol_event_queue_dropped,
             info.protocol_tx_ring_depth,
             info.worker_event_pressure_yields,
+            info.direct_tx_consumed,
+            info.direct_tx_bytes,
+            info.direct_tx_dropped,
+            info.direct_tx_retries,
+            info.direct_tx_lane_age_ns_sum,
+            info.direct_tx_lane_age_ns_max,
+            info.direct_tx_send_ns_sum,
+            info.direct_tx_send_ns_max,
+            info.direct_tx_budget_yields,
+            info.direct_tx_pending_full,
+        }) catch {
+            swallowed.note(.mgmt_io);
+        };
+        writer.print(",\"rx_buf_cache_local_hits\":{d},\"rx_buf_cache_refill_batches\":{d},\"rx_buf_cache_refill_starvation\":{d},\"rx_buf_cache_remote_return_batches\":{d},\"rx_buf_cache_remote_return_buffers\":{d},\"rx_buf_cache_occupancy_max\":{d},\"failure_reason\":\"{s}\",\"physical_owners\":[", .{
+            info.rx_buf_cache_local_hits,
+            info.rx_buf_cache_refill_batches,
+            info.rx_buf_cache_refill_starvation,
+            info.rx_buf_cache_remote_return_batches,
+            info.rx_buf_cache_remote_return_buffers,
+            info.rx_buf_cache_occupancy_max,
             @tagName(info.failure_reason),
         }) catch {
             swallowed.note(.mgmt_io);

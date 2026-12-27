@@ -7,6 +7,7 @@ const pipeline = @import("../../observability/pipeline_counters.zig");
 const object_identity = @import("../../runtime/core/object_identity.zig");
 const route_mod = @import("delivery_route.zig");
 const swallowed = @import("../../common/swallowed.zig");
+const util = @import("../../common/util.zig");
 
 pub const DeliveryKind = enum {
     connected,
@@ -220,6 +221,8 @@ pub const App = struct {
     tx_retry_head: usize = 0,
     tx_retry_tail: usize = 0,
     tx_retry_count: usize = 0,
+    /// FIFO 0→非空时的单调时间戳；0 表示当前无重试在途（P0 最老在途年龄观测）。
+    tx_retry_first_ns: std.atomic.Value(u64) = .init(0),
     udp_arp_retry: [UDP_ARP_RETRY_CAPACITY]?UdpArpRetry = [_]?UdpArpRetry{null} ** UDP_ARP_RETRY_CAPACITY,
     udp_arp_retry_lock: Mutex = .{},
     /// retry FIFO 耗尽导致 daemon panic 的计数（P0-FIX 2026-08-31）。
@@ -241,6 +244,10 @@ pub const App = struct {
     /// Stage1 LENT 异步完成通道状态(仅 AF_XDP + lent_async_tx 且注册期分配
     /// 成功时非 null;分配失败保持 null 并自动退化同步路径)。
     lent_async: ?*@import("../../runtime/app/lent_async_lane.zig").LentAsyncState = null,
+    /// D1.5 Shard-Direct 独立 region（shard_direct_attach 分配；-1/null 表示未 attach）。
+    shard_direct_fd: i32 = -1,
+    shard_direct_mapping: ?[]align(4096) u8 = null,
+    shard_direct_layout: ?zabi.shard_direct_shm.Layout = null,
 
     pub fn appGeneration(self: *const App) u16 {
         if (self.app_runtime_handle) |h| return @truncate(h.generation);
@@ -520,6 +527,7 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (self.tx_retry_count == TX_RETRY_CAPACITY) return false;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         self.tx_retry[self.tx_retry_tail] = desc;
         self.tx_retry_tail = (self.tx_retry_tail + 1) % TX_RETRY_CAPACITY;
         self.tx_retry_count += 1;
@@ -532,6 +540,8 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (descs.len > TX_RETRY_CAPACITY - self.tx_retry_count) return false;
+        if (descs.len == 0) return true;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         for (descs) |desc| {
             self.tx_retry[self.tx_retry_tail] = desc;
             self.tx_retry_tail = (self.tx_retry_tail + 1) % TX_RETRY_CAPACITY;
@@ -546,6 +556,8 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (descs.len > TX_RETRY_CAPACITY - self.tx_retry_count) return false;
+        if (descs.len == 0) return true;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         var i = descs.len;
         while (i > 0) {
             i -= 1;
@@ -563,6 +575,7 @@ pub const App = struct {
         out.* = self.tx_retry[self.tx_retry_head];
         self.tx_retry_head = (self.tx_retry_head + 1) % TX_RETRY_CAPACITY;
         self.tx_retry_count -= 1;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(0, .release);
         return true;
     }
 
@@ -570,6 +583,12 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         return self.tx_retry_count;
+    }
+
+    pub fn txRetryOldestAgeNs(self: *App, now_ns: u64) u64 {
+        const first_ns = self.tx_retry_first_ns.load(.acquire);
+        if (first_ns == 0 or now_ns <= first_ns) return 0;
+        return now_ns - first_ns;
     }
 
     pub fn enqueueUdpArpRetry(self: *App, item: UdpArpRetry) bool {
@@ -707,6 +726,15 @@ pub const App = struct {
         }
         _ = self.drainTxRetryBuffers();
         _ = self.closePool();
+        if (self.shard_direct_mapping) |mapping| {
+            std.posix.munmap(mapping);
+            self.shard_direct_mapping = null;
+        }
+        if (self.shard_direct_fd >= 0) {
+            _ = std.os.linux.close(self.shard_direct_fd);
+            self.shard_direct_fd = -1;
+        }
+        self.shard_direct_layout = null;
         if (self.lent_async) |la| {
             // 全部在途 slot 已收割才释放池与 done 队列;残留(执行器仍可能
             // 迟发 push)时刻意保留内存,由 chunk quarantine 兜底回收。
@@ -788,6 +816,7 @@ test "app: App TX retry FIFO preserves descriptor order" {
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
 
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 11, .buf_index = 1, .offset = 0, .len = 4, .flags = 0 }));
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 22, .buf_index = 2, .offset = 3, .len = 5, .flags = 0 }));
@@ -858,6 +887,7 @@ test "app: retry reclaim keeps lent chunks out of the SHM buffer freelist" {
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
     const lent_alias = app.shm_pool.allocBuffer().?;
     const ordinary = app.shm_pool.allocBuffer().?;
@@ -877,6 +907,7 @@ test "app: App TX retry FIFO appends a mixed popped suffix after older retries" 
     app.tx_retry_head = TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 90, .buf_index = 90, .offset = 0, .len = 1, .flags = 0 }));
 
     var suffix: [48]zabi.ipc.ShmDescriptor = undefined; // 大于一个 TX 批次
@@ -912,6 +943,7 @@ test "app: App TX retry FIFO restores a failed batch before its unconsumed suffi
     app.tx_retry_head = TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     const initially_queued = [_]zabi.ipc.ShmDescriptor{
         .{ .conn_id = 11, .buf_index = 11, .offset = 0, .len = 1, .flags = 0 },
         .{ .conn_id = 22, .buf_index = 22, .offset = 0, .len = 1, .flags = 0 },

@@ -604,6 +604,12 @@ fn lentReturnCallback(pkt: *zlink.buffer.PacketBuf) void {
     const chunk_idx: u32 = @truncate(pkt.lease_id);
     const generation: u32 = pkt.lease_generation;
     const queue_id: u32 = pkt.lease_queue;
+    // D4.7: 物理 DMA 完成后扣减在途字节/帧并记录提交到完成延迟。
+    if (@import("../core/init.zig").getOrNull()) |rt| {
+        if (rt.shardForQueue(queue_id)) |worker| {
+            worker.lent_tx_accounting.noteCompleted(pkt.data_len, pkt.tx_time_ns, runtime_tx.monotonicNowNs());
+        }
+    }
     const logical_queue = @import("../../backend/af_xdp/lend_queue.zig").logical(lend_queue_base.load(.acquire), lend_queue_count.load(.acquire), queue_id) orelse {
         app.releaseProducer();
         return;
@@ -868,6 +874,7 @@ pub fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize
                 _ = self.app_lent_invalid_drops.fetchAdd(1, .monotonic);
                 continue;
             }
+            pb.tx_time_ns = runtime_tx.monotonicNowNs();
             if (!engine.tx.tx_ring.push(pb)) {
                 pb.refcnt = 0;
                 pb.free_cb = null;
@@ -879,6 +886,7 @@ pub fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize
                 continue;
             }
             _ = app.shm_pool.transitionChunkState(logical_queue, item.chunk_idx, item.generation, .protocol_owned, .tx_submitted, item.app_id, @truncate(item.app_generation));
+            self.lent_tx_accounting.noteSubmitted(pb.data_len);
             drained += 1;
             _ = self.app_lent_drained.fetchAdd(1, .monotonic);
             _ = self.app_lent_bytes.fetchAdd(pb.data_len, .monotonic);

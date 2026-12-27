@@ -120,9 +120,11 @@ pub fn reapAppAsyncCompletions(app: *App) bool {
         // 防御:done 容量已 ≥ 两池 slot 总数,此上界仅异常路径防自旋。
         if (guard > lent_lane.LENT_ASYNC_DONE_CAPACITY) break;
         const cmd = cmd_opt orelse continue;
+        var reaped_bytes: u64 = 0;
         switch (cmd.kind) {
             .send_lent_batch => {
                 const slot = lent_lane.LentAsyncState.slotFromCommand(cmd) orelse continue;
+                reaped_bytes = lentItemBytes(slot.items[0..slot.count]);
                 if (lent_mod.finalizeLentBatchResults(app, slot.entries[0..slot.count], slot.items[0..slot.count], cmd.result_error, slot.retry_prefix, null)) retry_pending = true;
                 if (slot.ingress) |ing| ing.releaseIngress();
                 la.gateRelease(slot.gate_index);
@@ -130,6 +132,7 @@ pub fn reapAppAsyncCompletions(app: *App) bool {
             },
             .send_batch => {
                 const slot = lent_lane.LentAsyncState.txbSlotFromCommand(cmd);
+                reaped_bytes = copyItemBytes(slot.items[0..slot.count]);
                 if (finalizeTxBatchResults(app, slot.entries[0..slot.count], slot.items[0..slot.count], cmd.result_error, slot.retry_prefix, null)) retry_pending = true;
                 if (slot.ingress) |ing| ing.releaseIngress();
                 la.gateRelease(slot.gate_index);
@@ -144,10 +147,23 @@ pub fn reapAppAsyncCompletions(app: *App) bool {
         }
         if (cmd.kind == .send_lent_batch or cmd.kind == .send_batch) {
             la.pending -= 1;
+            la.noteReaped(reaped_bytes);
             _ = la.counters.reaped_batches.fetchAdd(1, .monotonic);
         }
     }
     return retry_pending;
+}
+
+fn lentItemBytes(items: []const lent_mod.AppSendLentBatchItem) u64 {
+    var total: u64 = 0;
+    for (items) |item| total += @intCast(item.data.len);
+    return total;
+}
+
+fn copyItemBytes(items: []const AppSendBatchItem) u64 {
+    var total: u64 = 0;
+    for (items) |item| total += @intCast(item.data.len);
+    return total;
 }
 
 /// 异步通道对该 App 是否可用(配置 + 后端 + 池就绪)。
@@ -245,20 +261,24 @@ pub fn shutdownLentAsync(app: *App) void {
         while (la.pending != 0) {
             const cmd_opt = queue.pop() orelse break;
             const cmd: *ProtocolCommand = cmd_opt orelse continue;
+            var reaped_bytes: u64 = 0;
             switch (cmd.kind) {
                 .send_lent_batch => {
                     const slot = lent_lane.LentAsyncState.slotFromCommand(cmd) orelse continue;
+                    reaped_bytes = lentItemBytes(slot.items[0..slot.count]);
                     if (slot.ingress) |ing| ing.releaseIngress();
                     la.releaseSlot(slot);
                 },
                 .send_batch => {
                     const slot = lent_lane.LentAsyncState.txbSlotFromCommand(cmd);
+                    reaped_bytes = copyItemBytes(slot.items[0..slot.count]);
                     if (slot.ingress) |ing| ing.releaseIngress();
                     la.releaseTxbSlot(slot);
                 },
                 else => {},
             }
             la.pending -= 1;
+            la.noteReaped(reaped_bytes);
         }
     }
 }
@@ -285,6 +305,7 @@ test "tx_batch_async: copy finalize retries partial, releases full, honors retry
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
 
@@ -316,4 +337,48 @@ test "tx_batch_async: copy finalize retries partial, releases full, honors retry
     try std.testing.expect(app.dequeueTxRetry(&r2));
     try std.testing.expectEqual(@as(u32, 7), r2.buf_index); // 未触碰整条
     try std.testing.expect(!app.dequeueTxRetry(&r2));
+}
+
+test "tx_batch_async: app exit drains in-flight completion and clears pending diagnostics" {
+    const testing = std.testing;
+    var la = lent_lane.LentAsyncState{};
+    try la.init(testing.allocator);
+    defer la.deinit(testing.allocator);
+
+    var app: App = undefined;
+    app.app_id = 92;
+    app.lent_async = &la;
+    app.tx_retry_lock = .{};
+    app.tx_retry_head = 0;
+    app.tx_retry_tail = 0;
+    app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
+    app.tx_retry_exhausted = .init(0);
+    app.tx_retry_lent_unreclaimed = .init(0);
+
+    const slot = la.acquireSlot().?;
+    slot.count = 0;
+    slot.ingress = null;
+    slot.gate_index = 0;
+    slot.submitted_ts_ns = 123;
+    try testing.expect(la.tryGateAcquire(0, slot));
+    la.pending = 1;
+    la.noteSubmitted(slot.submitted_ts_ns, 0);
+    slot.command = .{
+        .kind = .send_lent_batch,
+        .handle = 0,
+        .data = &.{},
+        .async_done = true,
+        .done_queue = &la.done.?,
+    };
+    try testing.expect(la.done.?.push(&slot.command));
+
+    shutdownLentAsync(&app);
+    try testing.expectEqual(@as(usize, 0), la.pending);
+    try testing.expectEqual(@as(u64, 0), la.pending_visible.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), la.oldest_pending_ts_ns.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), la.inflight_bytes.load(.monotonic));
+    try testing.expect(!slot.in_use);
+    try testing.expect(la.tryGateAcquire(0, slot));
+    la.gateRelease(0);
 }

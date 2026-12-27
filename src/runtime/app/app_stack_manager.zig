@@ -15,6 +15,7 @@ const app_context_mod = @import("app_context.zig");
 const build_options = @import("build_options");
 const swallowed = @import("../../common/swallowed.zig");
 const worker_util = @import("../worker/worker_util.zig");
+const shard_direct_consume = @import("shard_direct_consume.zig");
 
 const AppContext = app_context_mod.AppContext;
 
@@ -291,6 +292,12 @@ pub const AppStackManager = struct {
         ctx.stack_runtime.enableProtocolCommandLane();
     }
 
+    fn shardDirectCloseBarrier(user_data: ?*anyopaque, shard_index: u16, conn_id: u64) bool {
+        const raw = user_data orelse return false;
+        const ctx: *AppContext = @ptrCast(@alignCast(raw));
+        return shard_direct_consume.hasPendingForConnInShard(ctx, shard_index, conn_id);
+    }
+
     fn appWorkerLoop(ctx: *AppContext, shard_id: u16, shard_index: u16) void {
         const cfg = &ctx.stack_runtime.cfg;
         if (cfg.af_xdp_pin_cores) {
@@ -353,6 +360,7 @@ pub const AppStackManager = struct {
             std.log.info("App Worker {} started for app {} shard {} (launcher affinity)", .{ shard_id, ctx.app_id, shard_index });
         }
         const shard = ctx.stack_runtime.shardRuntime(shard_index);
+        shard.protocol.setCloseBarrier(shardDirectCloseBarrier, @ptrCast(ctx));
 
         var idle_streak: usize = 0;
         var last_protocol_drive_ns: u64 = 0;
@@ -369,6 +377,8 @@ pub const AppStackManager = struct {
         var local_rx_budget_yields: u64 = 0;
         var local_route_budget_yields: u64 = 0;
         var local_event_pressure_yields: u64 = 0;
+        var local_effective_drive_calls: u64 = 0;
+        var local_timer_late_max_ns: u64 = 0;
         // typed RX 排空让路告警的限流时钟（本 shard 线程私有，不共享）
         var last_drain_busy_warn_ns: u64 = 0;
 
@@ -384,6 +394,11 @@ pub const AppStackManager = struct {
         while (ctx.is_running.load(.acquire) and shard.is_running.load(.acquire)) {
             local_rounds += 1;
             ctx.drainRuntimeReleases();
+            // P3 D3.3/D3.7: Shard-Direct copy TX 由本 AppShard 在 owner 内直接消费。
+            const direct_tx_items: usize = if (ctx.shard_direct_active.load(.acquire))
+                shard_direct_consume.drainForShard(ctx, shard_index, @max(@as(usize, cfg.tx_submit_budget), 1))
+            else
+                0;
 
             local_tick +%= 1;
             // 优化：避免在自旋空转时每轮无谓读取 CLOCK_MONOTONIC 系统时钟（vDSO 开销）
@@ -414,7 +429,8 @@ pub const AppStackManager = struct {
             const typed_pending = ctx.stack_runtime.shardHasTypedRxPending(shard_index);
             const ingress_pending = !ctx.ingress_queue.isEmpty();
             const runtime_rx_pending = ctx.runtimeRxEventDepthForShard(shard_index) != 0;
-            const cheap_work = command_count != 0 or typed_pending or ingress_pending or runtime_rx_pending;
+            const tx_ready_pending = shard.hasTxReadyPending();
+            const cheap_work = command_count != 0 or typed_pending or ingress_pending or runtime_rx_pending or direct_tx_items != 0 or tx_ready_pending;
             const engine_probe_now = cheap_work or idle_streak == 0 or (local_tick & 7) == 0;
             const configured_events = @max(@as(usize, cfg.max_events), 1);
             const event_high_watermark = @max((configured_events * 3) / 4, 1);
@@ -430,6 +446,7 @@ pub const AppStackManager = struct {
                     _ = ctx.stack_runtime.shardDriveBounded(shard_index, now_ns, @max(@as(usize, cfg.engine_event_budget), 1)) catch {
                         swallowed.note(.runtime_best_effort);
                     };
+                    local_effective_drive_calls += 1;
                     protocol_event_depth = ctx.stack_runtime.shardProtocolEventDepth(shard_index);
                 }
             }
@@ -516,7 +533,7 @@ pub const AppStackManager = struct {
             // STAGE3:base 触发(命令/RX 已有工作)时短路,不再每轮无条件查询
             // engine 的 work-pending 深度与 next-deadline(指令画像 2.0-3.0%)。
             var protocol_work_pending = false;
-            const base_should_drive = command_count != 0 or typed_count != 0 or packet_count != 0 or runtime_rx_pending or rx_admission_blocked;
+            const base_should_drive = command_count != 0 or typed_count != 0 or packet_count != 0 or runtime_rx_pending or rx_admission_blocked or direct_tx_items != 0 or tx_ready_pending;
             // 一条命令可能在不产生 RX 项
             // 或尚不可见的 protocol-work 提示的情况下排入 Engine 工作。在
             // 命令边沿驱动该 owner，使同步 send/close 不必等
@@ -529,6 +546,9 @@ pub const AppStackManager = struct {
                     protocol_work_pending = ctx.stack_runtime.shardProtocolWorkPending(shard_index);
                     const pre_drive_deadline = ctx.stack_runtime.shardNextDeadline(shard_index);
                     const deadline_due = if (pre_drive_deadline) |d| d <= now_ns else false;
+                    if (pre_drive_deadline) |d| {
+                        if (d <= now_ns) local_timer_late_max_ns = @max(local_timer_late_max_ns, now_ns - d);
+                    }
                     break :blk protocol_work_pending or deadline_due or
                         (timer_due and ctx.stack_runtime.shardHasConnections(shard_index));
                 });
@@ -536,12 +556,16 @@ pub const AppStackManager = struct {
                 _ = ctx.stack_runtime.shardDriveBounded(shard_index, now_ns, @max(@as(usize, cfg.engine_event_budget), 1)) catch {
                     swallowed.note(.runtime_best_effort);
                 };
+                local_effective_drive_calls += 1;
                 last_protocol_drive_ns = now_ns;
             }
             const runtime_rx_events = if (runtime_rx_pending or should_drive)
                 ctx.drainRuntimeRxEvents(shard_index, @max(@as(usize, cfg.protocol_ingest_budget), 1))
             else
                 0;
+            if (should_drive or runtime_rx_events != 0) {
+                shard_direct_consume.kickPendingRetries(ctx, shard_index);
+            }
             if (comptime build_options.enable_stage_profiling) {
                 _ = ctx.worker_drive_ns.fetchAdd(runtime_tx.monotonicNowNs() -| drive_t0, .monotonic);
             }
@@ -569,7 +593,7 @@ pub const AppStackManager = struct {
             if (comptime build_options.enable_stage_profiling) {
                 _ = ctx.worker_tx_ns.fetchAdd(runtime_tx.monotonicNowNs() -| tx_t0, .monotonic);
             }
-            const total_work = command_count + typed_count + packet_count + runtime_rx_events + tx_flushed;
+            const total_work = command_count + typed_count + packet_count + runtime_rx_events + tx_flushed + direct_tx_items;
             if (total_work > 0) {
                 local_busy += 1;
                 idle_streak = 0;
@@ -610,6 +634,14 @@ pub const AppStackManager = struct {
                         _ = ctx.worker_event_pressure_yields.fetchAdd(local_event_pressure_yields, .monotonic);
                         local_event_pressure_yields = 0;
                     }
+                    if (local_effective_drive_calls > 0) {
+                        _ = ctx.worker_effective_drive_calls.fetchAdd(local_effective_drive_calls, .monotonic);
+                        local_effective_drive_calls = 0;
+                    }
+                    if (local_timer_late_max_ns > 0) {
+                        ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
+                        local_timer_late_max_ns = 0;
+                    }
                     // 自适应空闲休眠退避（由 zlstack.toml 配置）：
                     // 1. idle_streak < spin_count + 16（短间隙/轻度空闲）：休眠 worker_idle_sleep_min_us，兼顾超低唤醒延迟；
                     // 2. spin_count + 16 <= idle_streak < spin_count + 64（中度空闲/请求稀疏）：休眠 worker_idle_sleep_med_us；
@@ -626,9 +658,18 @@ pub const AppStackManager = struct {
                     // B4：用协议引擎下一到期时间截断退避睡眠（精确触发 RTO/TLP/persist，
                     // 不睡过 deadline）；无定时器时保持 backoff。睡前重查队列的 lost-wakeup
                     // guard 不变（下方 work_after_register），本截断只缩短 futex 超时。
+                    const engine_deadline = ctx.stack_runtime.shardNextDeadline(shard_index);
+                    const direct_deadline = shard_direct_consume.nextRetryDeadlineNs(ctx, shard_index);
+                    const next_deadline: ?u64 = blk: {
+                        if (engine_deadline) |e| {
+                            if (direct_deadline) |d| break :blk @min(e, d);
+                            break :blk e;
+                        }
+                        break :blk direct_deadline;
+                    };
                     const sleep_ns = worker_util.computeDeadlineCappedSleep(
                         backoff_ns,
-                        ctx.stack_runtime.shardNextDeadline(shard_index),
+                        next_deadline,
                         runtime_tx.monotonicNowNs(),
                     );
 
@@ -652,7 +693,9 @@ pub const AppStackManager = struct {
                             ctx.stack_runtime.shardRxBacklog(shard_index) != 0 or
                             !ctx.ingress_queue.isEmpty() or
                             shard.protocol.hasPendingProtocolCommands() or
-                            ctx.stack_runtime.shardProtocolWorkPending(shard_index);
+                            ctx.stack_runtime.shardProtocolWorkPending(shard_index) or
+                            shard_direct_consume.hasRunnableInShard(ctx, shard_index, runtime_tx.monotonicNowNs()) or
+                            shard.hasTxReadyPending();
                         if (!work_after_register and shard_index < ctx.worker_wake_seq.len) {
                             var timeout = std.os.linux.timespec{
                                 .sec = @intCast(sleep_ns / std.time.ns_per_s),
@@ -719,8 +762,18 @@ pub const AppStackManager = struct {
                     _ = ctx.worker_event_pressure_yields.fetchAdd(local_event_pressure_yields, .monotonic);
                     local_event_pressure_yields = 0;
                 }
+                if (local_effective_drive_calls > 0) {
+                    _ = ctx.worker_effective_drive_calls.fetchAdd(local_effective_drive_calls, .monotonic);
+                    local_effective_drive_calls = 0;
+                }
+                if (local_timer_late_max_ns > 0) {
+                    ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
+                    local_timer_late_max_ns = 0;
+                }
             }
         }
+        if (local_timer_late_max_ns > 0) ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
+        if (local_effective_drive_calls > 0) _ = ctx.worker_effective_drive_calls.fetchAdd(local_effective_drive_calls, .monotonic);
         if (local_rounds > 0) {
             _ = ctx.worker_rounds.fetchAdd(local_rounds, .monotonic);
             _ = ctx.worker_busy_rounds.fetchAdd(local_busy, .monotonic);
@@ -1044,6 +1097,8 @@ pub const AppStackManager = struct {
             info.worker_typed_items = ctx.worker_typed_items.load(.monotonic);
             info.worker_raw_items = ctx.worker_raw_items.load(.monotonic);
             info.worker_drive_calls = ctx.worker_drive_calls.load(.monotonic);
+            info.worker_effective_drive_calls = ctx.worker_effective_drive_calls.load(.monotonic);
+            info.worker_timer_late_max_ns = ctx.worker_timer_late_max_ns.load(.monotonic);
             info.worker_rx_budget_yields = ctx.worker_rx_budget_yields.load(.monotonic);
             info.worker_route_budget_yields = ctx.worker_route_budget_yields.load(.monotonic);
             info.worker_event_pressure_yields = ctx.worker_event_pressure_yields.load(.monotonic);
@@ -1052,6 +1107,69 @@ pub const AppStackManager = struct {
             info.worker_drive_ns = ctx.worker_drive_ns.load(.monotonic);
             info.worker_reclaim_ns = ctx.worker_reclaim_ns.load(.monotonic);
             info.worker_tx_ns = ctx.worker_tx_ns.load(.monotonic);
+            info.direct_tx_consumed = ctx.direct_tx_consumed.load(.monotonic);
+            info.direct_tx_bytes = ctx.direct_tx_bytes.load(.monotonic);
+            info.direct_tx_dropped = ctx.direct_tx_dropped.load(.monotonic);
+            info.direct_tx_retries = ctx.direct_tx_retries.load(.monotonic);
+            info.direct_tx_lane_age_ns_sum = ctx.direct_tx_lane_age_ns_sum.load(.monotonic);
+            info.direct_tx_lane_age_ns_max = ctx.direct_tx_lane_age_ns_max.load(.monotonic);
+            info.direct_tx_send_ns_sum = ctx.direct_tx_send_ns_sum.load(.monotonic);
+            info.direct_tx_send_ns_max = ctx.direct_tx_send_ns_max.load(.monotonic);
+            info.direct_tx_budget_yields = ctx.direct_tx_budget_yields.load(.monotonic);
+            info.direct_tx_pending_full = ctx.direct_tx_pending_full.load(.monotonic);
+            for (&ctx.rx_buf_cache_counters) |*c| {
+                info.rx_buf_cache_local_hits += c.local_hits.load(.monotonic);
+                info.rx_buf_cache_refill_batches += c.refill_batches.load(.monotonic);
+                info.rx_buf_cache_refill_starvation += c.refill_starvation.load(.monotonic);
+                info.rx_buf_cache_remote_return_batches += c.remote_return_batches.load(.monotonic);
+                info.rx_buf_cache_remote_return_buffers += c.remote_return_buffers.load(.monotonic);
+                info.rx_buf_cache_occupancy_max = @max(info.rx_buf_cache_occupancy_max, c.occupancy_max.load(.monotonic));
+            }
+            const diag_now_ns = @import("../core/runtime_tx.zig").monotonicNowNs();
+            const shard_diag_count = @min(ctx.stack_runtime.app_shards.len, runtime_debug_mod.APP_SHARD_DIAG_BUCKETS);
+            for (0..shard_diag_count) |shard_index| {
+                const shard = &ctx.stack_runtime.app_shards[shard_index];
+                const conflict = shard.protocol.context.executionConflictDiag();
+                info.exec_owner_busy_shards[shard_index] = conflict.owner_busy_total;
+                info.exec_owner_busy_total +%= conflict.owner_busy_total;
+                info.exec_owner_mismatch_total +%= conflict.owner_mismatch_total;
+                info.exec_mode_mismatch_total +%= conflict.mode_mismatch_total;
+                info.lock_without_owner_total +%= conflict.lock_without_owner_total;
+                if (conflict.last_busy_callsite != 0) {
+                    info.exec_last_busy_callsite = conflict.last_busy_callsite;
+                    info.exec_last_busy_entry = conflict.last_busy_entry;
+                    info.exec_last_busy_other_thread = conflict.last_busy_other_thread;
+                    info.exec_last_busy_this_thread = conflict.last_busy_this_thread;
+                }
+                if (conflict.last_lock_without_owner_callsite != 0) {
+                    info.last_lock_without_owner_callsite = conflict.last_lock_without_owner_callsite;
+                    info.last_lock_without_owner_role = conflict.last_lock_without_owner_role;
+                }
+                for (0..runtime_debug_mod.LOCK_CALLER_ROLES) |role| {
+                    info.lock_without_owner_by_role[role] +%= conflict.lock_without_owner_by_role[role];
+                }
+                const drain_busy = ctx.drain_busy_shard[shard_index].load(.monotonic);
+                info.drain_busy_shards[shard_index] = drain_busy;
+                info.drain_busy_total +%= drain_busy;
+                const backlog = ctx.stack_runtime.shardRxBacklog(shard_index);
+                info.rx_backlog_total +%= backlog;
+                if (backlog > info.rx_backlog_max_shard) info.rx_backlog_max_shard = backlog;
+            }
+            info.runtime_rx_event_depth = ctx.runtimeRxEventDepth();
+            info.rx_ring_age_max_ns = ctx.stack_runtime.rx_ring_age_max_ns.load(.monotonic);
+            info.rx_ring_age_samples = ctx.stack_runtime.rx_ring_age_samples.load(.monotonic);
+            const tx_obs = ctx.txObservability(diag_now_ns);
+            info.tx_retry_count = tx_obs.tx_retry_count;
+            info.tx_retry_exhausted = tx_obs.tx_retry_exhausted;
+            info.tx_retry_stall_rounds = tx_obs.tx_retry_stall_rounds;
+            info.tx_retry_oldest_age_ns = tx_obs.tx_retry_oldest_age_ns;
+            info.lent_async_pending = tx_obs.lent_async_pending;
+            info.lent_gate_backpressure = tx_obs.lent_gate_backpressure;
+            info.lent_slot_backpressure = tx_obs.lent_slot_backpressure;
+            info.lent_submitted_batches = tx_obs.lent_submitted_batches;
+            info.lent_reaped_batches = tx_obs.lent_reaped_batches;
+            info.lent_oldest_inflight_ns = tx_obs.lent_oldest_inflight_ns;
+            info.lent_inflight_bytes = tx_obs.lent_inflight_bytes;
             info.physical_owner_count = ctx.stack_runtime.copyBackendDiagnostics(
                 info.physical_owner_queue_ids[0..],
                 info.physical_owner_ids[0..],

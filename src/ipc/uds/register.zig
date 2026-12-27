@@ -358,7 +358,12 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .negotiated_ring_capacity = ctrl_cap,
         .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
             (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0) |
-            (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0),
+            (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0) |
+            (if (cfg_injection.get().shard_direct_enabled and
+                req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT)
+                zabi.ipc.NEG_CAP_SHARD_DIRECT
+            else
+                0),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);

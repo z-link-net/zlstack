@@ -56,6 +56,7 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
             if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             continue;
         };
+        if (consumed == 0) self.noteRxRingAge(envelope.descriptor.timestamp_ns, now_ns);
         const materialized = self.rxCargo(engine, packet) catch |err| {
             if (cloned_count != 0) {
                 engine.ingestBatch(cloned[0..cloned_count], now_ns);
@@ -67,9 +68,6 @@ pub fn drainTypedRx(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
         };
         const cargo = materialized.cargo;
         if (materialized.adopted) {
-            // 收养契约：被收养包的 commit 只能
-            // 关闭源账本；该标志随命令一起传递，
-            // 使源 lease 校验仍能看到原始包。
             self.protocol.context.enqueueRxOwnerCommand(source, &envelope, .{ .commit = true }) catch |err| {
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
@@ -127,6 +125,7 @@ fn drainTypedRxSpsc(self: *AppRuntime, now_ns: u64, budget: usize) !usize {
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
             };
+            if (consumed == 0) self.noteRxRingAge(envelope.descriptor.timestamp_ns, now_ns);
             const materialized = self.rxCargo(engine, packet) catch |err| {
                 if (cloned_count != 0) {
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
@@ -243,6 +242,7 @@ pub fn shardDrainTypedRx(self: *AppRuntime, shard_index: usize, now_ns: u64, bud
             if (!self.rollbackTypedRx(source, &envelope)) return consumed;
             continue;
         };
+        if (consumed == 0) self.noteRxRingAge(envelope.descriptor.timestamp_ns, now_ns);
         const materialized = self.rxCargo(engine, packet) catch |err| {
             if (cloned_count != 0) {
                 engine.ingestBatch(cloned[0..cloned_count], now_ns);
@@ -409,6 +409,7 @@ pub fn shardDrainTypedRxSpscWithCargo(
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
             };
+            if (consumed == 0) self.noteRxRingAge(envelope.descriptor.timestamp_ns, now_ns);
             // §12.80: 移除每包 [PORT_TRACK] 调试分支（曾占本函数 16% local）。
             std.log.debug("[SPSC_POP] shard={} pkt_len={} pkt_off={}", .{ shard_index, packet.data_len, packet.data_off });
             const materialized = materialize(self, engine, packet) catch |err| {

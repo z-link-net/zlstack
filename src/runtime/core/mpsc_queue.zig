@@ -109,6 +109,17 @@ pub fn MpscQueue(comptime T: type) type {
             return item;
         }
 
+        /// 窥视未消费的第 offset 个已发布条目（仅单消费者调用）。
+        /// 不推进 tail；调用方可在 barrier 判定中只消费其之前的条目。
+        pub fn peekAt(self: *const Self, offset: usize) ?T {
+            const tail = self.tail.load(.acquire);
+            const head = self.head.load(.acquire);
+            if (tail >= head) return null;
+            const available = head - tail;
+            if (offset >= available) return null;
+            return self.buffer[(tail + offset) & self.mask];
+        }
+
         // 批量弹出多个元素到 out 切片中
         // 返回实际弹出的元素数量
         pub fn popBatch(self: *Self, out: []T) usize {
@@ -269,4 +280,18 @@ test "mpsc_queue: MpscQueue - FIFO order preserved" {
     }
 
     try std.testing.expect(queue.pop() == null);
+}
+
+test "mpsc_queue: peekAt exposes published entries without consuming" {
+    const allocator = std.testing.allocator;
+    var queue = try MpscQueue(u32).init(allocator, 4);
+    defer queue.deinit(allocator);
+    try std.testing.expect(queue.peekAt(0) == null);
+    try std.testing.expect(queue.push(10));
+    try std.testing.expect(queue.push(20));
+    try std.testing.expectEqual(@as(?u32, 10), queue.peekAt(0));
+    try std.testing.expectEqual(@as(?u32, 20), queue.peekAt(1));
+    try std.testing.expect(queue.peekAt(2) == null);
+    try std.testing.expectEqual(@as(?u32, 10), queue.pop());
+    try std.testing.expectEqual(@as(?u32, 20), queue.peekAt(0));
 }

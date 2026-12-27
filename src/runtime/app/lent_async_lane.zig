@@ -45,6 +45,8 @@ pub const LentAsyncSlot = struct {
     ingress: ?*app_context.AppContext = null,
     gate_index: usize = 0,
     in_use: bool = false,
+    /// 最近一次提交的单调时间戳；drain 线程独占写，供 P0 在途年龄观测。
+    submitted_ts_ns: u64 = 0,
 };
 
 /// 拷贝 TX(send_batch)的在途批次槽位。entries 直接保存 ShmDescriptor
@@ -61,6 +63,8 @@ pub const TxBatchSlot = struct {
     ingress: ?*app_context.AppContext = null,
     gate_index: usize = 0,
     in_use: bool = false,
+    /// 最近一次提交的单调时间戳；drain 线程独占写，供 P0 在途年龄观测。
+    submitted_ts_ns: u64 = 0,
 };
 
 pub const LentAsyncCounters = struct {
@@ -87,6 +91,12 @@ pub const LentAsyncState = struct {
     gates: [LENT_ASYNC_MAX_GATES]?*anyopaque = [_]?*anyopaque{null} ** LENT_ASYNC_MAX_GATES,
     /// 已投递未收割的 slot 数(drain 线程视角,单线程读写)。
     pending: usize = 0,
+    /// 供跨线程诊断读取的待收割槽位数镜像；仅在 submit/reap 转换时更新。
+    pending_visible: std.atomic.Value(u64) = .init(0),
+    /// 当前在途批次中最早提交的单调时间戳；0 表示无在途（P0 观测）。
+    oldest_pending_ts_ns: std.atomic.Value(u64) = .init(0),
+    /// 在途批次携带的应用数据总字节数（P0 TX 在途字节观测）。
+    inflight_bytes: std.atomic.Value(u64) = .init(0),
     /// 单消费者收割身份(MpscQueue.pop 只允许一个线程):正常由 drain 线程
     /// 持有;teardown 在 disable lane 后强制接管,再排空 done 队列。
     reap_claim: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -96,6 +106,10 @@ pub const LentAsyncState = struct {
 
     pub fn init(self: *LentAsyncState, allocator: std.mem.Allocator) !void {
         self.done = try LentDoneQueue.init(allocator, LENT_ASYNC_DONE_CAPACITY);
+        self.pending = 0;
+        self.pending_visible.store(0, .monotonic);
+        self.oldest_pending_ts_ns.store(0, .release);
+        self.inflight_bytes.store(0, .monotonic);
         self.free_top = 0;
         for (&self.slots) |*slot| {
             slot.in_use = false;
@@ -111,6 +125,49 @@ pub const LentAsyncState = struct {
     pub fn deinit(self: *LentAsyncState, allocator: std.mem.Allocator) void {
         if (self.done) |*q| q.deinit(allocator);
         self.done = null;
+        self.pending_visible.store(0, .monotonic);
+        self.oldest_pending_ts_ns.store(0, .release);
+        self.inflight_bytes.store(0, .monotonic);
+    }
+
+    /// 提交成功后更新跨线程可见的 pending/最老在途时间与在途字节（drain 线程独占）。
+    pub fn noteSubmitted(self: *LentAsyncState, now_ns: u64, batch_bytes: u64) void {
+        const previous = self.pending_visible.fetchAdd(1, .monotonic);
+        if (previous == 0) self.oldest_pending_ts_ns.store(now_ns, .release);
+        if (batch_bytes != 0) _ = self.inflight_bytes.fetchAdd(batch_bytes, .monotonic);
+    }
+
+    /// 收割后递减 pending/在途字节并按在途槽位刷新最老时间戳（drain 线程独占）。
+    pub fn noteReaped(self: *LentAsyncState, batch_bytes: u64) void {
+        if (batch_bytes != 0) _ = self.inflight_bytes.fetchSub(batch_bytes, .monotonic);
+        const previous = self.pending_visible.fetchSub(1, .monotonic);
+        if (previous <= 1) {
+            self.pending_visible.store(0, .monotonic);
+            self.oldest_pending_ts_ns.store(0, .release);
+            return;
+        }
+        self.refreshOldestPending();
+    }
+
+    pub fn refreshOldestPending(self: *LentAsyncState) void {
+        var oldest: u64 = 0;
+        for (&self.slots) |*slot| {
+            if (!slot.in_use) continue;
+            const ts = slot.submitted_ts_ns;
+            if (ts != 0 and (oldest == 0 or ts < oldest)) oldest = ts;
+        }
+        for (&self.txb_slots) |*slot| {
+            if (!slot.in_use) continue;
+            const ts = slot.submitted_ts_ns;
+            if (ts != 0 and (oldest == 0 or ts < oldest)) oldest = ts;
+        }
+        self.oldest_pending_ts_ns.store(oldest, .release);
+    }
+
+    pub fn oldestPendingAgeNs(self: *const LentAsyncState, now_ns: u64) u64 {
+        const ts = self.oldest_pending_ts_ns.load(.acquire);
+        if (ts == 0 or now_ns <= ts) return 0;
+        return now_ns - ts;
     }
 
     fn pushFree(self: *LentAsyncState, slot: *LentAsyncSlot) void {
@@ -137,11 +194,13 @@ pub const LentAsyncState = struct {
         slot.count = 0;
         slot.retry_prefix = false;
         slot.ingress = null;
+        slot.submitted_ts_ns = 0;
         return slot;
     }
 
     pub fn releaseSlot(self: *LentAsyncState, slot: *LentAsyncSlot) void {
         slot.in_use = false;
+        slot.submitted_ts_ns = 0;
         slot.command = .{ .kind = .send_lent_batch, .handle = 0, .data = &.{} };
         self.pushFree(slot);
     }
@@ -161,11 +220,13 @@ pub const LentAsyncState = struct {
         slot.count = 0;
         slot.retry_prefix = false;
         slot.ingress = null;
+        slot.submitted_ts_ns = 0;
         return slot;
     }
 
     pub fn releaseTxbSlot(self: *LentAsyncState, slot: *TxBatchSlot) void {
         slot.in_use = false;
+        slot.submitted_ts_ns = 0;
         slot.command = .{ .kind = .send_batch, .handle = 0, .data = &.{} };
         self.pushTxbFree(slot);
     }
@@ -277,4 +338,37 @@ test "lent_async_lane: done queue carries command and maps back to slot" {
     try testing.expectEqual(@as(usize, 2), back.count);
     // 容量不变量:done 容量 ≥ slot 总数,全池投递也不会 full。
     try testing.expect(queue.capacity() >= LENT_ASYNC_SLOTS);
+}
+
+test "lent_async_lane: pending diagnostics track bytes and oldest timestamp across reaps" {
+    var state = LentAsyncState{};
+    try state.init(testing.allocator);
+    defer state.deinit(testing.allocator);
+
+    const first = state.acquireSlot() orelse return error.TestUnexpectedResult;
+    const second = state.acquireSlot() orelse return error.TestUnexpectedResult;
+    first.submitted_ts_ns = 1000;
+    second.submitted_ts_ns = 2000;
+    state.pending = 2;
+    state.noteSubmitted(1000, 5);
+    state.noteSubmitted(2000, 7);
+    try testing.expectEqual(@as(u64, 2), state.pending_visible.load(.monotonic));
+    try testing.expectEqual(@as(u64, 12), state.inflight_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1000), state.oldest_pending_ts_ns.load(.acquire));
+    try testing.expectEqual(@as(u64, 200), state.oldestPendingAgeNs(1200));
+
+    state.releaseSlot(first);
+    state.pending -= 1;
+    state.noteReaped(5);
+    try testing.expectEqual(@as(u64, 1), state.pending_visible.load(.monotonic));
+    try testing.expectEqual(@as(u64, 7), state.inflight_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2000), state.oldest_pending_ts_ns.load(.acquire));
+    try testing.expectEqual(@as(u64, 50), state.oldestPendingAgeNs(2050));
+
+    state.releaseSlot(second);
+    state.pending -= 1;
+    state.noteReaped(7);
+    try testing.expectEqual(@as(u64, 0), state.pending_visible.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), state.inflight_bytes.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), state.oldest_pending_ts_ns.load(.acquire));
 }

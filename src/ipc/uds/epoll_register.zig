@@ -398,6 +398,10 @@ pub fn noteTxFdReady(fd: i32) bool {
         // shard 可能消费调度，而新生产者通知
         // 被随后的 eventfd 读取吞掉。
         drainEventFd(fd);
+        if (app.shard_direct_fd >= 0) {
+            if (app.app_context) |ctx| ctx.wakeAppWorkers();
+            return true;
+        }
         state.noteAppTxReady(app);
         return true;
     }
@@ -406,6 +410,10 @@ pub fn noteTxFdReady(fd: i32) bool {
     const app = conn_state.tables.conn_apps[slot.shard][slot.local_id] orelse return false;
     if (app.stopping.load(.acquire)) return false;
     drainEventFd(fd);
+    if (app.shard_direct_fd >= 0) {
+        if (app.app_context) |ctx| ctx.wakeAppWorkers();
+        return true;
+    }
     state.noteAppTxReady(app);
     return true;
 }

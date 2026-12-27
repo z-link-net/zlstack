@@ -126,6 +126,10 @@ pub const Config = struct {
     /// 仅 AF_XDP 后端生效；需重启生效。
     /// 环境变量 ZLSTACK_LENT_TX_ASYNC 可覆盖。
     lent_async_tx: bool = true,
+    /// 独立 Shard-Direct 数据面 region（P1/P2 预实现）：默认关闭，开启后 register_app
+    /// 可回置 NEG_CAP_SHARD_DIRECT 并按 shard_direct_attach 分配 region。
+    /// 环境变量 ZLSTACK_SHARD_DIRECT 可覆盖。
+    shard_direct_enabled: bool = false,
     /// TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。
     tx_zero_copy_mode: TxZeroCopyMode = .auto,
     /// 直接 UMEM 块借出高水位百分比（0..100）。空闲块 >= high 时切换到 zero_copy。
@@ -347,6 +351,10 @@ pub const Config = struct {
     timer_budget: u32 = 128,
     shm_delivery_budget: u32 = 256,
     tx_submit_budget: u32 = 256,
+    /// Shard-Direct copy TX 单轮字节预算（D2.6/D3.7；0 表示不额外限制）。
+    tx_submit_budget_bytes: u32 = 256 * 1024,
+    /// Shard-Direct copy TX 单轮时间预算（微秒；0 表示不额外限制）。
+    tx_submit_budget_time_us: u32 = 200,
     reclaim_budget: u32 = 256,
     advance_time_budget_us: u32 = 50,
     /// App worker 全量兜底回收间隔（毫秒）。

@@ -19,7 +19,9 @@ pub const AppStackManager = app_stack_manager_mod.AppStackManager;
 pub const getAppStackManager = app_stack_manager_mod.getAppStackManager;
 const app_stack_manager_mod = @import("app_stack_manager.zig");
 const app_context_drain_mod = @import("app_context_drain.zig");
+const shm_buffer_cache = @import("../../io/shm_buffer_cache.zig");
 const app_context_rx_drain_mod = @import("app_context_rx_drain.zig");
+const shard_direct_cleanup_mod = @import("shard_direct_cleanup.zig");
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 const build_options = @import("build_options");
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -164,12 +166,27 @@ pub const AppContext = struct {
     wake_fn: ?WakeFn = null,
     wake_user_data: ?*anyopaque = null,
     app_opaque: ?*anyopaque = null,
+    /// P3 D3.1: Shard-Direct region 已 attach，AppShard 直接消费 TX lane。
+    shard_direct_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// D3.7 Shard-Direct copy TX 观测（owner 批量累加）。
+    direct_tx_consumed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_retries: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_lane_age_ns_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_lane_age_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_send_ns_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_send_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_budget_yields: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_pending_full: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// W4: TCP 直达 SHM 批量提交开关（可回退到 W1 单条路径）。
     direct_shm_tcp_batch_enabled: bool = true,
     shm_rx_batch_stats_enabled: bool = false,
     shm_rx_batch_stats: [zabi.shm_pool.MAX_SHM_SHARDS]ShmRxBatchStats = @splat(.{}),
     rx_buf_cache: [zabi.shm_pool.MAX_SHM_SHARDS][SHARD_RX_BUF_CACHE_CAP]u32 = [_][SHARD_RX_BUF_CACHE_CAP]u32{[_]u32{0} ** SHARD_RX_BUF_CACHE_CAP} ** zabi.shm_pool.MAX_SHM_SHARDS,
     rx_buf_cache_count: [zabi.shm_pool.MAX_SHM_SHARDS]usize = [_]usize{0} ** zabi.shm_pool.MAX_SHM_SHARDS,
+    /// D4.6: 每 shard RX buffer 本地缓存计数（命中/refill/远端批量归还/水位/饥饿）。
+    rx_buf_cache_counters: [zabi.shm_pool.MAX_SHM_SHARDS]shm_buffer_cache.Counters = undefined,
 
     // 处理 worker 线程（每分片一个）
     worker_threads: []std.Thread = &.{},
@@ -190,6 +207,10 @@ pub const AppContext = struct {
     worker_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_busy_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_idle_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 实际调用 shardDriveBounded 的次数（区别于每轮计数的 worker_drive_calls）。
+    worker_effective_drive_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 观察到 engine timer deadline 已过期时的最大延迟（单调µs/ns，仅诊断）。
+    worker_timer_late_max_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_typed_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_raw_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_drive_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -408,6 +429,7 @@ pub const AppContext = struct {
             .worker_threads = worker_threads,
             .spawned_thread_count = 0,
         };
+        for (&self.rx_buf_cache_counters) |*c| c.* = .{};
         self.udp_delivery_gate.timeout_ns = @as(u64, cfg.udp_close_gate_timeout_ms) * std.time.ns_per_ms;
         // 用每分片上下文为每个分片的协议运行时设置 completion sink，
         // 使 recv_ready 事件路由到其属主分片。
@@ -504,6 +526,19 @@ pub const AppContext = struct {
         self.allocator.free(self.shard_completion_ctxs);
         self.shard_completion_ctxs = &.{};
         self.runtime_lease_states.deinit();
+        // D4.4: 停止 AppShard worker 后回收未消费的 direct TX 提交（copy buffer/lent chunk）。
+        if (self.app_opaque) |ptr| {
+            const app: *App = @ptrCast(@alignCast(ptr));
+            const queue_count: u32 = @max(self.stack_runtime.cfg.af_xdp_queue_count, 1);
+            for (self.stack_runtime.app_shards, 0..) |*shard, idx| {
+                shard_direct_cleanup_mod.releaseUnconsumedForShard(
+                    app,
+                    @intCast(idx),
+                    shard.direct_tx_pending[0..],
+                    queue_count,
+                );
+            }
+        }
         self.stack_runtime.deinit();
         self.allocator.destroy(self);
     }
@@ -561,6 +596,50 @@ pub const AppContext = struct {
     pub fn failureReason(self: *const AppContext) rx_batch_mod.Reason {
         const raw = self.last_failure_reason.load(.acquire);
         return if (raw <= @intFromEnum(rx_batch_mod.Reason.allocation_failed)) @enumFromInt(raw) else .none;
+    }
+
+    pub fn noteWorkerTimerLateMax(self: *AppContext, late_ns: u64) void {
+        var current = self.worker_timer_late_max_ns.load(.monotonic);
+        while (late_ns > current) {
+            current = self.worker_timer_late_max_ns.cmpxchgStrong(current, late_ns, .monotonic, .monotonic) orelse break;
+        }
+    }
+
+    pub const TxObservability = struct {
+        tx_retry_count: u64 = 0,
+        tx_retry_exhausted: u64 = 0,
+        tx_retry_stall_rounds: u64 = 0,
+        tx_retry_oldest_age_ns: u64 = 0,
+        lent_async_pending: u64 = 0,
+        lent_gate_backpressure: u64 = 0,
+        lent_slot_backpressure: u64 = 0,
+        lent_submitted_batches: u64 = 0,
+        lent_reaped_batches: u64 = 0,
+        lent_oldest_inflight_ns: u64 = 0,
+        lent_inflight_bytes: u64 = 0,
+    };
+
+    /// P0 低扰动观测：读取当前 App 的 TX 背压/在途状态。`now_ns` 由调用方
+    /// 采样一次，避免逐 App 重复读取时钟；App 未绑定时返回全零。
+    pub fn txObservability(self: *AppContext, now_ns: u64) TxObservability {
+        const opaque_ptr = self.app_opaque orelse return .{};
+        const app: *App = @ptrCast(@alignCast(opaque_ptr));
+        var obs = TxObservability{
+            .tx_retry_count = @intCast(app.txRetryCount()),
+            .tx_retry_exhausted = app.tx_retry_exhausted.load(.monotonic),
+            .tx_retry_stall_rounds = app.tx_retry_stall_rounds.load(.monotonic),
+            .tx_retry_oldest_age_ns = app.txRetryOldestAgeNs(now_ns),
+        };
+        if (app.lent_async) |la| {
+            obs.lent_async_pending = la.pending_visible.load(.monotonic);
+            obs.lent_gate_backpressure = la.counters.gate_backpressure.load(.monotonic);
+            obs.lent_slot_backpressure = la.counters.slot_backpressure.load(.monotonic);
+            obs.lent_submitted_batches = la.counters.submitted_batches.load(.monotonic);
+            obs.lent_reaped_batches = la.counters.reaped_batches.load(.monotonic);
+            obs.lent_oldest_inflight_ns = la.oldestPendingAgeNs(now_ns);
+            obs.lent_inflight_bytes = la.inflight_bytes.load(.monotonic);
+        }
+        return obs;
     }
 
     pub fn setWakeFn(self: *AppContext, wake_fn: WakeFn, user_data: *anyopaque) void {
@@ -776,6 +855,8 @@ pub const AppContext = struct {
         const count = @min(self.rx_buf_cache_count[shard_index], SHARD_RX_BUF_CACHE_CAP);
         if (count > 0) {
             app.shm_pool.releaseBufferBatch(self.rx_buf_cache[shard_index][0..count]);
+            _ = self.rx_buf_cache_counters[shard_index].remote_return_batches.fetchAdd(1, .monotonic);
+            _ = self.rx_buf_cache_counters[shard_index].remote_return_buffers.fetchAdd(count, .monotonic);
         }
         self.rx_buf_cache_count[shard_index] = 0;
     }
@@ -1155,6 +1236,9 @@ fn initTestDirectShmApp(tmp: *std.testing.TmpDir, path_buf: []u8, ring_cap: u32)
     app.stopping = std.atomic.Value(bool).init(false);
     app.pool_closed = false;
     app.runtime_conns_count = std.atomic.Value(usize).init(0);
+    app.shard_direct_fd = -1;
+    app.shard_direct_mapping = null;
+    app.shard_direct_layout = null;
     return app;
 }
 

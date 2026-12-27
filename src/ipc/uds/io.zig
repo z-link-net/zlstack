@@ -170,6 +170,7 @@ fn decodeHeader(raw: []const u8) !zabi.ipc.IpcHeader {
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
+        @intFromEnum(zabi.ipc.IpcMsgType.shard_direct_attach) => .shard_direct_attach,
         else => return error.InvalidHeader,
     };
     return .{
@@ -288,6 +289,13 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     if (msg_type == .share_umem) {
         // 成功时携带 1 个 UMEM memfd，失败时 0 个。
         if (fds.len > 1) return error.UnexpectedFdCount;
+        return;
+    }
+
+    if (msg_type == .shard_direct_attach) {
+        // 成功时最多携带 1 个 region memfd；失败时必须 0 个。
+        const is_success = std.mem.readInt(i32, payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        if (fds.len > 1 or (!is_success and fds.len != 0)) return error.UnexpectedFdCount;
         return;
     }
 

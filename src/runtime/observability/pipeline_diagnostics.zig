@@ -103,6 +103,63 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.protocol_stage_rx_tcp_syn,      info.protocol_stage_rx_tcp_payload,  info.protocol_rx_dropped_checksum_fail, info.protocol_rx_dropped_unsupported_proto, info.protocol_rx_dropped_invalid_frame,
             info.protocol_rx_dropped_batch_fail, info.protocol_rx_dropped_frame_fail,
         });
+        var exec_busy_buf: [runtime.APP_SHARD_DIAG_BUCKETS * 24]u8 = undefined;
+        var drain_busy_buf: [runtime.APP_SHARD_DIAG_BUCKETS * 24]u8 = undefined;
+        var lock_role_buf: [runtime.LOCK_CALLER_ROLES * 24]u8 = undefined;
+        var exec_busy_len: usize = 0;
+        var drain_busy_len: usize = 0;
+        var lock_role_len: usize = 0;
+        for (info.lock_without_owner_by_role) |role_count| {
+            const seg_role = std.fmt.bufPrint(lock_role_buf[lock_role_len..], "{d},", .{role_count}) catch break;
+            lock_role_len += seg_role.len;
+        }
+        for (0..runtime.APP_SHARD_DIAG_BUCKETS) |shard_i| {
+            const seg_busy = std.fmt.bufPrint(exec_busy_buf[exec_busy_len..], "{d},", .{info.exec_owner_busy_shards[shard_i]}) catch break;
+            exec_busy_len += seg_busy.len;
+            const seg_drain = std.fmt.bufPrint(drain_busy_buf[drain_busy_len..], "{d},", .{info.drain_busy_shards[shard_i]}) catch break;
+            drain_busy_len += seg_drain.len;
+        }
+        std.log.warn("APP_OWNERSHIP|app_id={d}|exec_busy={d}|exec_busy_shards=[{s}]|owner_mismatch={d}|mode_mismatch={d}|last_busy[callsite=0x{x},entry={d},this={d},other={d}]|lock_no_owner={d}|last_lock_no_owner_callsite=0x{x}|last_lock_no_owner_role={d}|lock_no_owner_by_role=[{s}]|drain_busy={d}|drain_busy_shards=[{s}]|rx_backlog={d}|rx_backlog_max={d}|rx_event_depth={d}|rx_lane_depth={d}|rx_lane_max_depth={d}|rx_ready_wait_rounds_max={d}|rx_ring_age_ms_max={d}|rx_ring_age_samples={d}", .{
+            info.app_id,
+            info.exec_owner_busy_total,
+            exec_busy_buf[0..exec_busy_len],
+            info.exec_owner_mismatch_total,
+            info.exec_mode_mismatch_total,
+            info.exec_last_busy_callsite,
+            info.exec_last_busy_entry,
+            info.exec_last_busy_this_thread,
+            info.exec_last_busy_other_thread,
+            info.lock_without_owner_total,
+            info.last_lock_without_owner_callsite,
+            info.last_lock_without_owner_role,
+            lock_role_buf[0..lock_role_len],
+            info.drain_busy_total,
+            drain_busy_buf[0..drain_busy_len],
+            info.rx_backlog_total,
+            info.rx_backlog_max_shard,
+            info.runtime_rx_event_depth,
+            info.rx_spsc_total_depth,
+            info.rx_spsc_max_depth,
+            info.rx_spsc_max_ready_wait_rounds,
+            info.rx_ring_age_max_ns / std.time.ns_per_ms,
+            info.rx_ring_age_samples,
+        });
+        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_pending={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}", .{
+            info.app_id,
+            info.tx_retry_count,
+            info.tx_retry_exhausted,
+            info.tx_retry_stall_rounds,
+            info.tx_retry_oldest_age_ns / std.time.ns_per_ms,
+            info.lent_async_pending,
+            info.lent_gate_backpressure,
+            info.lent_slot_backpressure,
+            info.lent_submitted_batches,
+            info.lent_reaped_batches,
+            info.lent_oldest_inflight_ns / std.time.ns_per_ms,
+            info.lent_inflight_bytes,
+            info.worker_effective_drive_calls,
+            info.worker_timer_late_max_ns / std.time.ns_per_ms,
+        });
         std.log.warn("APP_RX_ADOPTION|app_id={d}|adopted={d}", .{ info.app_id, info.rx_adoptions });
         std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{
             info.app_id,
@@ -265,6 +322,28 @@ fn emitAfXdpPipelineDiagnostics(rt: *runtime.StackRuntime) void {
             af.fill_level,     af.comp_level,                  af.rx_entries,                af.tx_entries,                      af.rx_seen_packets,     af.rx_dropped,         af.tx_ring_full,
             af.free_ring_full, af.free_ring_deferred_overflow, af.free_ring_reclaim_retries, af.free_ring_reclaim_terminal_fail, af.rx_chunk_claim_fail, af.rx_chunk_duplicate, af.rx_chunk_fill_return,
             af.umem_bytes,
+        });
+        const backend_snap = af_xdp_backend.debugBackendSnapshot();
+        const recv_avg_batch: u64 = if (backend_snap.recv_batch_calls > 0) backend_snap.recv_batch_pkts / backend_snap.recv_batch_calls else 0;
+        const send_avg_batch: u64 = if (backend_snap.send_batch_calls > 0) backend_snap.send_batch_pkts / backend_snap.send_batch_calls else 0;
+        std.log.warn("AF_XDP_BACKEND|recv_empty_polls={d}|recv_calls={d}|recv_pkts={d}|recv_avg={d}|send_calls={d}|send_pkts={d}|send_avg={d}|fill_starve={d}|poll_need_wakeup={d}|tx_wakeup_sendto={d}|poll_sys_calls={d}|poll_sys_total_us={d}|poll_sys_max_us={d}|drop={d}|free_flush={d}|free_kick={d}|comp_reclaimed={d}", .{
+            backend_snap.recv_empty_polls,
+            backend_snap.recv_batch_calls,
+            backend_snap.recv_batch_pkts,
+            recv_avg_batch,
+            backend_snap.send_batch_calls,
+            backend_snap.send_batch_pkts,
+            send_avg_batch,
+            backend_snap.fill_ring_starve,
+            backend_snap.poll_need_wakeup_calls,
+            backend_snap.tx_wakeup_sendto_calls,
+            backend_snap.poll_sys_calls,
+            backend_snap.poll_sys_time_total_ns / std.time.ns_per_us,
+            backend_snap.poll_sys_time_max_ns / std.time.ns_per_us,
+            backend_snap.drop_count,
+            backend_snap.free_ring_flush_calls,
+            backend_snap.free_ring_kick_calls,
+            backend_snap.completion_reclaimed,
         });
 
         // TX_COMPLETION_PIPELINE：每队列 completion + FreeRing + TX 环诊断

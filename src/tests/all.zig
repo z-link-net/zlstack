@@ -40,6 +40,10 @@ comptime {
     _ = @import("../io/tx_mailbox.zig");
     _ = @import("../io/owner_mailbox.zig");
     _ = @import("../io/tx_envelope.zig");
+    _ = @import("../io/shard_direct_primitives.zig");
+    _ = @import("../io/shm_buffer_cache.zig");
+    _ = @import("../io/app_drr_scheduler.zig");
+    _ = @import("../io/shard_direct_route.zig");
     _ = @import("../runtime/core/object_identity.zig");
     _ = @import("../runtime/app/app_handle.zig");
     _ = @import("../runtime/datapath/ingress_router.zig");
@@ -52,6 +56,8 @@ comptime {
     _ = @import("app_runtime_adapter_test.zig");
     _ = @import("app_binding_test.zig");
     _ = @import("lease_accounting_test.zig");
+    _ = @import("shard_direct_model_test.zig");
+    _ = @import("shard_direct_actor_test.zig");
     _ = @import("output_sink_test.zig");
     _ = @import("../dispatch/descriptor_dispatch.zig");
     _ = @import("../dispatch/flow_scheduler.zig");
@@ -66,8 +72,13 @@ comptime {
     _ = @import("../ipc/uds/io.zig");
     _ = @import("../ipc/uds/bind.zig");
     _ = @import("../ipc/uds/close_conn.zig");
+    _ = @import("../ipc/uds/shard_direct_attach.zig");
+    _ = @import("../runtime/app/shard_direct_consume.zig");
+    _ = @import("../runtime/app/shard_direct_cleanup.zig");
+    _ = @import("../runtime/datapath/lent_tx_accounting.zig");
     _ = @import("config_tier_test.zig");
     _ = @import("../observability/capacity_model.zig");
+    _ = @import("../observability/mgmt_writer.zig");
     _ = @import("../runtime/core/shard_gc.zig");
     _ = @import("app_crash_test.zig");
     _ = @import("phase1_perf_test.zig");

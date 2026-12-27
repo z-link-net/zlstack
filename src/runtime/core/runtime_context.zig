@@ -17,6 +17,7 @@ const runtime_rx_mailbox = @import("../../io/runtime_rx_mailbox.zig");
 const rx_owner_command = @import("../datapath/rx_owner_command.zig");
 const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const object_identity = @import("object_identity.zig");
+const lock_metrics = @import("protocol_lock_metrics.zig");
 const cache_line = @import("../../shared/cache_line.zig");
 const log = @import("../../common/log.zig");
 const swallowed = @import("../../common/swallowed.zig");
@@ -87,6 +88,51 @@ pub const RuntimeContext = struct {
         ExecutionOwnerMismatch,
         ExecutionModeMismatch,
         ExecutionNotEntered,
+    };
+
+    /// 区分执行入口，用于把 owner 冲突回指到具体调用路径（P0 低扰动观测）。
+    pub const ExecutionEntryKind = enum(u8) {
+        direct = 0,
+        tls = 1,
+        configured = 2,
+        configured_retry = 3,
+    };
+
+    /// 执行权冲突快照。仅在冲突/失配分支写入，成功热路径不增加额外原子写。
+    pub const ExecutionConflictDiag = struct {
+        owner_busy_total: u64 = 0,
+        owner_mismatch_total: u64 = 0,
+        mode_mismatch_total: u64 = 0,
+        last_busy_other_thread: u32 = 0,
+        last_busy_this_thread: u32 = 0,
+        last_busy_callsite: usize = 0,
+        last_busy_entry: u8 = @intFromEnum(ExecutionEntryKind.direct),
+        last_owner_mismatch_expected: u64 = 0,
+        last_owner_mismatch_configured: u64 = 0,
+        last_mode_mismatch_expected: u8 = 0,
+        last_mode_mismatch_configured: u8 = 0,
+        lock_without_owner_total: u64 = 0,
+        last_lock_without_owner_callsite: usize = 0,
+        last_lock_without_owner_role: u8 = 0,
+        lock_without_owner_by_role: [lock_metrics.CALLER_COUNT]u64 = [_]u64{0} ** lock_metrics.CALLER_COUNT,
+    };
+
+    const ExecutionConflictState = struct {
+        owner_busy_total: std.atomic.Value(u64) = .init(0),
+        owner_mismatch_total: std.atomic.Value(u64) = .init(0),
+        mode_mismatch_total: std.atomic.Value(u64) = .init(0),
+        last_busy_other_thread: std.atomic.Value(u32) = .init(0),
+        last_busy_this_thread: std.atomic.Value(u32) = .init(0),
+        last_busy_callsite: std.atomic.Value(usize) = .init(0),
+        last_busy_entry: std.atomic.Value(u8) = .init(@intFromEnum(ExecutionEntryKind.direct)),
+        last_owner_mismatch_expected: std.atomic.Value(u64) = .init(0),
+        last_owner_mismatch_configured: std.atomic.Value(u64) = .init(0),
+        last_mode_mismatch_expected: std.atomic.Value(u8) = .init(0),
+        last_mode_mismatch_configured: std.atomic.Value(u8) = .init(0),
+        lock_without_owner_total: std.atomic.Value(u64) = .init(0),
+        last_lock_without_owner_callsite: std.atomic.Value(usize) = .init(0),
+        last_lock_without_owner_role: std.atomic.Value(u8) = .init(0),
+        lock_without_owner_by_role: [lock_metrics.CALLER_COUNT]std.atomic.Value(u64) = [_]std.atomic.Value(u64){.init(0)} ** lock_metrics.CALLER_COUNT,
     };
 
     pub const TxSubmitError = error{
@@ -169,6 +215,8 @@ pub const RuntimeContext = struct {
     /// 每轮热路径,instructions 画像 self 2.38%)。
     exec_hot: ExecHot align(64) = .{},
     execution_pad: CacheLinePad = .{},
+    /// 独立 cache line：成功热路径只读/写 exec_hot，不触碰冲突诊断行。
+    exec_diag: ExecutionConflictState align(64) = .{},
 
     fn currentThreadKey() u64 {
         return @as(u64, @intCast(std.Thread.getCurrentId())) +% 1;
@@ -233,23 +281,63 @@ pub const RuntimeContext = struct {
         return @intFromPtr(ctx) == @intFromPtr(self);
     }
 
-    pub fn enterExecution(self: *RuntimeContext, owner_id: u64, mode: ExecutionMode) ExecutionError!void {
+    fn noteExecutionOwnerBusy(self: *RuntimeContext, actual: u64, thread_bits: u64, callsite: usize, entry: ExecutionEntryKind) void {
+        _ = self.exec_diag.owner_busy_total.fetchAdd(1, .monotonic);
+        self.exec_diag.last_busy_other_thread.store(@truncate(actual >> EXEC_THREAD_SHIFT), .monotonic);
+        self.exec_diag.last_busy_this_thread.store(@truncate(thread_bits >> EXEC_THREAD_SHIFT), .monotonic);
+        self.exec_diag.last_busy_callsite.store(callsite, .monotonic);
+        self.exec_diag.last_busy_entry.store(@intFromEnum(entry), .monotonic);
+    }
+
+    fn noteExecutionOwnerMismatch(self: *RuntimeContext, expected_owner: u64) void {
+        _ = self.exec_diag.owner_mismatch_total.fetchAdd(1, .monotonic);
+        self.exec_diag.last_owner_mismatch_expected.store(expected_owner, .monotonic);
+        self.exec_diag.last_owner_mismatch_configured.store(self.executionOwner(), .monotonic);
+    }
+
+    fn noteExecutionModeMismatch(self: *RuntimeContext, expected_mode: u8) void {
+        _ = self.exec_diag.mode_mismatch_total.fetchAdd(1, .monotonic);
+        self.exec_diag.last_mode_mismatch_expected.store(expected_mode, .monotonic);
+        self.exec_diag.last_mode_mismatch_configured.store(self.execution_mode.load(.acquire), .monotonic);
+    }
+
+    fn enterExecutionAt(
+        self: *RuntimeContext,
+        owner_id: u64,
+        mode: ExecutionMode,
+        callsite: usize,
+        entry: ExecutionEntryKind,
+    ) ExecutionError!void {
         const owner_key = try executionKey(owner_id);
         const mode_raw = @intFromEnum(mode);
         const st = &ExecutionTls.state;
         if (tlMatches(self)) {
-            if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
-            if (st.mode != mode_raw) return error.ExecutionModeMismatch;
+            if (st.owner_key != owner_key) {
+                self.noteExecutionOwnerMismatch(owner_id);
+                return error.ExecutionOwnerMismatch;
+            }
+            if (st.mode != mode_raw) {
+                self.noteExecutionModeMismatch(mode_raw);
+                return error.ExecutionModeMismatch;
+            }
             st.depth += 1;
             return;
         }
-        if (self.execution_owner.load(.acquire) != owner_key) return error.ExecutionOwnerMismatch;
-        if (self.execution_mode.load(.acquire) != mode_raw) return error.ExecutionModeMismatch;
+        if (self.execution_owner.load(.acquire) != owner_key) {
+            self.noteExecutionOwnerMismatch(owner_id);
+            return error.ExecutionOwnerMismatch;
+        }
+        if (self.execution_mode.load(.acquire) != mode_raw) {
+            self.noteExecutionModeMismatch(mode_raw);
+            return error.ExecutionModeMismatch;
+        }
         const thread_bits = packExecutionThread(currentThreadKey());
         // 直接用 cmpxchg 的结果替代前置 load：稳态 0→held 只需一次原子 RMW。
         if (self.exec_hot.execution_state.cmpxchgStrong(0, thread_bits | 1, .acq_rel, .acquire)) |actual| {
-            if ((actual >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT))
+            if ((actual >> EXEC_THREAD_SHIFT) != (thread_bits >> EXEC_THREAD_SHIFT)) {
+                self.noteExecutionOwnerBusy(actual, thread_bits, callsite, entry);
                 return error.ExecutionOwnerBusy;
+            }
             _ = self.exec_hot.execution_state.fetchAdd(1, .acq_rel);
         }
         if (st.depth == 0) {
@@ -258,6 +346,10 @@ pub const RuntimeContext = struct {
             st.mode = mode_raw;
             st.depth = 1;
         }
+    }
+
+    pub fn enterExecution(self: *RuntimeContext, owner_id: u64, mode: ExecutionMode) ExecutionError!void {
+        return self.enterExecutionAt(owner_id, mode, @returnAddress(), .direct);
     }
 
     pub fn leaveExecution(self: *RuntimeContext, owner_id: u64) ExecutionError!void {
@@ -324,32 +416,40 @@ pub const RuntimeContext = struct {
         const owner_key = try executionKey(owner_id);
         const st = &ExecutionTls.state;
         if (tlMatches(self)) {
-            if (st.owner_key != owner_key) return error.ExecutionOwnerMismatch;
+            if (st.owner_key != owner_key) {
+                self.noteExecutionOwnerMismatch(owner_id);
+                return error.ExecutionOwnerMismatch;
+            }
             st.depth += 1;
             return;
         }
-        try self.enterExecution(owner_id, self.executionMode());
+        try self.enterExecutionAt(owner_id, self.executionMode(), @returnAddress(), .tls);
     }
 
-    pub fn enterConfiguredExecution(self: *RuntimeContext) ExecutionError!u64 {
+    fn enterConfiguredExecutionAt(self: *RuntimeContext, callsite: usize, entry: ExecutionEntryKind) ExecutionError!u64 {
         if (tlMatches(self)) {
             const st = &ExecutionTls.state;
             const owner_id = st.owner_key - 1;
-            try self.enterExecution(owner_id, @enumFromInt(st.mode));
+            try self.enterExecutionAt(owner_id, @enumFromInt(st.mode), callsite, entry);
             return owner_id;
         }
         const owner_id = self.executionOwner();
         if (self.execution_owner.load(.acquire) == 0) return error.ExecutionOwnerUnbound;
-        try self.enterExecution(owner_id, self.executionMode());
+        try self.enterExecutionAt(owner_id, self.executionMode(), callsite, entry);
         return owner_id;
+    }
+
+    pub fn enterConfiguredExecution(self: *RuntimeContext) ExecutionError!u64 {
+        return self.enterConfiguredExecutionAt(@returnAddress(), .configured);
     }
 
     /// 有界重试进入执行上下文：另一个线程持有 execution 时（通常是 UDS
     /// TX drain 的 flushTx），短暂让出而不是让 App worker 丢弃整轮 RX drain。
     pub fn enterConfiguredExecutionRetry(self: *RuntimeContext, max_retries: usize) ExecutionError!u64 {
+        const callsite = @returnAddress();
         var retries: usize = 0;
         while (true) {
-            if (self.enterConfiguredExecution()) |owner_id| {
+            if (self.enterConfiguredExecutionAt(callsite, .configured_retry)) |owner_id| {
                 return owner_id;
             } else |err| {
                 if (err != error.ExecutionOwnerBusy or retries >= max_retries) return err;
@@ -362,6 +462,51 @@ pub const RuntimeContext = struct {
                     };
                 }
             }
+        }
+    }
+
+    pub fn executionConflictDiag(self: *const RuntimeContext) ExecutionConflictDiag {
+        return .{
+            .owner_busy_total = self.exec_diag.owner_busy_total.load(.monotonic),
+            .owner_mismatch_total = self.exec_diag.owner_mismatch_total.load(.monotonic),
+            .mode_mismatch_total = self.exec_diag.mode_mismatch_total.load(.monotonic),
+            .last_busy_other_thread = self.exec_diag.last_busy_other_thread.load(.monotonic),
+            .last_busy_this_thread = self.exec_diag.last_busy_this_thread.load(.monotonic),
+            .last_busy_callsite = self.exec_diag.last_busy_callsite.load(.monotonic),
+            .last_busy_entry = self.exec_diag.last_busy_entry.load(.monotonic),
+            .last_owner_mismatch_expected = self.exec_diag.last_owner_mismatch_expected.load(.monotonic),
+            .last_owner_mismatch_configured = self.exec_diag.last_owner_mismatch_configured.load(.monotonic),
+            .last_mode_mismatch_expected = self.exec_diag.last_mode_mismatch_expected.load(.monotonic),
+            .last_mode_mismatch_configured = self.exec_diag.last_mode_mismatch_configured.load(.monotonic),
+            .lock_without_owner_total = self.exec_diag.lock_without_owner_total.load(.monotonic),
+            .last_lock_without_owner_callsite = self.exec_diag.last_lock_without_owner_callsite.load(.monotonic),
+            .last_lock_without_owner_role = self.exec_diag.last_lock_without_owner_role.load(.monotonic),
+            .lock_without_owner_by_role = self.lockWithoutOwnerByRoleSnapshot(),
+        };
+    }
+
+    fn lockWithoutOwnerByRoleSnapshot(self: *const RuntimeContext) [lock_metrics.CALLER_COUNT]u64 {
+        var snapshot: [lock_metrics.CALLER_COUNT]u64 = undefined;
+        for (&self.exec_diag.lock_without_owner_by_role, 0..) |*counter, role| {
+            snapshot[role] = counter.load(.monotonic);
+        }
+        return snapshot;
+    }
+
+    /// 当前线程是否已进入本上下文执行区（TLS 保护）。供 lock/query 边界采样使用，
+    /// 不修改执行状态、不参与互斥判断。
+    pub fn executionHeldByCurrentThread(self: *const RuntimeContext) bool {
+        const st = &ExecutionTls.state;
+        return st.ctx == self and st.depth > 0;
+    }
+
+    /// 记录一次未持有本上下文 execution owner 的协议锁访问（仅诊断，不改变加锁行为）。
+    pub fn noteLockWithoutExecution(self: *RuntimeContext, callsite: usize, role: u8) void {
+        _ = self.exec_diag.lock_without_owner_total.fetchAdd(1, .monotonic);
+        self.exec_diag.last_lock_without_owner_callsite.store(callsite, .monotonic);
+        self.exec_diag.last_lock_without_owner_role.store(role, .monotonic);
+        if (role < lock_metrics.CALLER_COUNT) {
+            _ = self.exec_diag.lock_without_owner_by_role[role].fetchAdd(1, .monotonic);
         }
     }
 
@@ -889,6 +1034,53 @@ test "runtime_context: runtime context serializes Engine execution by binding ow
     try std.testing.expectEqual(@as(u32, 0), context.executionDepth());
     try context.revokeExecutionOwner(41);
     try std.testing.expectEqual(@as(u64, 0), context.executionOwner());
+}
+
+test "runtime_context: execution conflicts record sampled thread, caller, and mode details" {
+    var context = try RuntimeContext.init(std.testing.allocator, 11);
+    defer context.deinit();
+
+    try context.configureExecutionOwner(41, .colocated_queue_owner);
+    try std.testing.expectError(error.ExecutionOwnerMismatch, context.enterExecution(42, .colocated_queue_owner));
+    try std.testing.expectError(error.ExecutionModeMismatch, context.enterExecution(41, .cross_core_app_worker));
+    var diag = context.executionConflictDiag();
+    try std.testing.expectEqual(@as(u64, 1), diag.owner_mismatch_total);
+    try std.testing.expectEqual(@as(u64, 1), diag.mode_mismatch_total);
+    try std.testing.expectEqual(@as(u64, 42), diag.last_owner_mismatch_expected);
+    try std.testing.expectEqual(@as(u64, 41), diag.last_owner_mismatch_configured);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(RuntimeContext.ExecutionMode.cross_core_app_worker)), diag.last_mode_mismatch_expected);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(RuntimeContext.ExecutionMode.colocated_queue_owner)), diag.last_mode_mismatch_configured);
+
+    try std.testing.expect(!context.executionHeldByCurrentThread());
+    context.noteLockWithoutExecution(0x1234, @intFromEnum(lock_metrics.Caller.mgmt));
+    diag = context.executionConflictDiag();
+    try std.testing.expectEqual(@as(u64, 1), diag.lock_without_owner_total);
+    try std.testing.expectEqual(@as(usize, 0x1234), diag.last_lock_without_owner_callsite);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(lock_metrics.Caller.mgmt)), diag.last_lock_without_owner_role);
+    try std.testing.expectEqual(@as(u64, 1), diag.lock_without_owner_by_role[@intFromEnum(lock_metrics.Caller.mgmt)]);
+
+    try context.enterExecution(41, .colocated_queue_owner);
+    try std.testing.expect(context.executionHeldByCurrentThread());
+    const Probe = struct {
+        fn run(ctx: *RuntimeContext, busy: *std.atomic.Value(bool)) void {
+            _ = ctx.enterConfiguredExecution() catch |err| {
+                if (err == error.ExecutionOwnerBusy) busy.store(true, .release);
+                return;
+            };
+        }
+    };
+    var busy_seen = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{ &context, &busy_seen });
+    thread.join();
+    try std.testing.expect(busy_seen.load(.acquire));
+    diag = context.executionConflictDiag();
+    try std.testing.expectEqual(@as(u64, 1), diag.owner_busy_total);
+    try std.testing.expect(diag.last_busy_callsite != 0);
+    try std.testing.expect(diag.last_busy_this_thread != 0);
+    try std.testing.expect(diag.last_busy_other_thread != 0);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(RuntimeContext.ExecutionEntryKind.configured)), diag.last_busy_entry);
+    try context.leaveExecution(41);
+    try std.testing.expect(!context.executionHeldByCurrentThread());
 }
 
 test "runtime_context: runtime context accepts worker zero through namespaced owner key" {

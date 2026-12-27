@@ -4,6 +4,7 @@
 //! 新流选择规则，而不暴露 Engine、SessionTable、lane 或物理 QueueOwner 指针。
 
 const std = @import("std");
+const zlink = @import("zlink");
 const identity = @import("../core/object_identity.zig");
 const app_protocol_runtime = @import("app_protocol_runtime.zig");
 
@@ -134,6 +135,70 @@ pub const Factory = struct {
     }
 };
 
+/// Shard-Direct copy TX 消费中的未完成提交（TCP partial/WouldBlock 重试）。
+pub const DirectTxPending = struct {
+    active: bool = false,
+    lane_index: u32 = 0,
+    position: u64 = 0,
+    conn_id: u64 = 0,
+    buf_index: u32 = 0,
+    offset: u32 = 0,
+    len: u32 = 0,
+    sent: u32 = 0,
+    enqueue_ns: u64 = 0,
+    generation: u32 = 0,
+    is_lent: bool = false,
+    lent_queue: u32 = 0,
+    /// D6.7: 无 credit/部分发送后的下次重试时间（0 表示立即可重试）。
+    next_retry_ns: u64 = 0,
+    /// UDP 描述符（conn_id 为编码目标，不参与 TCP close barrier）。
+    is_udp: bool = false,
+    /// 同连接后续 pending 链：-1 表示无，否则指向下一个 pending 槽位。
+    next_same_conn: i16 = -1,
+    /// 是否被同连接更早的 pending 阻挡（阻挡期间不得发送/重试）。
+    has_older: bool = false,
+};
+
+/// 与 shard_direct_shm.MAX_LANES（64）一致：每 lane 至多一个 pending 头。
+/// 索引使用 lane_index，保证同一 lane/连接后缀顺序且不阻塞其他 lane。
+pub const MAX_DIRECT_TX_PENDING: usize = 64;
+
+/// D3.4: AppShard→QueueOwner TX-ready 背压暂存环容量。
+/// 仅暂存已从 Engine flushTx 取出的 PacketBuf 指针；环满则停止继续 flush
+/// Engine TX，形成协议侧背压，不再因 mailbox 满静默丢弃已接受 TCP 字节。
+pub const TX_READY_PENDING_CAPACITY: usize = 256;
+
+pub const TxReadyPending = struct {
+    entries: [TX_READY_PENDING_CAPACITY]?*zlink.buffer.PacketBuf = [_]?*zlink.buffer.PacketBuf{null} ** TX_READY_PENDING_CAPACITY,
+    head: usize = 0,
+    len: usize = 0,
+
+    pub fn push(self: *TxReadyPending, packet: *zlink.buffer.PacketBuf) bool {
+        if (self.len >= TX_READY_PENDING_CAPACITY) return false;
+        self.entries[(self.head + self.len) & (TX_READY_PENDING_CAPACITY - 1)] = packet;
+        self.len += 1;
+        return true;
+    }
+
+    pub fn peek(self: *const TxReadyPending) ?*zlink.buffer.PacketBuf {
+        if (self.len == 0) return null;
+        return self.entries[self.head];
+    }
+
+    pub fn pop(self: *TxReadyPending) ?*zlink.buffer.PacketBuf {
+        if (self.len == 0) return null;
+        const packet = self.entries[self.head];
+        self.entries[self.head] = null;
+        self.head = (self.head + 1) & (TX_READY_PENDING_CAPACITY - 1);
+        self.len -= 1;
+        return packet;
+    }
+
+    pub fn freeSlots(self: *const TxReadyPending) usize {
+        return TX_READY_PENDING_CAPACITY - self.len;
+    }
+};
+
 /// 每分片协议运行时，拥有独立的 Engine、SessionTable 与 worker。
 /// 每个 AppShardRuntime 拥有自己的 AppProtocolRuntime（其内含一个
 /// 带独立 Engine、SessionTable 与 protocol_lock 的 RuntimeContext）。
@@ -143,11 +208,86 @@ pub const AppShardRuntime = struct {
     is_running: std.atomic.Value(bool),
     shard_index: u16,
     rx_consumer_token: u64,
+    /// D3.7: 多 worker lane 轮转游标（仅本 AppShard owner 线程读写）。
+    direct_tx_cursor: u16 = 0,
+    /// D3.4: TX-ready 背压暂存（仅 AppShard owner 线程消费，teardown 回收）。
+    tx_ready_pending: TxReadyPending = .{},
+    tx_ready_backpressure_events: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// D6.7: 每 lane 独立 pending（索引 = lane_index），单 lane 阻塞不阻塞其他 lane。
+    direct_tx_pending: [MAX_DIRECT_TX_PENDING]DirectTxPending = [_]DirectTxPending{.{}} ** MAX_DIRECT_TX_PENDING,
 
     const RX_NO_CONSUMER: u64 = 0;
 
     pub fn deinit(self: *AppShardRuntime) void {
+        while (self.tx_ready_pending.pop()) |packet| {
+            if (packet.free_cb) |cb| {
+                cb(packet);
+            } else if (self.protocol.context.protocolEngine()) |engine| {
+                engine.pool.free(packet);
+            }
+        }
         self.protocol.deinit();
+    }
+
+    pub fn hasTxReadyPending(self: *const AppShardRuntime) bool {
+        return self.tx_ready_pending.len != 0;
+    }
+
+    pub fn hasDirectPending(self: *const AppShardRuntime) bool {
+        for (&self.direct_tx_pending) |*p| {
+            if (p.active) return true;
+        }
+        return false;
+    }
+
+    pub fn hasDirectPendingForConn(self: *const AppShardRuntime, conn_id: u64) bool {
+        for (&self.direct_tx_pending) |*p| {
+            if (p.active and p.conn_id == conn_id) return true;
+        }
+        return false;
+    }
+
+    pub fn hasTcpDirectPendingForConn(self: *const AppShardRuntime, conn_id: u64) bool {
+        for (&self.direct_tx_pending) |*p| {
+            if (p.active and !p.is_udp and p.conn_id == conn_id) return true;
+        }
+        return false;
+    }
+
+    pub fn allocDirectPendingSlot(self: *AppShardRuntime) ?usize {
+        for (&self.direct_tx_pending, 0..) |*p, idx| {
+            if (!p.active) return idx;
+        }
+        return null;
+    }
+
+    /// 将新 pending 槽位挂到同连接 pending 链尾部；已有更早 pending 时置 has_older。
+    pub fn attachDirectPendingConn(self: *AppShardRuntime, slot: usize) void {
+        const conn_id = self.direct_tx_pending[slot].conn_id;
+        var head_idx: ?usize = null;
+        for (&self.direct_tx_pending, 0..) |*p, idx| {
+            if (idx != slot and p.active and p.conn_id == conn_id) {
+                head_idx = idx;
+                break;
+            }
+        }
+        const head = head_idx orelse return;
+        var tail = head;
+        var guard: usize = 0;
+        while (self.direct_tx_pending[tail].next_same_conn >= 0 and guard < self.direct_tx_pending.len) : (guard += 1) {
+            tail = @intCast(self.direct_tx_pending[tail].next_same_conn);
+        }
+        self.direct_tx_pending[tail].next_same_conn = @intCast(slot);
+        self.direct_tx_pending[slot].has_older = true;
+    }
+
+    /// 清除 pending 槽位并让同连接下一个 pending 变为可运行。
+    pub fn detachDirectPending(self: *AppShardRuntime, slot: usize) void {
+        const next = self.direct_tx_pending[slot].next_same_conn;
+        if (next >= 0 and @as(usize, @intCast(next)) < self.direct_tx_pending.len) {
+            self.direct_tx_pending[@intCast(next)].has_older = false;
+        }
+        self.direct_tx_pending[slot] = .{};
     }
 
     pub fn rxConsumerId(self: *const AppShardRuntime) u64 {
@@ -191,4 +331,28 @@ test "app_shard: AppShard quota is isolated and stale generation fails closed" {
     try std.testing.expectError(error.StaleGeneration, factory.tryReserve(.{ .app = app, .shard_index = 0, .generation = 99 }, .rx));
     try factory.release(a, .rx);
     try std.testing.expectEqual(@as(u32, 0), factory.usageFor(a).?.rx);
+}
+test "app_shard: TX-ready pending ring is bounded and preserves FIFO across wrap" {
+    var ring = TxReadyPending{};
+    var bytes = [_]u8{0} ** 8;
+    var packets: [TX_READY_PENDING_CAPACITY + 4]zlink.buffer.PacketBuf = undefined;
+    for (0..packets.len) |i| {
+        packets[i] = zlink.buffer.PacketBuf.init(&bytes);
+    }
+    for (0..TX_READY_PENDING_CAPACITY) |i| {
+        try std.testing.expect(ring.push(&packets[i]));
+    }
+    try std.testing.expect(!ring.push(&packets[TX_READY_PENDING_CAPACITY]));
+    try std.testing.expectEqual(@as(usize, 0), ring.freeSlots());
+    // 消耗 3 个再压回 3 个验证环绕与 FIFO。
+    for (0..3) |i| {
+        try std.testing.expectEqual(&packets[i], ring.pop().?);
+    }
+    try std.testing.expect(ring.push(&packets[TX_READY_PENDING_CAPACITY]));
+    try std.testing.expect(ring.push(&packets[TX_READY_PENDING_CAPACITY + 1]));
+    try std.testing.expect(ring.push(&packets[TX_READY_PENDING_CAPACITY + 2]));
+    try std.testing.expectEqual(&packets[3], ring.peek().?);
+    var popped: usize = 3;
+    while (ring.pop() != null) popped += 1;
+    try std.testing.expectEqual(TX_READY_PENDING_CAPACITY + 3, popped);
 }

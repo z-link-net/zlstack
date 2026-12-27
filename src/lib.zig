@@ -49,6 +49,8 @@ pub const io = struct {
     pub const tx_envelope = @import("io/tx_envelope.zig");
     pub const tx_mailbox = @import("io/tx_mailbox.zig");
     pub const owner_mailbox = @import("io/owner_mailbox.zig");
+    pub const shard_direct_primitives = @import("io/shard_direct_primitives.zig");
+    pub const shard_direct_route = @import("io/shard_direct_route.zig");
 };
 pub const dispatch = struct {
     pub const descriptor_dispatch = @import("dispatch/descriptor_dispatch.zig");

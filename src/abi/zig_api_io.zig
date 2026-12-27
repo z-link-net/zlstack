@@ -239,6 +239,7 @@ pub fn submitLentBatchAsync(app: *@import("../ipc/uds/app.zig").App, entries: []
         res.lane_unready = true;
         return res;
     }
+    const submitted_ns = pipeline.monotonicNowNs();
     var start: usize = 0;
     while (start < items.len) {
         const proto = stack_rt.protocolForHandle(items[start].handle) orelse stack_rt.protocol;
@@ -248,6 +249,8 @@ pub fn submitLentBatchAsync(app: *@import("../ipc/uds/app.zig").App, entries: []
             if (p2 != proto) break;
         }
         const n = end - start;
+        var batch_bytes: u64 = 0;
+        for (items[start..end]) |item| batch_bytes += @intCast(item.data.len);
         const gate = lent_lane.LentAsyncState.gateForShard(@as(usize, proto.shard_index));
         const slot = la.acquireSlot() orelse {
             start = end;
@@ -268,6 +271,7 @@ pub fn submitLentBatchAsync(app: *@import("../ipc/uds/app.zig").App, entries: []
         slot.retry_prefix = retry_prefix;
         slot.ingress = gctx;
         slot.count = n;
+        slot.submitted_ts_ns = submitted_ns;
         @memcpy(slot.entries[0..n], entries[start..end]);
         @memcpy(slot.items[0..n], items[start..end]);
         slot.command = .{
@@ -287,6 +291,7 @@ pub fn submitLentBatchAsync(app: *@import("../ipc/uds/app.zig").App, entries: []
             continue;
         };
         la.pending += 1;
+        la.noteSubmitted(submitted_ns, batch_bytes);
         _ = la.counters.submitted_batches.fetchAdd(1, .monotonic);
         _ = la.counters.submitted_items.fetchAdd(@intCast(n), .monotonic);
         for (start..end) |i| res.submitted_mask[i] = true;
@@ -328,6 +333,7 @@ pub fn submitCopyBatchAsync(app: *@import("../ipc/uds/app.zig").App, descs: []co
         res.lane_unready = true;
         return res;
     }
+    const submitted_ns = pipeline.monotonicNowNs();
     var start: usize = 0;
     while (start < items.len) {
         const proto = stack_rt.protocolForHandle(items[start].handle) orelse stack_rt.protocol;
@@ -337,6 +343,8 @@ pub fn submitCopyBatchAsync(app: *@import("../ipc/uds/app.zig").App, descs: []co
             if (p2 != proto) break;
         }
         const n = end - start;
+        var batch_bytes: u64 = 0;
+        for (items[start..end]) |item| batch_bytes += @intCast(item.data.len);
         const gate = lent_lane.LentAsyncState.gateForShard(@as(usize, proto.shard_index));
         const slot = la.acquireTxbSlot() orelse {
             start = end;
@@ -362,6 +370,7 @@ pub fn submitCopyBatchAsync(app: *@import("../ipc/uds/app.zig").App, descs: []co
         slot.retry_prefix = retry_prefix;
         slot.ingress = gctx;
         slot.count = n;
+        slot.submitted_ts_ns = submitted_ns;
         @memcpy(slot.entries[0..n], descs[start..end]);
         @memcpy(slot.items[0..n], items[start..end]);
         slot.command = .{
@@ -381,6 +390,7 @@ pub fn submitCopyBatchAsync(app: *@import("../ipc/uds/app.zig").App, descs: []co
             continue;
         };
         la.pending += 1;
+        la.noteSubmitted(submitted_ns, batch_bytes);
         _ = la.counters.submitted_batches.fetchAdd(1, .monotonic);
         _ = la.counters.submitted_items.fetchAdd(@intCast(n), .monotonic);
         for (start..end) |i| res.submitted_mask[i] = true;

@@ -529,6 +529,23 @@ fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_
     state.wakeAllTxDispatch();
     app.waitForProducers();
 
+    // D4.4: AppShard worker 已停止；在 lend outstanding/quarantine 评估前
+    // 回收 direct TX 的 pending 与未消费 lane（copy buffer/lent chunk），
+    // 否则残留 app_borrowed chunk 会使 retainIfLendOutstanding 永久保留 App。
+    if (app.app_context) |ctx| {
+        if (app.shard_direct_fd >= 0) {
+            const queue_count: u32 = @max(ctx.stack_runtime.cfg.af_xdp_queue_count, 1);
+            for (ctx.stack_runtime.app_shards, 0..) |*shard, idx| {
+                @import("../../runtime/app/shard_direct_cleanup.zig").releaseUnconsumedForShard(
+                    app,
+                    @intCast(idx),
+                    shard.direct_tx_pending[0..],
+                    queue_count,
+                );
+            }
+        }
+    }
+
     // 这仅检测此刻观察到的锁与租约；它并不能
     // 证明继承映射在未观察到时处于静默。
     // 在连接或 buffer 拆除可能触碰 pool 前保留。

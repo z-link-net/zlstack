@@ -408,6 +408,8 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.timer_budget) |v| cfg.timer_budget = v;
     if (g.shm_delivery_budget) |v| cfg.shm_delivery_budget = v;
     if (g.tx_submit_budget) |v| cfg.tx_submit_budget = v;
+    if (g.tx_submit_budget_bytes) |v| cfg.tx_submit_budget_bytes = v;
+    if (g.tx_submit_budget_time_us) |v| cfg.tx_submit_budget_time_us = v;
     if (g.reclaim_budget) |v| cfg.reclaim_budget = v;
     if (g.advance_time_budget_us) |v| cfg.advance_time_budget_us = v;
     if (g.reclaim_full_interval_ms) |v| cfg.reclaim_full_interval_ms = v;
@@ -829,6 +831,7 @@ fn loadTomlFile(alloc: std.mem.Allocator, cfg: *Config) void {
 /// 由 load() 抽取：全部 Config 字段的环境变量覆盖循环（纯搬移）。
 fn applyEnvFieldOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_LENT_TX_ASYNC")) |v| cfg.lent_async_tx = parseBool(v, cfg.lent_async_tx);
+    if (getEnv("ZLSTACK_SHARD_DIRECT")) |v| cfg.shard_direct_enabled = parseBool(v, cfg.shard_direct_enabled);
     if (getEnv("ZLSTACK_WORKER_IDLE_SPIN_COUNT")) |v| cfg.worker_idle_spin_count = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.worker_idle_spin_count;
     // 环境变量统一通过 inline for 加载（支持所有标量字段和枚举类型）
     // 优先级：环境变量 > TOML 文件 > 默认值

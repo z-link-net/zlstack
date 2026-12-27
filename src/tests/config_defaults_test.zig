@@ -26,6 +26,8 @@ test "config_defaults: stage budgets are independent bounded defaults" {
     try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.tx_submit_budget);
+    try std.testing.expectEqual(@as(u32, 256 * 1024), cfg.tx_submit_budget_bytes);
+    try std.testing.expectEqual(@as(u32, 200), cfg.tx_submit_budget_time_us);
     try std.testing.expectEqual(@as(u32, 256), cfg.reclaim_budget);
     try std.testing.expect(cfg.advance_time_budget_us > 0);
 }

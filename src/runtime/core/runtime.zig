@@ -70,6 +70,8 @@ pub const DebugListenerInfo = debug_mod.DebugListenerInfo;
 pub const DebugAfXdpInfo = debug_mod.DebugAfXdpInfo;
 pub const DebugRuntimeInfo = debug_mod.DebugRuntimeInfo;
 pub const DebugAppRuntimeInfo = debug_mod.DebugAppRuntimeInfo;
+pub const APP_SHARD_DIAG_BUCKETS = debug_mod.APP_SHARD_DIAG_BUCKETS;
+pub const LOCK_CALLER_ROLES = debug_mod.LOCK_CALLER_ROLES;
 pub const DebugAppRuntimeSnapshot = debug_mod.DebugAppRuntimeSnapshot;
 pub const DebugIoPlaneInfo = debug_mod.DebugIoPlaneInfo;
 

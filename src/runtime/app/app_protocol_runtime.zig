@@ -221,6 +221,9 @@ pub const AppProtocolRuntime = struct {
     completion_user_data: ?*anyopaque = null,
     reclaim_conn_fn: ?ReclaimConnFn = null,
     reclaim_conn_user_data: ?*anyopaque = null,
+    /// D3.6: close 命令 barrier；返回 true 时暂不执行该连接 close，等待前序 TX 消费。
+    close_barrier_fn: ?*const fn (user_data: ?*anyopaque, shard_index: u16, conn_id: u64) bool = null,
+    close_barrier_user_data: ?*anyopaque = null,
     protocol_lock: std.atomic.Mutex = .unlocked,
     lock_stats: lock_metrics.LockMetrics = .{},
     /// 同步命令在完成前由调用方以值方式拥有；有界队列只转移指针，
@@ -752,6 +755,15 @@ pub const AppProtocolRuntime = struct {
         return protocol_command_lane.drainProtocolCommands(self, budget);
     }
 
+    pub fn setCloseBarrier(
+        self: *AppProtocolRuntime,
+        barrier_fn: ?*const fn (user_data: ?*anyopaque, shard_index: u16, conn_id: u64) bool,
+        user_data: ?*anyopaque,
+    ) void {
+        self.close_barrier_fn = barrier_fn;
+        self.close_barrier_user_data = user_data;
+    }
+
     /// App worker 空闲路径使用的非阻塞探测，用于判断已注册的睡眠
     /// 是否仍可能存在未排空的命令边沿。
     pub fn hasPendingProtocolCommands(self: *AppProtocolRuntime) bool {
@@ -1140,10 +1152,15 @@ pub const AppProtocolRuntime = struct {
     }
 
     pub fn lockProtocol(self: *AppProtocolRuntime) void {
+        // 调用方角色在获取时一次读取（threadlocal），P0 诊断与既有锁统计共用同一角色。
+        const caller = lock_metrics.currentCaller();
+        // P0 诊断：记录未持有 execution owner 的协议锁路径（例如 IO/UDS/mgmt 读取），
+        // 仅做 TLS 读取与采样计数，不改变锁语义。
+        if (!self.context.executionHeldByCurrentThread()) {
+            self.context.noteLockWithoutExecution(@returnAddress(), @intFromEnum(caller));
+        }
         const sample_hold = (protocol_lock_sample_tick & PROTOCOL_LOCK_SAMPLE_MASK) == 0;
         protocol_lock_sample_tick +%= 1;
-        // 调用方角色在获取时一次读取（threadlocal），下面三类计数均按它落组。
-        const caller = lock_metrics.currentCaller();
         const caller_stats = &self.lock_stats.by_caller[@intFromEnum(caller)];
         if (!self.protocol_lock.tryLock()) {
             _ = self.lock_stats.contended_acquires.fetchAdd(1, .monotonic);
@@ -1217,3 +1234,33 @@ pub const AppProtocolRuntime = struct {
         };
     }
 };
+
+test "app_protocol_runtime: close barrier defers close until copy TX pending clears" {
+    const testing = std.testing;
+    const cfg = config.Config{ .backend = .tap };
+    const runtime = try AppProtocolRuntime.create(testing.allocator, try AppRuntimeHandle.init(0x8022, 1), 0, cfg);
+    defer runtime.deinit();
+    const Barrier = struct {
+        var block: bool = true;
+        fn check(_: ?*anyopaque, shard_index: u16, conn_id: u64) bool {
+            _ = shard_index;
+            _ = conn_id;
+            return block;
+        }
+    };
+    Barrier.block = true;
+    runtime.setCloseBarrier(Barrier.check, null);
+    runtime.enableProtocolCommandLane();
+    defer runtime.disableProtocolCommandLane();
+
+    var command = ProtocolCommand{ .kind = .close, .handle = 0x1234, .data = &.{} };
+    try runtime.enqueueProtocolCommand(&command);
+    try testing.expectEqual(@as(usize, 0), try runtime.drainProtocolCommands(8));
+    try testing.expect(!command.done.load(.acquire));
+    try testing.expect(runtime.hasPendingProtocolCommands());
+
+    Barrier.block = false;
+    try testing.expectEqual(@as(usize, 1), try runtime.drainProtocolCommands(8));
+    try testing.expect(command.done.load(.acquire));
+    try testing.expect(command.result_error != null);
+}

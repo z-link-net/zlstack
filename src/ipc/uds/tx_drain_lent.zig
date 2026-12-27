@@ -299,6 +299,7 @@ test "tx_drain: lent TX error paths - partial copy fallback, backpressure, fatal
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
 
@@ -397,6 +398,7 @@ test "tx_drain: lent TX retry exhaustion accounts failed and unreclaimed descrip
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
 

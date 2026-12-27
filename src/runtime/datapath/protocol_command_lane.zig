@@ -150,11 +150,28 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
     const prev_caller = app_protocol_runtime.enterLockCaller(.control);
     defer app_protocol_runtime.exitLockCaller(prev_caller);
     var command_items: [app_protocol_runtime.PROTOCOL_COMMAND_BATCH_CAPACITY]?*ProtocolCommand = undefined;
+    var pop_limit: usize = @min(command_items.len, budget, app_protocol_runtime.PROTOCOL_COMMAND_LOCK_SLICE);
+    if (self.close_barrier_fn) |barrier| {
+        var idx: usize = 0;
+        while (idx < pop_limit) : (idx += 1) {
+            const maybe_command = self.command_lane.queue.peekAt(idx) orelse break;
+            if (maybe_command) |command| {
+                if (command.kind == .close and barrier(self.close_barrier_user_data, self.shard_index, command.handle)) {
+                    pop_limit = idx;
+                    break;
+                }
+            }
+        }
+    }
+    if (pop_limit == 0) {
+        self.finishProtocolCommandWake();
+        return 0;
+    }
     const count = blk: {
         _ = self.command_lane.admissions.fetchAdd(1, .seq_cst);
         defer _ = self.command_lane.admissions.fetchSub(1, .seq_cst);
         if (self.command_lane.state.load(.seq_cst) != .enabled) return 0;
-        const popped = self.command_lane.queue.popBatch(command_items[0..@min(command_items.len, budget, app_protocol_runtime.PROTOCOL_COMMAND_LOCK_SLICE)]);
+        const popped = self.command_lane.queue.popBatch(command_items[0..pop_limit]);
         var inflight: usize = 0;
         for (command_items[0..popped]) |maybe_command| {
             if (maybe_command != null) inflight += 1;

@@ -9,6 +9,7 @@ const accept = @import("accept.zig");
 const connect = @import("connect.zig");
 const close_conn = @import("close_conn.zig");
 const handoff = @import("handoff.zig");
+const shard_direct_attach = @import("shard_direct_attach.zig");
 
 // server.zig 直接到达 app 拆除入口。
 pub const cleanupAppByFd = @import("cleanup.zig").cleanupAppByFd;
@@ -42,6 +43,70 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
             defer if (app) |owned| owned.releaseProducer();
             var resp = zabi.ipc.SetTlsCryptoResp{ .status = @intFromEnum(zabi.Error.NOT_SUPPORTED) };
             try io.writeIpcResponseToAppOrFd(app, fd, .set_tls_crypto, @ptrCast(&resp), @sizeOf(zabi.ipc.SetTlsCryptoResp));
+        },
+
+        .shard_direct_attach => {
+            const req = try io.decodePayload(zabi.ipc.ShardDirectAttachReq, &record);
+            const app_opt = @import("state.zig").retainAppByFdOnWorker(worker_id, fd);
+            defer if (app_opt) |owned| owned.releaseProducer();
+            var resp = zabi.ipc.ShardDirectAttachResp{};
+            if (app_opt) |app| {
+                const cfg = cfg_injection.get();
+                if (!cfg.shard_direct_enabled) {
+                    resp.status = @intFromEnum(zabi.Error.NOT_SUPPORTED);
+                } else if (app.shard_direct_fd >= 0) {
+                    resp.status = @intFromEnum(zabi.Error.INVALID);
+                } else {
+                    var shard_count: usize = @max(@as(usize, cfg.app_shard_count), 1);
+                    if (app.app_context) |ctx| {
+                        const len = ctx.stack_runtime.app_shards.len;
+                        if (len > 0) shard_count = len;
+                    }
+                    const worker_count: usize = @intCast(@max(app.worker_count, 1));
+                    const generation: u64 = if (app.app_runtime_handle) |handle| handle.generation else 0;
+                    const attached = shard_direct_attach.create(
+                        @intCast(app.app_id),
+                        generation,
+                        worker_count,
+                        shard_count,
+                        req.requested_layout_version,
+                        req.ring_capacity,
+                    ) catch |err| blk: {
+                        resp.status = @intFromEnum(shard_direct_attach.toZabiError(err));
+                        break :blk null;
+                    };
+                    if (attached) |attached_value| {
+                        var attachment = attached_value;
+                        var transferred = false;
+                        defer {
+                            if (!transferred) attachment.destroy();
+                        }
+                        resp = .{
+                            .status = @intFromEnum(zabi.Error.SUCCESS),
+                            .worker_count = attachment.layout.worker_count,
+                            .shard_count = attachment.layout.shard_count,
+                            .lane_count = @intCast(attachment.layout.lane_count),
+                            .ring_capacity = attachment.layout.ring_capacity,
+                            .slot_stride = attachment.layout.slot_stride,
+                            .region_size = @intCast(attachment.layout.total_size),
+                            .layout_hash = attachment.layout.layout_hash,
+                            .lanes_offset = @intCast(attachment.layout.lanes_offset),
+                            .slots_offset = @intCast(attachment.layout.slots_offset),
+                        };
+                        var out_fds = [_]i32{attachment.fd};
+                        try io.writeIpcResponseToAppOrFdWithFds(app_opt, fd, .shard_direct_attach, @ptrCast(&resp), @sizeOf(zabi.ipc.ShardDirectAttachResp), out_fds[0..]);
+                        app.shard_direct_fd = attachment.fd;
+                        app.shard_direct_mapping = attachment.mapping;
+                        app.shard_direct_layout = attachment.layout;
+                        if (app.app_context) |ctx| ctx.shard_direct_active.store(true, .release);
+                        transferred = true;
+                        return;
+                    }
+                }
+            } else {
+                resp.status = @intFromEnum(zabi.Error.CLOSED);
+            }
+            try io.writeIpcResponseToAppOrFd(app_opt, fd, .shard_direct_attach, @ptrCast(&resp), @sizeOf(zabi.ipc.ShardDirectAttachResp));
         },
 
         .bind_port => {

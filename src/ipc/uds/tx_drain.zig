@@ -207,6 +207,7 @@ test "tx_drain: full retry FIFO does not return unowned lent chunks" {
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
     const alias = app.shm_pool.allocBuffer().?;
@@ -231,6 +232,7 @@ test "tx_drain: preservePoppedSuffix queues mixed descriptors after existing ret
     app.tx_retry_head = app_mod.TX_RETRY_CAPACITY - 1;
     app.tx_retry_tail = app_mod.TX_RETRY_CAPACITY - 1;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
 
     const older = ShmDescriptor{ .conn_id = 700, .buf_index = 0, .offset = 9, .len = 3, .flags = 0x20 };
@@ -419,6 +421,7 @@ test "tx_drain: App TX failed retry batch stays before unconsumed retries after 
     app.tx_retry_head = app_mod.TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = app_mod.TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 44, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 55, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
@@ -473,6 +476,7 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
     app.tx_retry_head = app_mod.TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = app_mod.TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_exhausted = .init(0);
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 44, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
 
@@ -515,6 +519,9 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
 /// 这解决了连接关闭后 TX eventfd 被关闭导致 noteAppTxReady 不被调用、
 /// SHM TX ring 不被排空的问题（282 响应卡住 → 连接超时）。
 pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) void {
+    // P3 D3.1: Shard-Direct App 由 AppShard 直接消费新 region lane，
+    // 旧业务 TX 提交环不再由 IO/UDS drain 路径读取。
+    if (app.shard_direct_fd >= 0) return;
     if (!app.has_shm_pool or app.pool_closed) return;
     _ = state_obs.counters.tx_flush_calls.fetchAdd(1, .monotonic);
     var did_dispatch = false;
@@ -1041,4 +1048,115 @@ fn drainTxTrafficSlow(shard_idx: u16, cfg: *const config.Config, tick: u32, due:
     const copy_count = state.retainDrainApps(shard_idx, &local_apps);
     if (due) for (local_apps[0..copy_count]) |app| drainUdpArpRetries(app, now_ns);
     return drainRetainedApps(shard_idx, force_scan, &local_apps, copy_count, do_sample, cfg);
+}
+
+test "tx_drain: retry oldest-age stamp tracks empty to non-empty and clears on drain" {
+    const testing = std.testing;
+    var app: App = undefined;
+    app.tx_retry_lock = .{};
+    app.tx_retry_head = 0;
+    app.tx_retry_tail = 0;
+    app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
+    app.tx_retry_exhausted = .init(0);
+
+    const probe_ns = @import("../../common/util.zig").monotonicNowNs() + 5 * std.time.ns_per_ms;
+    try testing.expectEqual(@as(u64, 0), app.txRetryOldestAgeNs(probe_ns));
+    try testing.expect(app.enqueueTxRetry(.{ .conn_id = 501, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
+    const after_enqueue_ns = @import("../../common/util.zig").monotonicNowNs() + 5 * std.time.ns_per_ms;
+    try testing.expect(app.txRetryOldestAgeNs(after_enqueue_ns) >= 5 * std.time.ns_per_ms);
+    var desc: ShmDescriptor = undefined;
+    try testing.expect(app.dequeueTxRetry(&desc));
+    try testing.expectEqual(@as(u64, 0), app.txRetryOldestAgeNs(after_enqueue_ns));
+    try testing.expectEqual(@as(u64, 0), app.tx_retry_first_ns.load(.acquire));
+}
+
+test "tx_drain: concurrent close and IO drain retry access preserves FIFO accounting" {
+    const testing = std.testing;
+    var app: App = undefined;
+    app.tx_retry_lock = .{};
+    app.tx_retry_head = 0;
+    app.tx_retry_tail = 0;
+    app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
+    app.tx_retry_exhausted = .init(0);
+
+    const Shared = struct {
+        app: *App,
+        consumed: std.atomic.Value(u64) = .init(0),
+        consumed_sum: std.atomic.Value(u64) = .init(0),
+        duplicate_or_invalid: std.atomic.Value(bool) = .init(false),
+        producers_done: std.atomic.Value(bool) = .init(false),
+        seen: [64]std.atomic.Value(u64) = [_]std.atomic.Value(u64){.init(0)} ** 64,
+
+        fn markSeen(self: *@This(), conn_id: u64) void {
+            const producer = conn_id / 1_000_000;
+            const seq = conn_id % 1_000_000;
+            if ((producer != 1 and producer != 2) or seq >= 2000) {
+                self.duplicate_or_invalid.store(true, .release);
+                return;
+            }
+            const index: usize = @intCast((producer - 1) * 2000 + seq);
+            const word = index / 64;
+            const bit: u6 = @intCast(index % 64);
+            const mask = @as(u64, 1) << bit;
+            if ((self.seen[word].fetchOr(mask, .acq_rel) & mask) != 0)
+                self.duplicate_or_invalid.store(true, .release);
+        }
+
+        fn produce(self: *@This(), producer_id: u64) void {
+            var seq: u64 = 0;
+            while (seq < 2000) {
+                const desc = ShmDescriptor{
+                    .conn_id = producer_id * 1_000_000 + seq,
+                    .buf_index = 0,
+                    .offset = 0,
+                    .len = 1,
+                    .flags = 0,
+                };
+                if (self.app.enqueueTxRetry(desc)) {
+                    seq += 1;
+                    continue;
+                }
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+        }
+
+        fn consume(self: *@This()) void {
+            var desc: ShmDescriptor = undefined;
+            while (true) {
+                if (self.app.dequeueTxRetry(&desc)) {
+                    _ = self.consumed.fetchAdd(1, .monotonic);
+                    _ = self.consumed_sum.fetchAdd(desc.conn_id, .monotonic);
+                    self.markSeen(desc.conn_id);
+                } else if (self.producers_done.load(.acquire) and self.app.txRetryCount() == 0) {
+                    return;
+                } else {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            }
+        }
+    };
+    var shared = Shared{ .app = &app };
+    const producer_one = try std.Thread.spawn(.{}, Shared.produce, .{ &shared, 1 });
+    const producer_two = try std.Thread.spawn(.{}, Shared.produce, .{ &shared, 2 });
+    const consumer_one = try std.Thread.spawn(.{}, Shared.consume, .{&shared});
+    const consumer_two = try std.Thread.spawn(.{}, Shared.consume, .{&shared});
+    producer_one.join();
+    producer_two.join();
+    shared.producers_done.store(true, .release);
+    consumer_one.join();
+    consumer_two.join();
+
+    var expected_sum: u64 = 0;
+    var producer_id: u64 = 1;
+    while (producer_id <= 2) : (producer_id += 1) {
+        var seq: u64 = 0;
+        while (seq < 2000) : (seq += 1) expected_sum += producer_id * 1_000_000 + seq;
+    }
+    try testing.expectEqual(@as(u64, 4000), shared.consumed.load(.monotonic));
+    try testing.expectEqual(expected_sum, shared.consumed_sum.load(.monotonic));
+    try testing.expect(!shared.duplicate_or_invalid.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), app.txRetryCount());
+    try testing.expectEqual(@as(u64, 0), app.tx_retry_first_ns.load(.acquire));
 }
