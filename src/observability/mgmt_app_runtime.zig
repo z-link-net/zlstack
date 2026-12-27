@@ -218,13 +218,14 @@ pub fn writeAppRuntimeJson(writer: anytype, rt: *runtime.StackRuntime) void {
         }) catch {
             swallowed.note(.mgmt_io);
         };
-        writer.print(",\"rx_buf_cache_local_hits\":{d},\"rx_buf_cache_refill_batches\":{d},\"rx_buf_cache_refill_starvation\":{d},\"rx_buf_cache_remote_return_batches\":{d},\"rx_buf_cache_remote_return_buffers\":{d},\"rx_buf_cache_occupancy_max\":{d},\"failure_reason\":\"{s}\",\"physical_owners\":[", .{
+        writer.print(",\"rx_buf_cache_local_hits\":{d},\"rx_buf_cache_refill_batches\":{d},\"rx_buf_cache_refill_starvation\":{d},\"rx_buf_cache_remote_return_batches\":{d},\"rx_buf_cache_remote_return_buffers\":{d},\"rx_buf_cache_occupancy_max\":{d},\"direct_tx_pending_max\":{d},\"failure_reason\":\"{s}\",\"physical_owners\":[", .{
             info.rx_buf_cache_local_hits,
             info.rx_buf_cache_refill_batches,
             info.rx_buf_cache_refill_starvation,
             info.rx_buf_cache_remote_return_batches,
             info.rx_buf_cache_remote_return_buffers,
             info.rx_buf_cache_occupancy_max,
+            info.direct_tx_pending_max,
             @tagName(info.failure_reason),
         }) catch {
             swallowed.note(.mgmt_io);

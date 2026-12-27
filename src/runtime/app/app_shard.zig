@@ -208,13 +208,20 @@ pub const AppShardRuntime = struct {
     is_running: std.atomic.Value(bool),
     shard_index: u16,
     rx_consumer_token: u64,
+    /// D5.4: AppShard owner 线程 id（0 表示尚未绑定）；用于调用边界断言。
+    owner_thread_id: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     /// D3.7: 多 worker lane 轮转游标（仅本 AppShard owner 线程读写）。
     direct_tx_cursor: u16 = 0,
     /// D3.4: TX-ready 背压暂存（仅 AppShard owner 线程消费，teardown 回收）。
     tx_ready_pending: TxReadyPending = .{},
     tx_ready_backpressure_events: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// D6.7: 每 lane 独立 pending（索引 = lane_index），单 lane 阻塞不阻塞其他 lane。
+    /// D6.7/D6.5: pending slab；active mask 避免空闲 App 每轮全表扫描 64 槽位。
     direct_tx_pending: [MAX_DIRECT_TX_PENDING]DirectTxPending = [_]DirectTxPending{.{}} ** MAX_DIRECT_TX_PENDING,
+    direct_tx_pending_mask: u64 = 0,
+    /// pending slab 满背压后的短暂退避截止时间，避免 lane 仍有数据但无法转 pending 时忙自旋。
+    direct_tx_backoff_until_ns: u64 = 0,
+    /// D6.5: pending 槽位历史高水位（用于限额/容量基线）。
+    direct_pending_high_water: u32 = 0,
 
     const RX_NO_CONSUMER: u64 = 0;
 
@@ -233,39 +240,66 @@ pub const AppShardRuntime = struct {
         return self.tx_ready_pending.len != 0;
     }
 
-    pub fn hasDirectPending(self: *const AppShardRuntime) bool {
-        for (&self.direct_tx_pending) |*p| {
-            if (p.active) return true;
+    pub fn bindOwnerThread(self: *AppShardRuntime) void {
+        if (@import("builtin").os.tag == .linux) {
+            self.owner_thread_id.store(@intCast(@import("std").os.linux.gettid()), .release);
         }
-        return false;
+    }
+
+    pub fn isOwnerThread(self: *const AppShardRuntime) bool {
+        if (@import("builtin").os.tag != .linux) return true;
+        const owner = self.owner_thread_id.load(.acquire);
+        if (owner == 0) return true;
+        return owner == @as(i32, @intCast(@import("std").os.linux.gettid()));
+    }
+
+    pub fn hasDirectPending(self: *const AppShardRuntime) bool {
+        return self.direct_tx_pending_mask != 0;
+    }
+
+    pub fn directPendingCount(self: *const AppShardRuntime) usize {
+        return @popCount(self.direct_tx_pending_mask);
     }
 
     pub fn hasDirectPendingForConn(self: *const AppShardRuntime, conn_id: u64) bool {
-        for (&self.direct_tx_pending) |*p| {
+        var mask = self.direct_tx_pending_mask;
+        while (mask != 0) {
+            const slot: usize = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const p = &self.direct_tx_pending[slot];
             if (p.active and p.conn_id == conn_id) return true;
         }
         return false;
     }
 
     pub fn hasTcpDirectPendingForConn(self: *const AppShardRuntime, conn_id: u64) bool {
-        for (&self.direct_tx_pending) |*p| {
+        var mask = self.direct_tx_pending_mask;
+        while (mask != 0) {
+            const slot: usize = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const p = &self.direct_tx_pending[slot];
             if (p.active and !p.is_udp and p.conn_id == conn_id) return true;
         }
         return false;
     }
 
     pub fn allocDirectPendingSlot(self: *AppShardRuntime) ?usize {
-        for (&self.direct_tx_pending, 0..) |*p, idx| {
-            if (!p.active) return idx;
-        }
-        return null;
+        const free = ~self.direct_tx_pending_mask;
+        if (free == 0) return null;
+        const slot: usize = @intCast(@ctz(free));
+        if (slot >= MAX_DIRECT_TX_PENDING) return null;
+        return slot;
     }
 
     /// 将新 pending 槽位挂到同连接 pending 链尾部；已有更早 pending 时置 has_older。
     pub fn attachDirectPendingConn(self: *AppShardRuntime, slot: usize) void {
         const conn_id = self.direct_tx_pending[slot].conn_id;
         var head_idx: ?usize = null;
-        for (&self.direct_tx_pending, 0..) |*p, idx| {
+        var mask = self.direct_tx_pending_mask;
+        while (mask != 0) {
+            const idx: usize = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const p = &self.direct_tx_pending[idx];
             if (idx != slot and p.active and p.conn_id == conn_id) {
                 head_idx = idx;
                 break;
@@ -287,6 +321,7 @@ pub const AppShardRuntime = struct {
         if (next >= 0 and @as(usize, @intCast(next)) < self.direct_tx_pending.len) {
             self.direct_tx_pending[@intCast(next)].has_older = false;
         }
+        self.direct_tx_pending_mask &= ~(@as(u64, 1) << @intCast(slot));
         self.direct_tx_pending[slot] = .{};
     }
 

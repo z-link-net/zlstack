@@ -540,6 +540,7 @@ fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_
                     app,
                     @intCast(idx),
                     shard.direct_tx_pending[0..],
+                    &shard.direct_tx_pending_mask,
                     queue_count,
                 );
             }

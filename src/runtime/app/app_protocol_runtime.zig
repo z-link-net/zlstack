@@ -575,6 +575,10 @@ pub const AppProtocolRuntime = struct {
         return app_protocol_send.sendLocked(self, handle, data);
     }
 
+    pub fn sendResolvedLocked(self: *AppProtocolRuntime, conn_id: u64, data: []const u8) !usize {
+        return app_protocol_send.sendResolvedLocked(self, conn_id, data);
+    }
+
     pub fn sendTo(self: *AppProtocolRuntime, handle_or_port: u64, dst_ip: u32, dst_port: u16, data: []const u8) !usize {
         return app_protocol_send.sendTo(self, handle_or_port, dst_ip, dst_port, data);
     }
@@ -641,6 +645,10 @@ pub const AppProtocolRuntime = struct {
     /// producer 引用，完成归还时由 LentTxMailbox 归还路径 release。
     pub fn sendLentLocked(self: *AppProtocolRuntime, app: *uds_app.App, handle: u64, chunk_idx: u32, generation: u32, data: []const u8) !SendLentResult {
         return app_protocol_io.sendLentLocked(self, app, handle, chunk_idx, generation, data);
+    }
+
+    pub fn sendLentResolvedLocked(self: *AppProtocolRuntime, app: *uds_app.App, conn_id: u64, chunk_idx: u32, generation: u32, data: []const u8) !SendLentResult {
+        return app_protocol_io.sendLentResolvedLocked(self, app, conn_id, chunk_idx, generation, data);
     }
 
     /// 向 AppShard 属主提交一次同步发送。生产者保留输入切片直到本函数返回，

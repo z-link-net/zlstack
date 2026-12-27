@@ -232,18 +232,14 @@ pub fn sendLentLocked(self: anytype, app: *uds_app.App, handle: u64, chunk_idx: 
         std.log.err("AppProtocolRuntime.sendLentLocked decodeConn failed handle=0x{x} err={any}", .{ handle, err });
         return error.BadFd;
     };
-    const session = self.context.sessions.getConn(conn_id) orelse {
-        std.log.err("AppProtocolRuntime.sendLentLocked getConn failed conn_id={}", .{conn_id});
-        return error.BadFd;
-    };
-    const zconn = session.zlink_conn orelse {
-        std.log.err("AppProtocolRuntime.sendLentLocked zlink_conn is null for conn_id={}", .{conn_id});
-        return error.BadFd;
-    };
-    const engine = self.context.protocolEngine() orelse {
-        std.log.err("AppProtocolRuntime.sendLentLocked protocolEngine is null", .{});
-        return error.NotSupported;
-    };
+    return sendLentResolvedLocked(self, app, conn_id, chunk_idx, generation, data);
+}
+
+/// shard-direct 消费端已解析连接：跳过二次 decode，语义与 sendLentLocked 相同。
+pub fn sendLentResolvedLocked(self: anytype, app: *uds_app.App, conn_id: u64, chunk_idx: u32, generation: u32, data: []const u8) !SendLentResult {
+    const session = self.context.sessions.getConn(conn_id) orelse return error.BadFd;
+    const zconn = session.zlink_conn orelse return error.BadFd;
+    const engine = self.context.protocolEngine() orelse return error.NotSupported;
 
     const af_xdp = @import("../../backend/af_xdp/main.zig");
     const queue_count = @max(self.cfg.af_xdp_queue_count, 1);
@@ -284,7 +280,7 @@ pub fn sendLentLocked(self: anytype, app: *uds_app.App, handle: u64, chunk_idx: 
         if (err == error.NotSupported) {
             // 单个借出 chunk 无法承载拆分式 TCP 发送。拷贝路径报告载荷
             // 字节，因此 drain 可按序保留并重试该借出描述符未发送的剩余部分。
-            const copy_res = self.sendLocked(handle, data);
+            const copy_res = self.sendResolvedLocked(conn_id, data);
             _ = app.shm_pool.transitionChunkState(lend_queue, chunk_idx, generation, .protocol_owned, .app_borrowed, @truncate(app.app_id), app.appGeneration());
             const copy_sent = copy_res catch |copy_err| return copy_err;
             return SendLentResult{

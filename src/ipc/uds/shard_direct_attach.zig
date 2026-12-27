@@ -144,3 +144,18 @@ test "shard_direct_attach: invalid geometry and version rejected" {
     try std.testing.expectError(error.InvalidArgument, create(1, 1, 2, 2, 0, 300));
     try std.testing.expectError(error.InvalidArgument, create(1, 1, 16, 16, 0, 0));
 }
+
+test "shard_direct_attach: destroy closes memfd and is idempotent" {
+    var attachment = try create(5, 9, 1, 1, 0, 0);
+    const fd = attachment.fd;
+    try std.testing.expect(fd >= 0);
+    const before = std.os.linux.fcntl(fd, 1, 0);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(before));
+    attachment.destroy();
+    try std.testing.expectEqual(@as(i32, -1), attachment.fd);
+    const after = std.os.linux.fcntl(fd, 1, 0);
+    try std.testing.expectEqual(std.os.linux.E.BADF, std.os.linux.errno(after));
+    // 二次 destroy 必须是无操作，不能重复 munmap/close。
+    attachment.destroy();
+    try std.testing.expectEqual(@as(i32, -1), attachment.fd);
+}

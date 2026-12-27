@@ -69,6 +69,7 @@ comptime {
     _ = @import("../ipc/uds/delivery_route.zig");
     // 将服务器级完成/重试回归保留在生产测试图中。
     _ = @import("../ipc/uds/server.zig");
+    _ = @import("../ipc/uds/register.zig");
     _ = @import("../ipc/uds/io.zig");
     _ = @import("../ipc/uds/bind.zig");
     _ = @import("../ipc/uds/close_conn.zig");

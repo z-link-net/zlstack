@@ -8,6 +8,8 @@ const app_handle_mod = @import("app_handle.zig");
 const completion = @import("../../core/completion.zig");
 const zlink = @import("zlink");
 const PacketBuf = zlink.buffer.PacketBuf;
+const zabi = @import("zlstack_abi");
+const App = @import("../../ipc/uds/app.zig").App;
 const Mutex = @import("../../ipc/uds/app.zig").Mutex;
 const rx_batch_mod = @import("../datapath/rx_batch.zig");
 const runtime_debug_mod = @import("../core/runtime_debug.zig");
@@ -18,6 +20,22 @@ const worker_util = @import("../worker/worker_util.zig");
 const shard_direct_consume = @import("shard_direct_consume.zig");
 
 const AppContext = app_context_mod.AppContext;
+
+/// 把 AppShard worker 的 futex 睡眠状态发布到共享池 flags 的 per-worker
+/// 位图，供 zlcore 在 shard-direct 模式下跳过“无 worker 睡眠”的 eventfd
+/// 通知；睡眠边沿才写 flags，不进入逐包路径。
+fn markAppShardSleeping(ctx: *AppContext, shard_index: usize, sleeping: bool) void {
+    if (!ctx.shard_direct_active.load(.acquire)) return;
+    const raw = ctx.getApp() orelse return;
+    const app: *App = @ptrCast(@alignCast(raw));
+    if (!app.has_shm_pool or app.pool_closed) return;
+    const bit = zabi.shm_pool.ShmWakeFlags.appWorkerSleepingBit(shard_index) orelse return;
+    if (sleeping) {
+        _ = app.shm_pool.header.flags.fetchOr(bit, .seq_cst);
+    } else {
+        _ = app.shm_pool.header.flags.fetchAnd(~bit, .seq_cst);
+    }
+}
 
 pub const AppStackManager = struct {
     pub const RUNTIME_ID_BASE: u16 = 0x8000;
@@ -360,6 +378,7 @@ pub const AppStackManager = struct {
             std.log.info("App Worker {} started for app {} shard {} (launcher affinity)", .{ shard_id, ctx.app_id, shard_index });
         }
         const shard = ctx.stack_runtime.shardRuntime(shard_index);
+        shard.bindOwnerThread();
         shard.protocol.setCloseBarrier(shardDirectCloseBarrier, @ptrCast(ctx));
 
         var idle_streak: usize = 0;
@@ -674,6 +693,7 @@ pub const AppStackManager = struct {
                     );
 
                     if (sleep_ns > 0) {
+                        markAppShardSleeping(ctx, shard_index, true);
                         if (shard_index < ctx.worker_sleeping.len) {
                             ctx.worker_sleeping[shard_index].store(true, .seq_cst);
                         }
@@ -712,6 +732,7 @@ pub const AppStackManager = struct {
                         } else {
                             std.atomic.spinLoopHint();
                         }
+                        markAppShardSleeping(ctx, shard_index, false);
                         if (shard_index < ctx.worker_sleeping.len) {
                             ctx.worker_sleeping[shard_index].store(false, .seq_cst);
                         }
@@ -1117,6 +1138,9 @@ pub const AppStackManager = struct {
             info.direct_tx_send_ns_max = ctx.direct_tx_send_ns_max.load(.monotonic);
             info.direct_tx_budget_yields = ctx.direct_tx_budget_yields.load(.monotonic);
             info.direct_tx_pending_full = ctx.direct_tx_pending_full.load(.monotonic);
+            for (ctx.stack_runtime.app_shards) |*shard| {
+                info.direct_tx_pending_max = @max(info.direct_tx_pending_max, shard.direct_pending_high_water);
+            }
             for (&ctx.rx_buf_cache_counters) |*c| {
                 info.rx_buf_cache_local_hits += c.local_hits.load(.monotonic);
                 info.rx_buf_cache_refill_batches += c.refill_batches.load(.monotonic);

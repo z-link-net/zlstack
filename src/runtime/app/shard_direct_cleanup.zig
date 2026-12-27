@@ -31,6 +31,7 @@ pub fn releaseUnconsumedForShard(
     app: *App,
     shard_index: u16,
     pending_slots: []app_shard_mod.DirectTxPending,
+    pending_mask: *u64,
     queue_count_in: u32,
 ) void {
     if (app.shard_direct_fd < 0) return;
@@ -82,6 +83,7 @@ pub fn releaseUnconsumedForShard(
     for (pending_slots) |*pending| {
         releasePendingSlot(app, pending);
     }
+    pending_mask.* = 0;
 }
 
 test "shard_direct_cleanup: returns pending and unconsumed copy buffers and lent chunks" {
@@ -157,8 +159,10 @@ test "shard_direct_cleanup: returns pending and unconsumed copy buffers and lent
         .len = 8,
         .sent = 0,
     };
-    releaseUnconsumedForShard(&app, 0, pending_slots[0..], 1);
+    var pending_mask: u64 = 1;
+    releaseUnconsumedForShard(&app, 0, pending_slots[0..], &pending_mask, 1);
     try testing.expect(!pending_slots[0].active);
+    try testing.expectEqual(@as(u64, 0), pending_mask);
     try testing.expectEqual(@as(u64, 2), lane.read_index.load(.acquire));
     try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_a].load(.acquire));
     try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_b].load(.acquire));
@@ -174,8 +178,10 @@ test "shard_direct_cleanup: returns pending and unconsumed copy buffers and lent
         .is_lent = true,
         .lent_queue = 0,
     };
-    releaseUnconsumedForShard(&app, 0, pending_slots[0..], 1);
+    pending_mask = 1;
+    releaseUnconsumedForShard(&app, 0, pending_slots[0..], &pending_mask, 1);
     try testing.expect(!pending_slots[0].active);
+    try testing.expectEqual(@as(u64, 0), pending_mask);
     try testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
     try testing.expect(zabi.shm_pool.lendFreeStackSnapshotComplete(app.shm_pool.header, app.shm_pool.lend_stack, 0));
 }

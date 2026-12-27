@@ -78,6 +78,7 @@ pub const TomlConfig = struct {
         tx_submit_budget: ?u32 = null,
         tx_submit_budget_bytes: ?u32 = null,
         tx_submit_budget_time_us: ?u32 = null,
+        shard_direct_pending_retry_us: ?u32 = null,
         reclaim_budget: ?u32 = null,
         advance_time_budget_us: ?u32 = null,
         reclaim_full_interval_ms: ?u32 = null,

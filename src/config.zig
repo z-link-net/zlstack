@@ -410,6 +410,7 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.tx_submit_budget) |v| cfg.tx_submit_budget = v;
     if (g.tx_submit_budget_bytes) |v| cfg.tx_submit_budget_bytes = v;
     if (g.tx_submit_budget_time_us) |v| cfg.tx_submit_budget_time_us = v;
+    if (g.shard_direct_pending_retry_us) |v| cfg.shard_direct_pending_retry_us = v;
     if (g.reclaim_budget) |v| cfg.reclaim_budget = v;
     if (g.advance_time_budget_us) |v| cfg.advance_time_budget_us = v;
     if (g.reclaim_full_interval_ms) |v| cfg.reclaim_full_interval_ms = v;
@@ -740,6 +741,7 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_TYPED_RX_ZERO_COPY")) |v| cfg.typed_rx_zero_copy = parseBool(v, cfg.typed_rx_zero_copy);
     if (getEnv("ZLSTACK_APP_SHARD_PROTOCOL_OWNER")) |v| cfg.app_shard_protocol_owner = parseBool(v, cfg.app_shard_protocol_owner);
     if (getEnv("ZLSTACK_TYPED_TX_DESCRIPTOR")) |v| cfg.typed_tx_descriptor = parseBool(v, cfg.typed_tx_descriptor);
+    if (getEnv("ZLSTACK_SHARD_DIRECT")) |v| cfg.shard_direct_enabled = parseBool(v, cfg.shard_direct_enabled);
     if (getEnv("ZLSTACK_PROCESSING_WORKERS")) |v| {
         cfg.processing_workers = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.processing_workers;
     }

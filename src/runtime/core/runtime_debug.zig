@@ -215,6 +215,7 @@ pub const DebugAppRuntimeInfo = struct {
     direct_tx_send_ns_max: u64 = 0,
     direct_tx_budget_yields: u64 = 0,
     direct_tx_pending_full: u64 = 0,
+    direct_tx_pending_max: u64 = 0,
     /// D4.6 RX buffer 本地缓存观测。
     rx_buf_cache_local_hits: u64 = 0,
     rx_buf_cache_refill_batches: u64 = 0,

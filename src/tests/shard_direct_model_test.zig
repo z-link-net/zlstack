@@ -871,3 +871,219 @@ test "shard_direct_model: stalled app result/lent backpressure leaves healthy ap
     try std.testing.expectEqual(@as(usize, 0), stalled.lent_held);
     try std.testing.expectEqual(stalled.admitted, stalled.completed);
 }
+
+test "shard_direct_model: concurrent route updates with readers stay generation-safe and fail-closed" {
+    const route_mod = @import("../io/shard_direct_route.zig");
+    var registry = route_mod.RouteRegistry{};
+    var stop = std.atomic.Value(bool).init(false);
+    var reader_failed = std.atomic.Value(bool).init(false);
+    var lookups = std.atomic.Value(u64).init(0);
+
+    const Reader = struct {
+        fn run(reg: *route_mod.RouteRegistry, stop_flag: *std.atomic.Value(bool), failed: *std.atomic.Value(bool), count: *std.atomic.Value(u64)) void {
+            var iter: u32 = 0;
+            while (!stop_flag.load(.acquire)) : (iter += 1) {
+                var reader = reg.acquire();
+                defer reader.release();
+                const gen: u32 = (iter % 64) + 1;
+                const keys = [_]route_mod.RouteKey{
+                    .{ .app_id = 0, .runtime_generation = gen, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+                    .{ .app_id = 1, .runtime_generation = gen, .shard_index = 1, .io_queue_id = 2, .kind = .rx_envelope },
+                    .{ .app_id = 2, .runtime_generation = gen, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+                };
+                for (keys) |key| {
+                    const result = reader.lookup(key);
+                    if (result) |endpoint| {
+                        if (endpoint >= route_mod.MAX_ROUTES) failed.store(true, .release);
+                    } else |err| {
+                        switch (err) {
+                            error.NotFound, error.StaleGeneration => {},
+                            else => failed.store(true, .release),
+                        }
+                    }
+                    _ = count.fetchAdd(1, .monotonic);
+                }
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+
+    var reader_thread = try std.Thread.spawn(.{}, Reader.run, .{ &registry, &stop, &reader_failed, &lookups });
+    var reader_joined = false;
+    defer if (!reader_joined) {
+        stop.store(true, .release);
+        reader_thread.join();
+    };
+
+    var gen: u32 = 1;
+    var cycles: usize = 0;
+    while (cycles < 300) : (cycles += 1) {
+        const specs = [_]route_mod.RouteKey{
+            .{ .app_id = 0, .runtime_generation = gen, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+            .{ .app_id = 1, .runtime_generation = gen, .shard_index = 1, .io_queue_id = 2, .kind = .rx_envelope },
+        };
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            if (registry.registerApp(&specs)) |_| break else |err| {
+                if (err == error.SnapshotPoolExhausted and attempt < 10000) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                return error.TestUnexpectedResult;
+            }
+        }
+        attempt = 0;
+        while (true) : (attempt += 1) {
+            _ = registry.unregisterApp(0, gen) catch |err| {
+                if (err == error.SnapshotPoolExhausted and attempt < 10000) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                return error.TestUnexpectedResult;
+            };
+            break;
+        }
+        attempt = 0;
+        while (true) : (attempt += 1) {
+            _ = registry.unregisterApp(1, gen) catch |err| {
+                if (err == error.SnapshotPoolExhausted and attempt < 10000) {
+                    std.Thread.yield() catch {};
+                    continue;
+                }
+                return error.TestUnexpectedResult;
+            };
+            break;
+        }
+        // 同代第二次注销必须 NotFound，不能误删其他代。
+        try std.testing.expectError(error.NotFound, registry.unregisterApp(0, gen));
+        gen += 1;
+    }
+    stop.store(true, .release);
+    reader_thread.join();
+    reader_joined = true;
+    try std.testing.expect(!reader_failed.load(.acquire));
+    try std.testing.expect(lookups.load(.monotonic) > 0);
+    try std.testing.expectEqual(@as(usize, 0), registry.allocator.allocatedCount());
+}
+
+test "shard_direct_model: single-queue hotspot, weighted DRR and per-shard cache skew stay bounded" {
+    const route_mod = @import("../io/shard_direct_route.zig");
+    const drr_mod = @import("../io/app_drr_scheduler.zig");
+    const cache_mod = @import("../io/shm_buffer_cache.zig");
+    const zabi = @import("zlstack_abi");
+
+    // 4 App 共用一个物理队列/协议 shard（单队列热点）：路由端点仍按 App 隔离。
+    const specs = [_]route_mod.RouteKey{
+        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+        .{ .app_id = 1, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+        .{ .app_id = 2, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+        .{ .app_id = 3, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
+    };
+    var registry = route_mod.RouteRegistry{};
+    _ = try registry.registerApp(&specs);
+    var reader = registry.acquire();
+    defer reader.release();
+    var endpoints: [4]u32 = undefined;
+    for (specs, 0..) |key, i| {
+        endpoints[i] = try reader.lookup(key);
+        for (0..i) |j| try std.testing.expect(endpoints[i] != endpoints[j]);
+    }
+
+    // 热 App 权重 2、普通 App 权重 1：固定总服务字节下权重比约 2:1，冷 App 插入后立即获服务。
+    var drr = drr_mod.Scheduler.init(.{ .quantum_bytes = 1024, .deficit_cap_bytes = 8192, .max_burst_bytes = 4096 });
+    try std.testing.expect(drr.setWeight(0, 2));
+    try std.testing.expect(drr.setWeight(1, 1));
+    try std.testing.expect(!drr.setWeight(0, 0));
+    try std.testing.expectEqual(@as(u16, 2), drr.weightOf(0));
+    try std.testing.expect(drr.notePending(0, 100_000));
+    try std.testing.expect(drr.notePending(1, 100_000));
+    var served = [_]u64{ 0, 0, 0, 0 };
+    var total_served: u64 = 0;
+    var app_out: u16 = 0;
+    var bytes_out: u32 = 0;
+    while (total_served < 30_000) {
+        try std.testing.expect(drr.nextService(&app_out, &bytes_out));
+        served[app_out] += bytes_out;
+        total_served += bytes_out;
+    }
+    try std.testing.expect(served[0] > served[1] * 2 - 4096);
+    try std.testing.expect(served[0] < served[1] * 2 + 4096);
+    try std.testing.expect(served[0] > 18_000 and served[1] > 9_000);
+    try std.testing.expect(drr.notePending(2, 512));
+    var got_cold = false;
+    for (0..4) |_| {
+        try std.testing.expect(drr.nextService(&app_out, &bytes_out));
+        if (app_out == 2) {
+            got_cold = true;
+            served[2] += bytes_out;
+        }
+    }
+    try std.testing.expect(got_cold);
+    try std.testing.expectEqual(@as(u64, 512), served[2]);
+
+    // 两个 shard 本地缓存共享池：各自不超过 high watermark，退出排空后池 free_stack 恢复。
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/d68_pool", .{tmp.sub_path});
+    var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 12, 64, 16, true);
+    defer {
+        pool.unlink();
+        pool.close();
+    }
+    const initial_free = pool.header.free_stack_top;
+    var slots_a: [4]u32 = undefined;
+    var slots_b: [4]u32 = undefined;
+    var count_a: usize = 0;
+    var count_b: usize = 0;
+    var counters_a = cache_mod.Counters{};
+    var counters_b = cache_mod.Counters{};
+    var cache_a = cache_mod.Cache.init(&slots_a, &count_a, .{ .low_watermark = 1, .high_watermark = 4, .return_batch = 2 }, &counters_a);
+    var cache_b = cache_mod.Cache.init(&slots_b, &count_b, .{ .low_watermark = 1, .high_watermark = 4, .return_batch = 2 }, &counters_b);
+    for (0..4) |_| {
+        cache_a.put(&pool, pool.allocBuffer() orelse return error.NoBuffer);
+        cache_b.put(&pool, pool.allocBuffer() orelse return error.NoBuffer);
+    }
+    try std.testing.expectEqual(@as(usize, 4), count_a);
+    try std.testing.expectEqual(@as(usize, 4), count_b);
+    try std.testing.expectEqual(@as(u64, 4), counters_a.occupancy_max.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 4), counters_b.occupancy_max.load(.monotonic));
+    cache_a.drain(&pool);
+    cache_b.drain(&pool);
+    try std.testing.expectEqual(@as(usize, 0), count_a);
+    try std.testing.expectEqual(@as(usize, 0), count_b);
+    try std.testing.expectEqual(initial_free, pool.header.free_stack_top);
+}
+
+test "shard_direct_model: small/large responses and long/short connections stay fair under byte DRR" {
+    const drr_mod = @import("../io/app_drr_scheduler.zig");
+    var drr = drr_mod.Scheduler.init(.{ .quantum_bytes = 1024, .deficit_cap_bytes = 4096, .max_burst_bytes = 1024 });
+    // slot 0: 短连接小响应；slot 1: 长连接大响应；slot 2: 短连接小响应；slot 3: 热长连接大响应。
+    const pending = [_]u64{ 256, 8_192, 512, 65_536 };
+    for (pending, 0..) |bytes, slot| try std.testing.expect(drr.notePending(@intCast(slot), bytes));
+    var served = [_]u64{ 0, 0, 0, 0 };
+    var visits = [_]usize{ 0, 0, 0, 0 };
+    var last_long_visit: usize = 0;
+    var max_long_gap: usize = 0;
+    var total_visits: usize = 0;
+    var app_out: u16 = 0;
+    var bytes_out: u32 = 0;
+    while (drr.nextService(&app_out, &bytes_out)) {
+        total_visits += 1;
+        try std.testing.expect(bytes_out > 0 and bytes_out <= 1024);
+        served[app_out] += bytes_out;
+        visits[app_out] += 1;
+        if (app_out == 1 or app_out == 3) {
+            max_long_gap = @max(max_long_gap, total_visits - last_long_visit);
+            last_long_visit = total_visits;
+        }
+    }
+    try std.testing.expectEqualSlices(u64, &pending, &served);
+    // 短连接小响应在前 4 次访问内完成，不被长连接大响应饿死。
+    try std.testing.expect(visits[0] == 1 and visits[2] == 1);
+    // 长连接按 quantum 分多次推进，大响应需要多次访问且任何长连接不会被连续跳过超过 3 个其他连接。
+    try std.testing.expect(visits[1] >= 8);
+    try std.testing.expect(visits[3] >= 64);
+    try std.testing.expect(max_long_gap <= 4);
+    try std.testing.expectEqual(@as(usize, 0), drr.active_count);
+}

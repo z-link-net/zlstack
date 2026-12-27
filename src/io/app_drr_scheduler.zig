@@ -30,6 +30,8 @@ pub const Scheduler = struct {
     deficit: [MAX_APPS]u32 = [_]u32{0} ** MAX_APPS,
     active: [MAX_APPS]u16 = [_]u16{0} ** MAX_APPS,
     in_active: [MAX_APPS]bool = [_]bool{false} ** MAX_APPS,
+    /// D6.8: 每 App 权重（>=1），单次访问补充 quantum * weight 字节额度。
+    weights: [MAX_APPS]u16 = [_]u16{1} ** MAX_APPS,
     active_count: usize = 0,
     cursor: usize = 0,
     stats: Stats = .{},
@@ -66,6 +68,20 @@ pub const Scheduler = struct {
         }
     }
 
+    pub fn setWeight(self: *Scheduler, app_slot: u16, weight: u16) bool {
+        if (app_slot >= MAX_APPS or weight == 0) return false;
+        self.weights[app_slot] = @min(weight, 64);
+        if (self.deficit[app_slot] > self.cfg.deficit_cap_bytes) {
+            self.deficit[app_slot] = self.cfg.deficit_cap_bytes;
+        }
+        return true;
+    }
+
+    pub fn weightOf(self: *const Scheduler, app_slot: u16) u16 {
+        if (app_slot >= MAX_APPS) return 0;
+        return self.weights[app_slot];
+    }
+
     /// 记录某 App 有新待发字节；首次进入 active 列表时带当前 deficit。
     pub fn notePending(self: *Scheduler, app_slot: u16, bytes: u64) bool {
         if (app_slot >= MAX_APPS or bytes == 0) return false;
@@ -95,7 +111,8 @@ pub const Scheduler = struct {
                 self.removeActiveAt(self.cursor);
                 continue;
             }
-            const replenished: u64 = @as(u64, self.deficit[app]) + @as(u64, self.cfg.quantum_bytes);
+            const quantum_weighted: u64 = @as(u64, self.cfg.quantum_bytes) * @as(u64, self.weights[app]);
+            const replenished: u64 = @as(u64, self.deficit[app]) + quantum_weighted;
             self.deficit[app] = @intCast(@min(replenished, self.cfg.deficit_cap_bytes));
             const serve_u64 = @min(
                 self.pending[app],

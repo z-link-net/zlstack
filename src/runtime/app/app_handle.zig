@@ -138,7 +138,14 @@ pub const OpaqueHandleTable = struct {
                 const idx = (w_idx << 6) | bit;
                 if (idx < self.slots.len) {
                     self.free_bitmap[w_idx] &= ~(@as(u64, 1) << @intCast(bit));
-                    self.alloc_cursor = if (is_pow2) (w_idx + 1) & mask else (w_idx + 1) % total_words;
+                    // 同一 word 仍有余位时留在当前 word，避免每次只分配 bit0
+                    //（低 6 位恒为 0 会让 opaque token 的 TLS shard 哈希全部碰撞）。
+                    self.alloc_cursor = if (self.free_bitmap[w_idx] != 0)
+                        w_idx
+                    else if (is_pow2)
+                        (w_idx + 1) & mask
+                    else
+                        (w_idx + 1) % total_words;
                     allocated_idx = idx;
                     break;
                 }
@@ -337,6 +344,18 @@ test "app_handle: opaque global registry initialization is synchronized" {
 
     const first = pointers[0].?;
     for (pointers[1..]) |pointer| try std.testing.expectEqual(first, pointer.?);
+}
+
+test "app_handle: opaque token allocation spreads low slot bits across words" {
+    var table = OpaqueHandleTable.init(std.testing.allocator);
+    defer table.deinit();
+    const runtime = try AppRuntimeHandle.init(0x8000, 1);
+    var low_bits_seen: u64 = 0;
+    for (0..64) |i| {
+        const token = try table.bind(runtime, .conn, 0, i);
+        low_bits_seen |= @as(u64, 1) << @intCast(token & 63);
+    }
+    try std.testing.expectEqual(~@as(u64, 0), low_bits_seen);
 }
 
 test "app_handle: opaque app handle preserves full wide runtime identity" {

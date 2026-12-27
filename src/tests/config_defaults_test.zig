@@ -28,7 +28,26 @@ test "config_defaults: stage budgets are independent bounded defaults" {
     try std.testing.expectEqual(@as(u32, 256), cfg.tx_submit_budget);
     try std.testing.expectEqual(@as(u32, 256 * 1024), cfg.tx_submit_budget_bytes);
     try std.testing.expectEqual(@as(u32, 200), cfg.tx_submit_budget_time_us);
+    try std.testing.expectEqual(@as(u32, 50), cfg.shard_direct_pending_retry_us);
+    // D7.6 回滚默认：Shard-Direct 默认关闭，显式环境变量才启用。
+    try std.testing.expect(!cfg.shard_direct_enabled);
     try std.testing.expectEqual(@as(u32, 256), cfg.reclaim_budget);
+    // D1.7 冻结的 per-owner 默认预算。
+    try std.testing.expectEqual(@as(u32, 32768), cfg.worker_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.rx_poll_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.rx_route_budget);
+    try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
+    try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
+    try std.testing.expectEqual(@as(u32, 128), cfg.timer_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.shm_delivery_budget);
+    try std.testing.expectEqual(@as(u32, 50), cfg.advance_time_budget_us);
+    try std.testing.expectEqual(@as(u32, 64), cfg.reclaim_micro_budget);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.reclaim_full_budget);
+    try std.testing.expectEqual(@as(u32, 512), cfg.reclaim_gc_budget);
+    try std.testing.expectEqual(@as(u32, 500), cfg.app_rx_drain_budget_us);
+    try std.testing.expectEqual(@as(u32, 1024), cfg.completion_scan_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.adaptive_min_budget);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.adaptive_max_budget);
     try std.testing.expect(cfg.advance_time_budget_us > 0);
 }
 
@@ -706,4 +725,11 @@ test "config_defaults: tcp_defer_pure_ack 可经 ZLSTACK_TCP_DEFER_PURE_ACK 覆�
     defer _ = unsetenv("ZLSTACK_TCP_DEFER_PURE_ACK");
     const cfg_env = load(std.testing.allocator);
     try std.testing.expectEqual(true, cfg_env.tcp_defer_pure_ack);
+}
+
+test "config_defaults: ZLSTACK_SHARD_DIRECT enables shard_direct explicitly" {
+    _ = setenv("ZLSTACK_SHARD_DIRECT", "1", 1);
+    defer _ = unsetenv("ZLSTACK_SHARD_DIRECT");
+    const cfg_env = load(std.testing.allocator);
+    try std.testing.expect(cfg_env.shard_direct_enabled);
 }

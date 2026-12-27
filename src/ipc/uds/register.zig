@@ -328,6 +328,12 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     return app;
 }
 
+/// D7.6 回滚/兼容门控：仅当配置启用且客户端 ABI 版本支持时才授予 SHARD_DIRECT 能力位。
+fn shardDirectCapability(enabled: bool, requested_abi_version: u32) u64 {
+    if (!enabled or requested_abi_version < zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT) return 0;
+    return zabi.ipc.NEG_CAP_SHARD_DIRECT;
+}
+
 pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !void {
     const app = registerAppTransaction(worker_id, fd, req) catch |err| {
         std.log.err("registerAppTransaction failed: {any}", .{err});
@@ -359,11 +365,7 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
             (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0) |
             (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0) |
-            (if (cfg_injection.get().shard_direct_enabled and
-                req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT)
-                zabi.ipc.NEG_CAP_SHARD_DIRECT
-            else
-                0),
+            shardDirectCapability(cfg_injection.get().shard_direct_enabled, req.requested_abi_version),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);
@@ -597,4 +599,12 @@ test "register: pool suffix differs when app id is reused" {
     try std.testing.expect(!std.mem.eql(u8, first, second));
     try std.testing.expect(std.mem.startsWith(u8, first, "zlstack_shm_pool_1_"));
     try std.testing.expect(first.len + "/dev/hugepages/".len < 128);
+}
+
+test "register: shard_direct capability is gated by config and requested ABI" {
+    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(false, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT));
+    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(false, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT + 99));
+    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT - 1));
+    try std.testing.expectEqual(zabi.ipc.NEG_CAP_SHARD_DIRECT, shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT));
+    try std.testing.expectEqual(zabi.ipc.NEG_CAP_SHARD_DIRECT, shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT + 9));
 }

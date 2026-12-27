@@ -355,6 +355,8 @@ pub const Config = struct {
     tx_submit_budget_bytes: u32 = 256 * 1024,
     /// Shard-Direct copy TX 单轮时间预算（微秒；0 表示不额外限制）。
     tx_submit_budget_time_us: u32 = 200,
+    /// Shard-Direct pending 重试退避（微秒；0 按 1us 处理）。
+    shard_direct_pending_retry_us: u32 = 50,
     reclaim_budget: u32 = 256,
     advance_time_budget_us: u32 = 50,
     /// App worker 全量兜底回收间隔（毫秒）。

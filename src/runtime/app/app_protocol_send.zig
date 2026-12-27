@@ -18,18 +18,18 @@ pub fn sendLocked(self: anytype, handle: u64, data: []const u8) !usize {
         std.log.err("AppProtocolRuntime.send decodeConn failed handle=0x{x} err={any}", .{ handle, err });
         return error.BadFd;
     };
-    const session = self.context.sessions.getConn(conn_id) orelse {
-        std.log.err("AppProtocolRuntime.send getConn failed conn_id={}", .{conn_id});
-        return error.BadFd;
+    return sendResolvedLocked(self, conn_id, data) catch |err| {
+        if (err == error.BadFd) std.log.err("AppProtocolRuntime.send resolved send failed conn_id={}", .{conn_id});
+        return err;
     };
-    const zconn = session.zlink_conn orelse {
-        std.log.err("AppProtocolRuntime.send zlink_conn is null for conn_id={}", .{conn_id});
-        return error.BadFd;
-    };
-    const engine = self.context.protocolEngine() orelse {
-        std.log.err("AppProtocolRuntime.send protocolEngine is null", .{});
-        return error.NotSupported;
-    };
+}
+
+/// 已有 local_id 的发送入口：shard-direct 消费端已做一次 decode，
+/// 避免同一条热路径重复 seqlock 解析与 session 查找。
+pub fn sendResolvedLocked(self: anytype, conn_id: u64, data: []const u8) !usize {
+    const session = self.context.sessions.getConn(conn_id) orelse return error.BadFd;
+    const zconn = session.zlink_conn orelse return error.BadFd;
+    const engine = self.context.protocolEngine() orelse return error.NotSupported;
     const n = try engine.send(zconn, data);
     try self.context.sessions.noteSend(conn_id, n);
     return n;

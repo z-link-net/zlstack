@@ -535,6 +535,7 @@ pub const AppContext = struct {
                     app,
                     @intCast(idx),
                     shard.direct_tx_pending[0..],
+                    &shard.direct_tx_pending_mask,
                     queue_count,
                 );
             }
@@ -1425,4 +1426,93 @@ test "app_context: shard RX buffer cache releases on stopping" {
     for (cached[0..got]) |buf_idx| {
         try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_idx].load(.acquire));
     }
+}
+
+test "app_context: deinit drains direct TX lane/pending before App unmaps region" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    app.shm_pool.header.lend_queue_count = 1;
+    app.shm_pool.header.lend_queues[0].chunk_base = 1;
+    app.shm_pool.header.lend_queues[0].chunk_count = 2;
+    app.shm_pool.lendInitStack();
+    const token0 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const token1 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const buf_a = app.shm_pool.allocBuffer() orelse return error.NoBuffer;
+    const buf_b = app.shm_pool.allocBuffer() orelse return error.NoBuffer;
+
+    const sd = zabi.shard_direct_shm;
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(820, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = std.os.linux.close(attachment_fd);
+    }
+    attachment.fd = -1; // 所有权转移给 app，避免 defer destroy 重复 munmap/close
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 820, 1020, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 820, runtime);
+    ctx.app_opaque = &app;
+    ctx.shard_direct_active.store(true, .release);
+    const shard = &ctx.stack_runtime.app_shards[0];
+
+    const lane = sd.laneControlPtr(attachment.mapping, attachment.layout, 0);
+    const slot0 = sd.slotDescPtr(attachment.mapping, attachment.layout, 0, 0);
+    slot0.* = .{
+        .conn_id = 71,
+        .buf_index = token0.chunk_idx,
+        .generation = token0.generation,
+        .len = 16,
+        .worker_index = 0,
+        .shard_index = 0,
+        .flags = @intCast(zabi.ipc.ShmDescriptor.FLAG_LENT),
+        .kind = @intFromEnum(sd.SubmitKind.lent_tx),
+    };
+    const slot1 = sd.slotDescPtr(attachment.mapping, attachment.layout, 0, 1);
+    slot1.* = .{
+        .conn_id = 72,
+        .buf_index = buf_a,
+        .len = 8,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(2, .release);
+    shard.direct_tx_pending[0] = .{
+        .active = true,
+        .conn_id = 73,
+        .buf_index = buf_b,
+        .len = 8,
+    };
+    shard.direct_tx_pending[1] = .{
+        .active = true,
+        .conn_id = 74,
+        .buf_index = token1.chunk_idx,
+        .len = 16,
+        .generation = token1.generation,
+        .is_lent = true,
+        .lent_queue = 0,
+    };
+    shard.direct_tx_pending_mask = 3;
+
+    ctx.deinit();
+    try std.testing.expectEqual(@as(u64, 2), lane.read_index.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_a].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_b].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    // region 仍映射且 fd 未在 AppContext.deinit 提前关闭（应由 App 生命周期解除）。
+    try std.testing.expect(app.shard_direct_fd == attachment_fd);
+    const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(app.shard_direct_mapping.?.ptr));
+    try std.testing.expectEqual(@as(u16, 820), header.app_id);
 }
