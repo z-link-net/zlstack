@@ -9,6 +9,7 @@ const std = @import("std");
 const zabi = @import("zlstack_abi");
 const sd = zabi.shard_direct_shm;
 const app_mod = @import("../../ipc/uds/app.zig");
+const app_protocol_io = @import("app_protocol_io.zig");
 const app_ctx_mod = @import("app_context.zig");
 const app_shard_mod = @import("app_shard.zig");
 const config_mod = @import("../../config.zig");
@@ -89,6 +90,12 @@ fn appOf(ctx: *AppContext) ?*App {
     return @ptrCast(@alignCast(raw));
 }
 
+inline fn assertOwner(shard: *const app_shard_mod.AppShardRuntime) void {
+    // ReleaseFast 也会求值 std.debug.assert 的参数；isOwnerThread 曾直接
+    // 触发 gettid 系统调用，必须用编译期 runtime_safety 门控整段求值。
+    if (comptime std.debug.runtime_safety) std.debug.assert(shard.isOwnerThread());
+}
+
 fn advance(lane: *sd.ShardDirectLaneControl, position: u64) void {
     lane.read_index.store(position + 1, .release);
 }
@@ -98,7 +105,24 @@ fn queueAgeNs(enqueue_ns: u64, now_ns: u64) u64 {
     return now_ns - enqueue_ns;
 }
 
-fn sendTcpSlice(protocol: anytype, conn_id: u64, payload: []const u8) SendOutcome {
+/// D6.7: 测试专用发送注入（仅 test 构建编译；生产 comptime 剔除）。
+/// 返回 null 表示未设置钩子，由调用方走真实协议发送。
+fn hookSendOutcome(ctx: *AppContext, conn_id: u64, payload_len: usize) ?SendOutcome {
+    if (comptime @import("builtin").is_test) {
+        const hook = ctx.direct_send_hook.func orelse return null;
+        const code = hook(ctx.direct_send_hook.context, conn_id, payload_len);
+        return switch (code) {
+            0 => .complete,
+            1 => .retry,
+            2 => .terminal,
+            else => .{ .partial = @as(usize, code & 0xFFFF) },
+        };
+    }
+    return null;
+}
+
+fn sendTcpSlice(ctx: *AppContext, protocol: anytype, conn_id: u64, payload: []const u8) SendOutcome {
+    if (hookSendOutcome(ctx, conn_id, payload.len)) |outcome| return outcome;
     // 发送前先做一次不打印错误的 decode，之后复用 local_id 直接进入 session，
     // 避免热路径二次 seqlock 解析与查找。
     const local_id = protocol.decodeConn(conn_id) catch return .terminal;
@@ -111,38 +135,78 @@ fn sendTcpSlice(protocol: anytype, conn_id: u64, payload: []const u8) SendOutcom
     return .{ .partial = n };
 }
 
-fn lentPayloadSlice(
-    app: *App,
-    cfg: *const config_mod.Config,
-    shard_index: u16,
-    chunk_idx: u32,
-    offset: u32,
-    len: u32,
-) ?LentSlice {
-    const queue_count: u32 = @max(cfg.af_xdp_queue_count, 1);
-    const lend_queue = @as(u32, shard_index) % queue_count;
-    const physical_queue = lend_queue_mod.physical(cfg.af_xdp_queue, queue_count, lend_queue) orelse return null;
-    const base = af_xdp.getLendChunkBase(physical_queue);
-    const count = af_xdp.getLendChunkCount(physical_queue);
-    if (count == 0) return null;
-    const umem = af_xdp.getLendUmemSlice(physical_queue) orelse return null;
-    const header = app.shm_pool.header;
-    if (lend_queue >= header.lend_queue_count or lend_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES) return null;
-    const geom = &header.lend_queues[lend_queue];
-    if (!zabi.shm_pool.validLendGeometry(geom.chunk_base, geom.chunk_count)) return null;
-    if (chunk_idx < base or chunk_idx >= base + count) return null;
-    if (chunk_idx < geom.chunk_base or chunk_idx - geom.chunk_base >= geom.chunk_count) return null;
-    const chunk_size: usize = umem_mod.UMEM_CHUNK_SIZE;
-    const headroom: usize = zabi.ipc.UMEM_HEADROOM;
-    if (headroom > chunk_size) return null;
-    const capacity = chunk_size - headroom;
-    if (offset > capacity or len > capacity - offset) return null;
-    const chunk_start = std.math.mul(usize, chunk_idx, chunk_size) catch return null;
-    const start = std.math.add(usize, chunk_start, headroom + offset) catch return null;
-    const end = std.math.add(usize, start, len) catch return null;
-    if (end > umem.len) return null;
-    return .{ .slice = umem[start..end], .logical_queue = lend_queue };
-}
+/// 一次 drain 调用内复用的 lend 几何解析结果：queue/physical mapping、
+/// UMEM 切片与 shm 几何在 App attach 生命周期内稳定，避免逐描述符重复
+/// 读取全局配置、映射表与共享头。
+const LentGeometry = struct {
+    initialized: bool = false,
+    ready: bool = false,
+    logical_queue: u32 = 0,
+    physical_queue: u32 = 0,
+    base: u32 = 0,
+    count: u32 = 0,
+    geom_base: u64 = 0,
+    geom_count: u64 = 0,
+    umem: []u8 = &.{},
+
+    fn resolve(self: *LentGeometry, app: *App, cfg: *const config_mod.Config, shard_index: u16) void {
+        if (self.initialized) return;
+        self.initialized = true;
+        const queue_count: u32 = @max(cfg.af_xdp_queue_count, 1);
+        const lend_queue = @as(u32, shard_index) % queue_count;
+        const physical_queue = lend_queue_mod.physical(cfg.af_xdp_queue, queue_count, lend_queue) orelse return;
+        const base = af_xdp.getLendChunkBase(physical_queue);
+        const count = af_xdp.getLendChunkCount(physical_queue);
+        if (count == 0) return;
+        const umem = af_xdp.getLendUmemSlice(physical_queue) orelse return;
+        const header = app.shm_pool.header;
+        if (lend_queue >= header.lend_queue_count or lend_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES) return;
+        const geom = &header.lend_queues[lend_queue];
+        self.prepare(app.app_id, lend_queue, physical_queue, base, count, geom.chunk_base, geom.chunk_count, umem);
+    }
+
+    fn prepare(self: *LentGeometry, app_id: u32, lend_queue: u32, physical_queue: u32, base: u32, count: u32, geom_base: u64, geom_count: u32, umem: []u8) void {
+        self.initialized = true;
+        self.ready = false;
+        if (!app_protocol_io.validLentAppGeometry(app_id, geom_base, geom_count, base, count)) return;
+        self.logical_queue = lend_queue;
+        self.physical_queue = physical_queue;
+        self.base = base;
+        self.count = count;
+        self.geom_base = geom_base;
+        self.geom_count = geom_count;
+        self.umem = umem;
+        self.ready = true;
+    }
+
+    fn slice(
+        self: *LentGeometry,
+        app: *App,
+        cfg: *const config_mod.Config,
+        shard_index: u16,
+        chunk_idx: u32,
+        offset: u32,
+        len: u32,
+    ) ?LentSlice {
+        self.resolve(app, cfg, shard_index);
+        if (!self.ready) return null;
+        if (chunk_idx < self.base or chunk_idx - self.base >= self.count) return null;
+        const chunk_index: u64 = chunk_idx;
+        if (chunk_index < self.geom_base or chunk_index - self.geom_base >= self.geom_count) return null;
+        const chunk_size: usize = umem_mod.UMEM_CHUNK_SIZE;
+        const headroom: usize = zabi.ipc.UMEM_HEADROOM;
+        if (headroom > chunk_size) return null;
+        const capacity = chunk_size - headroom;
+        if (offset > capacity or len > capacity - offset) return null;
+        const chunk_start = std.math.mul(usize, chunk_idx, chunk_size) catch return null;
+        const chunk_end = std.math.add(usize, chunk_start, chunk_size) catch return null;
+        if (chunk_end > self.umem.len) return null;
+        const start = std.math.add(usize, chunk_start, headroom + offset) catch return null;
+        const end = std.math.add(usize, start, len) catch return null;
+        if (end > self.umem.len) return null;
+        return .{ .slice = self.umem[start..end], .logical_queue = self.logical_queue };
+    }
+};
 
 fn sendLentSlice(
     protocol: anytype,
@@ -150,10 +214,13 @@ fn sendLentSlice(
     conn_id: u64,
     chunk_idx: u32,
     generation: u32,
+    lend_queue: u32,
+    physical_queue: u32,
+    umem: []u8,
     payload: []const u8,
 ) LentSendOutcome {
     const local_id = protocol.decodeConn(conn_id) catch return .{ .kind = .terminal };
-    const res = protocol.sendLentResolvedLocked(app, local_id, chunk_idx, generation, payload) catch |err| {
+    const res = protocol.sendLentPreparedLocked(app, local_id, chunk_idx, generation, lend_queue, physical_queue, umem, payload) catch |err| {
         if (err == error.AlreadyClaimed) return .{ .kind = .already_claimed };
         if (isRetryable(err)) return .{ .kind = .retry };
         return .{ .kind = .terminal };
@@ -168,6 +235,7 @@ fn returnLentChunk(app: *App, logical_queue: u32, chunk_idx: u32, generation: u3
 }
 
 fn sendUdp(ctx: *AppContext, conn_id: u64, payload: []const u8) SendOutcome {
+    if (hookSendOutcome(ctx, conn_id, payload.len)) |outcome| return outcome;
     const dst_ip: u32 = @truncate(conn_id >> 32);
     const dst_port: u16 = @truncate((conn_id >> 16) & 0xFFFF);
     const handle_or_port: u16 = @truncate(conn_id & 0xFFFF);
@@ -208,7 +276,7 @@ pub fn hasRunnableInShard(ctx: *AppContext, shard_index: u16, now_ns: u64) bool 
     const region = app.shard_direct_mapping orelse return false;
     if (shard_index >= layout.shard_count) return false;
     const shard = &ctx.stack_runtime.app_shards[shard_index];
-    std.debug.assert(shard.isOwnerThread());
+    assertOwner(shard);
     var pending_mask = shard.direct_tx_pending_mask;
     while (pending_mask != 0) {
         const slot: usize = @intCast(@ctz(pending_mask));
@@ -231,7 +299,8 @@ pub fn kickPendingRetries(ctx: *AppContext, shard_index: u16) void {
     if (!ctx.shard_direct_active.load(.acquire)) return;
     if (shard_index >= ctx.stack_runtime.app_shards.len) return;
     const shard = &ctx.stack_runtime.app_shards[shard_index];
-    std.debug.assert(shard.isOwnerThread());
+    if (shard.direct_tx_pending_mask == 0 and shard.direct_tx_backoff_until_ns == 0) return;
+    assertOwner(shard);
     shard.direct_tx_backoff_until_ns = 0;
     var pending_mask = shard.direct_tx_pending_mask;
     while (pending_mask != 0) {
@@ -247,7 +316,7 @@ pub fn nextRetryDeadlineNs(ctx: *AppContext, shard_index: u16) ?u64 {
     if (!ctx.shard_direct_active.load(.acquire)) return null;
     if (shard_index >= ctx.stack_runtime.app_shards.len) return null;
     const shard = &ctx.stack_runtime.app_shards[shard_index];
-    std.debug.assert(shard.isOwnerThread());
+    assertOwner(shard);
     var min_deadline: ?u64 = null;
     var pending_mask = shard.direct_tx_pending_mask;
     while (pending_mask != 0) {
@@ -257,7 +326,7 @@ pub fn nextRetryDeadlineNs(ctx: *AppContext, shard_index: u16) ?u64 {
         if (!p.active or p.has_older) continue;
         if (min_deadline == null or p.next_retry_ns < min_deadline.?) min_deadline = p.next_retry_ns;
     }
-    if (shard.direct_tx_backoff_until_ns > monotonicNowNs()) {
+    if (shard.direct_tx_backoff_until_ns != 0 and shard.direct_tx_backoff_until_ns > monotonicNowNs()) {
         if (min_deadline == null or shard.direct_tx_backoff_until_ns < min_deadline.?) {
             min_deadline = shard.direct_tx_backoff_until_ns;
         }
@@ -276,7 +345,7 @@ pub fn hasPendingForConnInShard(ctx: *AppContext, shard_index: u16, conn_id: u64
     const region = app.shard_direct_mapping orelse return false;
     if (shard_index >= layout.shard_count) return false;
     const shard = &ctx.stack_runtime.app_shards[shard_index];
-    std.debug.assert(shard.isOwnerThread());
+    assertOwner(shard);
     if (shard.hasTcpDirectPendingForConn(conn_id)) return true;
     const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
     const generation = header.app_generation;
@@ -369,19 +438,22 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
     const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
     const generation = header.app_generation;
     const shard = &ctx.stack_runtime.app_shards[shard_index];
-    std.debug.assert(shard.isOwnerThread());
+    assertOwner(shard);
     const protocol = shard.protocol;
-    const now_start = monotonicNowNs();
 
+    // 廉价待处理探测：空轮不读取时钟、不构造预算窗口、不注册 flush defer。
     var has_work = false;
-    var due_mask = shard.direct_tx_pending_mask;
-    while (due_mask != 0) {
-        const slot: usize = @intCast(@ctz(due_mask));
-        due_mask &= due_mask - 1;
-        const p = &shard.direct_tx_pending[slot];
-        if (p.active and !p.has_older and p.next_retry_ns <= now_start) {
-            has_work = true;
-            break;
+    if (shard.direct_tx_pending_mask != 0) {
+        const due_check_ns = monotonicNowNs();
+        var due_mask = shard.direct_tx_pending_mask;
+        while (due_mask != 0) {
+            const slot: usize = @intCast(@ctz(due_mask));
+            due_mask &= due_mask - 1;
+            const p = &shard.direct_tx_pending[slot];
+            if (p.active and !p.has_older and p.next_retry_ns <= due_check_ns) {
+                has_work = true;
+                break;
+            }
         }
     }
     if (!has_work) {
@@ -395,6 +467,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
         }
     }
     if (!has_work) return 0;
+    const now_start = monotonicNowNs();
 
     const cfg = &ctx.stack_runtime.cfg;
     const retry_delay_ns = pendingRetryDelayNs(cfg);
@@ -414,6 +487,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
     defer delta.flush(ctx);
     var protocol_locked = false;
     var owner_id: ?u64 = null;
+    var lent_geometry = LentGeometry{};
     defer {
         if (protocol_locked) protocol.unlockProtocol();
         if (owner_id) |id| {
@@ -464,7 +538,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                 protocol.unlockProtocol();
                 protocol_locked = false;
             }
-            const send_t0 = monotonicNowNs();
+            const send_t0 = now_ns;
             const outcome = sendUdp(ctx, p.conn_id, buffer[start..end]);
             delta.addSendNs(monotonicNowNs() -| send_t0);
             switch (outcome) {
@@ -503,7 +577,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                 protocol_locked = true;
             }
             const remaining_off = p.offset + p.sent;
-            const lent = lentPayloadSlice(app, cfg, shard_index, p.buf_index, remaining_off, remaining_len) orelse {
+            const lent = lent_geometry.slice(app, cfg, shard_index, p.buf_index, remaining_off, remaining_len) orelse {
                 returnLentChunk(app, p.lent_queue, p.buf_index, p.generation);
                 shard.detachDirectPending(slot_index);
                 delta.dropped += 1;
@@ -511,8 +585,18 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                 items += 1;
                 continue;
             };
-            const send_t0 = monotonicNowNs();
-            const outcome = sendLentSlice(protocol, app, p.conn_id, p.buf_index, p.generation, lent.slice);
+            const send_t0 = now_ns;
+            const outcome = sendLentSlice(
+                protocol,
+                app,
+                p.conn_id,
+                p.buf_index,
+                p.generation,
+                lent.logical_queue,
+                lent_geometry.physical_queue,
+                lent_geometry.umem,
+                lent.slice,
+            );
             delta.addSendNs(monotonicNowNs() -| send_t0);
             switch (outcome.kind) {
                 .transferred => {
@@ -583,8 +667,8 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
             items += 1;
             continue;
         }
-        const send_t0 = monotonicNowNs();
-        const outcome = sendTcpSlice(protocol, p.conn_id, buffer[start..end]);
+        const send_t0 = now_ns;
+        const outcome = sendTcpSlice(ctx, protocol, p.conn_id, buffer[start..end]);
         delta.addSendNs(monotonicNowNs() -| send_t0);
         switch (outcome) {
             .complete => {
@@ -617,16 +701,28 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
     // 2) 消费 lane 头部：立即推进 read_index（阻塞时所有权移入 pending slab），
     //    同连接有 pending 时新描述符进入同连接 pending 链尾部，保证后缀顺序。
     const worker_count: usize = @max(@as(usize, layout.worker_count), 1);
+    // 时钟采样按每 4 次循环刷新：单请求 drain 直接复用 now_start，
+    // 突发批次仍能把 200us 时间预算误差限制在少量描述符之内。
+    var last_loop_now_ns = if (items == 0) now_start else monotonicNowNs();
+    var loop_clock_tick: u32 = 1;
+    var blocked_workers: u64 = 0;
     main_loop: while (items < budget) {
-        const loop_now_ns = monotonicNowNs();
+        if ((loop_clock_tick & 3) == 0) {
+            last_loop_now_ns = monotonicNowNs();
+        }
+        loop_clock_tick +%= 1;
+        const loop_now_ns = last_loop_now_ns;
         if (window.exhausted(loop_now_ns)) {
             delta.budget_yields += 1;
             break :main_loop;
         }
         var found = false;
+        var processed_worker: usize = 0;
+        const pending_full_before = delta.pending_full;
         const start = @as(usize, shard.direct_tx_cursor) % worker_count;
         for (0..worker_count) |worker_offset| {
             const worker_usize = (start + worker_offset) % worker_count;
+            if ((blocked_workers & (@as(u64, 1) << @intCast(worker_usize))) != 0) continue;
             const worker: u16 = @intCast(worker_usize);
             const index = laneIndex(layout, worker, shard_index);
             const lane = sd.laneControlPtr(region, layout, index);
@@ -644,6 +740,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                 continue;
             }
             found = true;
+            processed_worker = worker_usize;
             shard.direct_tx_cursor = @intCast((worker_usize + 1) % worker_count);
             const desc = sd.slotDescPtr(region, layout, index, r).*;
             const now_ns = loop_now_ns;
@@ -679,7 +776,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                     items += 1;
                     break;
                 }
-                const lent = lentPayloadSlice(app, cfg, shard_index, desc.buf_index, desc.buf_offset, desc.len) orelse {
+                const lent = lent_geometry.slice(app, cfg, shard_index, desc.buf_index, desc.buf_offset, desc.len) orelse {
                     app.recordUnreclaimedLent(1);
                     advance(lane, r);
                     delta.dropped += 1;
@@ -688,6 +785,12 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                     break;
                 };
                 if (shard.hasDirectPendingForConn(desc.conn_id)) {
+                    if (shard.directPendingConnCount(desc.conn_id) >= app_shard_mod.DIRECT_TX_PENDING_PER_CONN) {
+                        // D6.7: 单连接 pending 链已到上限：保留在 lane 头（有界 HOL 背压），
+                        // 终止本轮 drain 并触发退避，防止一条慢连接垄断共享 pending slab。
+                        delta.pending_full += 1;
+                        break;
+                    }
                     if (!storeDirectPending(shard, desc, r, true, lent.logical_queue, false, 0, 0)) {
                         delta.pending_full += 1;
                         break;
@@ -710,8 +813,18 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                     protocol.lockProtocol();
                     protocol_locked = true;
                 }
-                const send_t0 = monotonicNowNs();
-                const outcome = sendLentSlice(protocol, app, desc.conn_id, desc.buf_index, desc.generation, lent.slice);
+                const send_t0 = now_ns;
+                const outcome = sendLentSlice(
+                    protocol,
+                    app,
+                    desc.conn_id,
+                    desc.buf_index,
+                    desc.generation,
+                    lent.logical_queue,
+                    lent_geometry.physical_queue,
+                    lent_geometry.umem,
+                    lent.slice,
+                );
                 delta.addSendNs(monotonicNowNs() -| send_t0);
                 switch (outcome.kind) {
                     .transferred => {
@@ -798,7 +911,7 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                     protocol.unlockProtocol();
                     protocol_locked = false;
                 }
-                const send_t0 = monotonicNowNs();
+                const send_t0 = now_ns;
                 const outcome = sendUdp(ctx, desc.conn_id, payload);
                 delta.addSendNs(monotonicNowNs() -| send_t0);
                 switch (outcome) {
@@ -829,6 +942,10 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
             }
 
             if (shard.hasDirectPendingForConn(desc.conn_id)) {
+                if (shard.directPendingConnCount(desc.conn_id) >= app_shard_mod.DIRECT_TX_PENDING_PER_CONN) {
+                    delta.pending_full += 1;
+                    break;
+                }
                 if (!storeDirectPending(shard, desc, r, false, 0, false, 0, 0)) {
                     delta.pending_full += 1;
                     break;
@@ -851,8 +968,8 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
                 protocol.lockProtocol();
                 protocol_locked = true;
             }
-            const send_t0 = monotonicNowNs();
-            const outcome = sendTcpSlice(protocol, desc.conn_id, payload);
+            const send_t0 = now_ns;
+            const outcome = sendTcpSlice(ctx, protocol, desc.conn_id, payload);
             delta.addSendNs(monotonicNowNs() -| send_t0);
             switch (outcome) {
                 .complete => {
@@ -888,6 +1005,12 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
             }
             break;
         }
+        // D6.7: pending 存储失败（slab 满或单连接链上限）时仅在本轮 drain 内
+        // 跳过该 worker lane（保留 lane 头与 read_index），避免同描述符重复
+        // 计费/计数放大；其他 lane 继续轮转，下方退避触发短暂休眠而非忙自旋。
+        if (delta.pending_full != pending_full_before) {
+            blocked_workers |= @as(u64, 1) << @intCast(processed_worker);
+        }
         if (!found) break :main_loop;
     }
     if (delta.pending_full != 0) {
@@ -896,6 +1019,69 @@ pub fn drainForShard(ctx: *AppContext, shard_index: u16, budget: usize) usize {
         shard.direct_tx_backoff_until_ns = 0;
     }
     return items;
+}
+
+test "shard_direct_consume: prepared lent geometry preserves ordinary payload validation" {
+    const max_apps: u32 = @intCast(@import("../../ipc/uds/state.zig").MAX_APPS);
+    const chunk_size = umem_mod.UMEM_CHUNK_SIZE;
+    const capacity: u32 = @intCast(chunk_size - zabi.ipc.UMEM_HEADROOM);
+    var umem: [12 * chunk_size]u8 = @splat(0);
+    // 已 prepare 的实例不会访问 App/后端，测试不需要创建 NIC 或运行时。
+    var app: App = undefined;
+    const cfg = config_mod.Config{ .backend = .tap };
+    for ([_]u32{ 1, 2, 3 }) |app_id| {
+        const app_base: u32 = 2 + (app_id - 1) * 2;
+        var geometry = LentGeometry{};
+        geometry.prepare(app_id, 0, 0, 2, max_apps * 2, app_base, 2, &umem);
+        try std.testing.expect(geometry.ready);
+        for (0..9) |chunk| {
+            for ([_]u32{ 0, 1, capacity - 1, capacity, capacity + 1, std.math.maxInt(u32) }) |offset| {
+                for ([_]u32{ 0, 1, 16, capacity, std.math.maxInt(u32) }) |len| {
+                    const start = chunk * chunk_size + zabi.ipc.UMEM_HEADROOM + @as(u64, offset);
+                    const end = start + len;
+                    const expected = if (end <= umem.len)
+                        app_protocol_io.validLentAppPayload(app_id, app_base, 2, 2, max_apps * 2, @intCast(chunk), &umem, umem[@intCast(start)..@intCast(end)])
+                    else
+                        false;
+                    const result = geometry.slice(&app, &cfg, 0, @intCast(chunk), offset, len);
+                    try std.testing.expectEqual(expected, result != null);
+                    if (result) |value| {
+                        try std.testing.expectEqual(@intFromPtr(umem[@intCast(start)..].ptr), @intFromPtr(value.slice.ptr));
+                        try std.testing.expectEqual(@as(usize, len), value.slice.len);
+                    }
+                }
+            }
+        }
+    }
+    var invalid = LentGeometry{};
+    for ([_]u32{ 0, max_apps + 1 }) |app_id| {
+        invalid.prepare(app_id, 0, 0, 2, max_apps * 2, 2, 2, &umem);
+        try std.testing.expect(!invalid.ready);
+    }
+    invalid.prepare(2, 0, 0, 2, max_apps * 2, 2, 2, &umem);
+    try std.testing.expect(!invalid.ready);
+    invalid.prepare(2, 0, 0, 2, max_apps * 2, 4, 1, &umem);
+    try std.testing.expect(!invalid.ready);
+    invalid.prepare(1, 0, 0, 2, 0, 2, 0, &umem);
+    try std.testing.expect(!invalid.ready);
+}
+
+test "shard_direct_consume: prepared lent slices reject truncated chunks and overflowing ranges" {
+    const max_apps: u32 = @intCast(@import("../../ipc/uds/state.zig").MAX_APPS);
+    const chunk_size = umem_mod.UMEM_CHUNK_SIZE;
+    var umem: [3 * chunk_size]u8 = @splat(0);
+    var app: App = undefined;
+    const cfg = config_mod.Config{ .backend = .tap };
+    var geometry = LentGeometry{};
+    geometry.prepare(2, 0, 0, 0, max_apps, 1, 1, umem[0 .. chunk_size + zabi.ipc.UMEM_HEADROOM + 32]);
+    // 载荷前缀虽可读，完整 chunk 无法交给 sendExternal，必须在形成 prepared 请求前拒绝。
+    try std.testing.expect(geometry.slice(&app, &cfg, 0, 1, 0, 16) == null);
+    geometry.prepare(2, 0, 0, 0, max_apps, 1, 1, &umem);
+    const suffix = geometry.slice(&app, &cfg, 0, 1, 7, 9) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@intFromPtr(&umem[chunk_size + zabi.ipc.UMEM_HEADROOM + 7]), @intFromPtr(suffix.slice.ptr));
+    try std.testing.expectEqual(@as(usize, 9), suffix.slice.len);
+    geometry.prepare(1, 0, 0, std.math.maxInt(u32) - 1, max_apps * 2, std.math.maxInt(u32) - 1, 2, &umem);
+    try std.testing.expect(geometry.slice(&app, &cfg, 0, std.math.maxInt(u32), 0, 1) == null);
 }
 
 test "shard_direct_consume: lanes validate descriptors, reclaim buffers and recover pending" {
@@ -916,6 +1102,7 @@ test "shard_direct_consume: lanes validate descriptors, reclaim buffers and reco
         app.shm_pool.unlink();
         app.shm_pool.close();
     }
+    app.app_id = 1;
     app.has_shm_pool = true;
     app.stopping = std.atomic.Value(bool).init(false);
     app.pool_closed = false;
@@ -1187,10 +1374,16 @@ test "shard_direct_consume: lanes validate descriptors, reclaim buffers and reco
     // pending slab 满：有同连接 pending 的新描述符保留在 lane 头（有界背压），并计数。
     const buf_c = app.shm_pool.allocBuffer().?;
     const full_far = @import("../core/runtime_tx.zig").monotonicNowNs() + 1_000_000_000;
-    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending) |*p| {
+    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending, 0..) |*p, i| {
         p.* = .{
             .active = true,
-            .conn_id = 40,
+            // 除最后一个槽位（conn 40）外均用互不相同的 conn_id，使“slab 满”路径与
+            // D6.7 单连接上限路径区分开：conn 40 仅占 1 槽（< DIRECT_TX_PENDING_PER_CONN），
+            // 新增同连接描述符因此命中 slab 满而非连接上限。
+            .conn_id = if (i == app_shard_mod.MAX_DIRECT_TX_PENDING - 1)
+                40
+            else
+                @as(u64, 100) + @as(u64, @intCast(i)),
             .buf_index = 0,
             .len = 0,
             .next_retry_ns = full_far,
@@ -1292,4 +1485,320 @@ test "shard_direct_consume: lanes validate descriptors, reclaim buffers and reco
     try testing.expect(ctx.stack_runtime.app_shards[0].hasDirectPendingForConn(99));
     ctx.stack_runtime.app_shards[0].direct_tx_pending[0] = .{};
     ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = 0;
+
+    // 至此 lane read=write=13（ring_capacity=4，ring pos 1）。以下为 D6.7 回归用例。
+    const pending_cap = app_shard_mod.DIRECT_TX_PENDING_PER_CONN;
+    try testing.expect(pending_cap > 0 and pending_cap < app_shard_mod.MAX_DIRECT_TX_PENDING);
+
+    // D6.7: 单连接 pending 链达到 DIRECT_TX_PENDING_PER_CONN 上限时，新描述符保留在
+    // lane 头（有界 HOL 背压）不进入 pending，pending_full 递增并触发退避；连接未超限。
+    for (0..pending_cap) |i| {
+        ctx.stack_runtime.app_shards[0].direct_tx_pending[i] = .{
+            .active = true,
+            .conn_id = 70,
+            .buf_index = 0,
+            .len = 0,
+            .next_retry_ns = full_far,
+        };
+    }
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = (@as(u64, 1) << @intCast(pending_cap)) - 1;
+    try testing.expectEqual(@as(usize, pending_cap), ctx.stack_runtime.app_shards[0].directPendingConnCount(70));
+    const buf_d = app.shm_pool.allocBuffer().?;
+    const slot_cap = sd.slotDescPtr(attachment.mapping, layout, 0, 13);
+    slot_cap.* = .{
+        .conn_id = 70,
+        .buf_index = buf_d,
+        .len = 4,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(14, .release);
+    const cap_before = ctx.direct_tx_pending_full.load(.monotonic);
+    try testing.expectEqual(@as(usize, 0), drainForShard(ctx, 0, 1));
+    try testing.expectEqual(@as(u64, 13), lane.read_index.load(.acquire));
+    try testing.expectEqual(cap_before + 1, ctx.direct_tx_pending_full.load(.monotonic));
+    try testing.expectEqual(@as(usize, pending_cap), ctx.stack_runtime.app_shards[0].directPendingConnCount(70));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_d].load(.acquire));
+    // 释放 pending slab 后同一描述符可被正常处理（无真实连接 -> terminal 丢弃并归还 buffer）。
+    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending) |*p| p.* = .{};
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = 0;
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 1));
+    try testing.expectEqual(@as(u64, 14), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_d].load(.acquire));
+
+    // D6.7 回归：pending slab 满时以 budget=32 处理同一阻塞描述符，pending_full 只应
+    // 递增一次（修复前会被放大到预算/重复计费），lane 头不推进；其他 lane 仍可继续消费。
+    const buf_e = app.shm_pool.allocBuffer().?;
+    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending, 0..) |*p, i| {
+        p.* = .{
+            .active = true,
+            // 除最后一个槽位（conn 80）外均用互不相同的 conn_id，使“slab 满”路径与
+            // D6.7 单连接上限路径区分开：conn 80 仅占 1 槽，命中 slab 满而非连接上限。
+            .conn_id = if (i == app_shard_mod.MAX_DIRECT_TX_PENDING - 1)
+                80
+            else
+                @as(u64, 200) + @as(u64, @intCast(i)),
+            .buf_index = 0,
+            .len = 0,
+            .next_retry_ns = full_far,
+        };
+    }
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = ~@as(u64, 0);
+    ctx.stack_runtime.app_shards[0].direct_tx_cursor = 0;
+    const slot_budget = sd.slotDescPtr(attachment.mapping, layout, 0, 14);
+    slot_budget.* = .{
+        .conn_id = 80,
+        .buf_index = buf_e,
+        .len = 4,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    slot_budget.setEnqueueNs(@import("../core/runtime_tx.zig").monotonicNowNs() -| 1_000_000_000);
+    lane.write_index.store(15, .release);
+    const slot_lane1_budget = sd.slotDescPtr(attachment.mapping, layout, lane1_index, 2);
+    slot_lane1_budget.* = .{
+        .conn_id = 81,
+        .buf_index = 0,
+        .len = 4,
+        .worker_index = 1,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane1.write_index.store(3, .release);
+    const budget_before = ctx.direct_tx_pending_full.load(.monotonic);
+    const consumed_before_budget = ctx.direct_tx_consumed.load(.monotonic);
+    const dropped_before_budget = ctx.direct_tx_dropped.load(.monotonic);
+    const retries_before_budget = ctx.direct_tx_retries.load(.monotonic);
+    const yields_before_budget = ctx.direct_tx_budget_yields.load(.monotonic);
+    const age_before_budget = ctx.direct_tx_lane_age_ns_sum.load(.monotonic);
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 32));
+    try testing.expectEqual(@as(u64, 14), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u64, 3), lane1.read_index.load(.acquire));
+    try testing.expectEqual(budget_before + 1, ctx.direct_tx_pending_full.load(.monotonic));
+    try testing.expectEqual(consumed_before_budget + 1, ctx.direct_tx_consumed.load(.monotonic));
+    try testing.expectEqual(dropped_before_budget + 1, ctx.direct_tx_dropped.load(.monotonic));
+    try testing.expectEqual(retries_before_budget, ctx.direct_tx_retries.load(.monotonic));
+    try testing.expectEqual(yields_before_budget, ctx.direct_tx_budget_yields.load(.monotonic));
+    const age_delta_budget = ctx.direct_tx_lane_age_ns_sum.load(.monotonic) - age_before_budget;
+    try testing.expect(age_delta_budget >= 1_000_000_000);
+    try testing.expect(age_delta_budget < 8_000_000_000);
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_e].load(.acquire));
+    try testing.expect(ctx.stack_runtime.app_shards[0].direct_tx_backoff_until_ns != 0);
+    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending) |*p| p.* = .{};
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = 0;
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 1));
+    try testing.expectEqual(@as(u64, 15), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_e].load(.acquire));
+    try testing.expectEqual(@as(u64, 0), ctx.stack_runtime.app_shards[0].direct_tx_backoff_until_ns);
+
+    // D6.7: 同连接 head 位于更高槽位、suffix 位于更低槽位（逆序槽位）时：本轮按升序扫描
+    // mask 先看到 suffix（has_older=true 跳过）再处理 head；head 解除后 suffix 变为可运行
+    // 并留待下一轮 drain，顺序保持且不丢失 buffer。
+    const rev_head_buf = app.shm_pool.allocBuffer().?;
+    const rev_suffix_buf = app.shm_pool.allocBuffer().?;
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[5] = .{
+        .active = true,
+        .conn_id = 90,
+        .buf_index = rev_head_buf,
+        .offset = 2048,
+        .len = 4,
+        .next_retry_ns = 0,
+        .next_same_conn = 2,
+    };
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[2] = .{
+        .active = true,
+        .conn_id = 90,
+        .buf_index = rev_suffix_buf,
+        .offset = 2048,
+        .len = 4,
+        .next_retry_ns = 0,
+        .has_older = true,
+    };
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = (@as(u64, 1) << 5) | (@as(u64, 1) << 2);
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[5].active);
+    try testing.expect(ctx.stack_runtime.app_shards[0].direct_tx_pending[2].active);
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[2].has_older);
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[rev_head_buf].load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[rev_suffix_buf].load(.acquire));
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[2].active);
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[rev_suffix_buf].load(.acquire));
+    try testing.expectEqual(@as(usize, 0), ctx.stack_runtime.app_shards[0].directPendingCount());
+
+    // D6.7: 一条连接已占满单连接上限时，其他连接（不同 conn_id）的到期 pending
+    // 仍在本轮 drain 中完成（pending 阶段先于 lane 阶段），不被上限连接饿死；
+    // 上限连接的 lane 头保留原位并计入背压。
+    const buf_f = app.shm_pool.allocBuffer().?;
+    const buf_g = app.shm_pool.allocBuffer().?;
+    for (0..pending_cap) |i| {
+        ctx.stack_runtime.app_shards[0].direct_tx_pending[i] = .{
+            .active = true,
+            .conn_id = 70,
+            .buf_index = 0,
+            .len = 0,
+            .next_retry_ns = full_far,
+        };
+    }
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[pending_cap] = .{
+        .active = true,
+        .conn_id = 71,
+        .buf_index = buf_g,
+        .offset = 2048,
+        .len = 4,
+        .next_retry_ns = 0,
+    };
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask =
+        (@as(u64, 1) << @intCast(pending_cap + 1)) - 1;
+    const slot_fair = sd.slotDescPtr(attachment.mapping, layout, 0, 15);
+    slot_fair.* = .{
+        .conn_id = 70,
+        .buf_index = buf_f,
+        .len = 4,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(16, .release);
+    const fair_before = ctx.direct_tx_pending_full.load(.monotonic);
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_g].load(.acquire));
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[pending_cap].active);
+    try testing.expectEqual(@as(usize, pending_cap), ctx.stack_runtime.app_shards[0].directPendingConnCount(70));
+    try testing.expectEqual(@as(u64, 15), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_f].load(.acquire));
+    try testing.expectEqual(fair_before + 1, ctx.direct_tx_pending_full.load(.monotonic));
+    // 清理：清除 pending 后 lane0 头（conn 70）可被处理并归还 buffer。
+    for (&ctx.stack_runtime.app_shards[0].direct_tx_pending) |*p| p.* = .{};
+    ctx.stack_runtime.app_shards[0].direct_tx_pending_mask = 0;
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 1));
+    try testing.expectEqual(@as(u64, 16), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_f].load(.acquire));
+
+    // D6.7: TCP partial -> retry -> complete 续传（fake 发送钩子注入，无真实连接）。
+    const TcpHookState = struct {
+        calls: u32 = 0,
+        lens: [4]usize = [_]usize{0} ** 4,
+    };
+    const TcpHookFns = struct {
+        fn run(context: ?*anyopaque, conn_id: u64, payload_len: usize) u32 {
+            _ = conn_id;
+            const state: *TcpHookState = @ptrCast(@alignCast(context.?));
+            const idx = state.calls;
+            if (idx < state.lens.len) state.lens[idx] = payload_len;
+            state.calls += 1;
+            return switch (idx) {
+                0 => 0x10000 | 2, // 首次 partial(2)
+                1 => 1, // 第二次 retry/WouldBlock
+                else => 0, // 第三次 complete
+            };
+        }
+    };
+    var tcp_state = TcpHookState{};
+    ctx.direct_send_hook = .{ .func = &TcpHookFns.run, .context = &tcp_state };
+    const buf_h = app.shm_pool.allocBuffer().?;
+    const slot_tcp = sd.slotDescPtr(attachment.mapping, layout, 0, 16);
+    slot_tcp.* = .{
+        .conn_id = 55,
+        .buf_index = buf_h,
+        .buf_offset = 0,
+        .len = 4,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(17, .release);
+    const retries_before = ctx.direct_tx_retries.load(.monotonic);
+    // 第一轮：lane 头 -> partial(2)，移入 pending，lane 立即推进，buffer 保留，
+    // close barrier 在 pending 期间为真。
+    try testing.expectEqual(@as(usize, 0), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(@as(u64, 17), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_h].load(.acquire));
+    try testing.expect(hasPendingForConnInShard(ctx, 0, 55));
+    try testing.expectEqual(@as(usize, 1), ctx.stack_runtime.app_shards[0].directPendingCount());
+    var tcp_slot: usize = 0;
+    var tcp_found = false;
+    for (0..app_shard_mod.MAX_DIRECT_TX_PENDING) |si| {
+        const pp = &ctx.stack_runtime.app_shards[0].direct_tx_pending[si];
+        if (pp.active and pp.conn_id == 55) {
+            tcp_slot = si;
+            tcp_found = true;
+            try testing.expectEqual(@as(u32, 2), pp.sent);
+            try testing.expectEqual(@as(u32, 4), pp.len);
+            break;
+        }
+    }
+    try testing.expect(tcp_found);
+    try testing.expectEqual(@as(usize, 4), tcp_state.lens[0]);
+    // 到期重试：第二次返回 retry，pending 保留且 sent 不变，续传切片长度为剩余 2B。
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].next_retry_ns = 0;
+    try testing.expectEqual(@as(usize, 0), drainForShard(ctx, 0, 8));
+    try testing.expect(ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].active);
+    try testing.expectEqual(@as(u32, 2), ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].sent);
+    try testing.expectEqual(@as(usize, 2), tcp_state.lens[1]);
+    try testing.expectEqual(retries_before + 2, ctx.direct_tx_retries.load(.monotonic));
+    // 再次到期：第三次返回 complete，buffer 恰好释放一次，pending 解除。
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].next_retry_ns = 0;
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].active);
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_h].load(.acquire));
+    try testing.expect(!hasPendingForConnInShard(ctx, 0, 55));
+    try testing.expectEqual(@as(usize, 2), tcp_state.lens[2]);
+    try testing.expectEqual(@as(u32, 3), tcp_state.calls);
+    ctx.direct_send_hook = .{};
+
+    // D6.7: UDP retry -> complete 续传（fake 发送钩子）。
+    const UdpHookState = struct { calls: u32 = 0 };
+    const UdpHookFns = struct {
+        fn run(context: ?*anyopaque, conn_id: u64, payload_len: usize) u32 {
+            _ = conn_id;
+            _ = payload_len;
+            const state: *UdpHookState = @ptrCast(@alignCast(context.?));
+            const idx = state.calls;
+            state.calls += 1;
+            return if (idx == 0) 1 else 0; // 首次 retry，第二次 complete
+        }
+    };
+    var udp_state = UdpHookState{};
+    ctx.direct_send_hook = .{ .func = &UdpHookFns.run, .context = &udp_state };
+    const buf_u = app.shm_pool.allocBuffer().?;
+    const slot_udp = sd.slotDescPtr(attachment.mapping, layout, 0, 17);
+    slot_udp.* = .{
+        .conn_id = 0x0A00_0001_01BB_0001,
+        .buf_index = buf_u,
+        .len = 8,
+        .worker_index = 0,
+        .shard_index = 0,
+        .flags = @intCast(ShmDescriptor.FLAG_UDP),
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(18, .release);
+    const udp_retries_before = ctx.direct_tx_retries.load(.monotonic);
+    // 第一轮：UDP retry -> 移入 pending（is_udp），lane 推进，buffer 保留。
+    try testing.expectEqual(@as(usize, 0), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(@as(u64, 18), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_u].load(.acquire));
+    try testing.expectEqual(@as(usize, 1), ctx.stack_runtime.app_shards[0].directPendingCount());
+    var udp_slot: usize = 0;
+    var udp_found = false;
+    for (0..app_shard_mod.MAX_DIRECT_TX_PENDING) |si| {
+        const pp = &ctx.stack_runtime.app_shards[0].direct_tx_pending[si];
+        if (pp.active and pp.is_udp) {
+            udp_slot = si;
+            udp_found = true;
+            break;
+        }
+    }
+    try testing.expect(udp_found);
+    try testing.expect(!hasPendingForConnInShard(ctx, 0, 0x0A00_0001_01BB_0001));
+    // 到期重试：第二次返回 complete，buffer 释放一次，pending 解除。
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[udp_slot].next_retry_ns = 0;
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[udp_slot].active);
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_u].load(.acquire));
+    try testing.expectEqual(udp_retries_before + 1, ctx.direct_tx_retries.load(.monotonic));
+    try testing.expectEqual(@as(u32, 2), udp_state.calls);
+    ctx.direct_send_hook = .{};
 }

@@ -31,6 +31,24 @@ const PaddedAtomic = @import("../../common/cache_line_atomic.zig").PaddedAtomic;
 const APP_SHARD_DIAG_BUCKETS: usize = 16;
 const UDP_PUSH_SHARD_BUCKETS = APP_SHARD_DIAG_BUCKETS;
 
+/// 线程本地 full-barrier 字：Zig 0.16 无独立 @fence 内建，用 seq_cst
+/// 原子 RMW 提供屏障且不触碰共享 cacheline（x86 编译为本地 xchg）。
+threadlocal var local_wake_fence_word: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+inline fn wakeFullFence() void {
+    _ = local_wake_fence_word.swap(0, .seq_cst);
+}
+
+threadlocal var test_worker_wake_calls: usize = 0;
+threadlocal var test_worker_wake_result: usize = 0;
+
+fn wakeWorkerFutex(word: *const anyopaque, is_private: bool) void {
+    const result = std.os.linux.futex(word, .{ .cmd = .WAKE, .private = is_private }, 1, .{ .val2 = 0 }, null, 0);
+    if (@import("builtin").is_test) {
+        test_worker_wake_calls += 1;
+        test_worker_wake_result = result;
+    }
+}
+
 const ShmRxBatchStats = struct {
     calls: std.atomic.Value(u64) = .init(0),
     offered: std.atomic.Value(u64) = .init(0),
@@ -40,6 +58,14 @@ const ShmRxBatchStats = struct {
     deferred: std.atomic.Value(u64) = .init(0),
     dropped: std.atomic.Value(u64) = .init(0),
 };
+
+/// 测试专用 Shard-Direct 发送注入钩子（仅 test 构建编译；生产为零尺寸空结构）。
+/// 返回编码：0=complete，1=retry，2=terminal，>= 0x10000 表示 partial（n = code & 0xFFFF）。
+/// 用于在不依赖真实协议会话的前提下验证 partial/retry/complete 的 pending 续传路径。
+pub const DirectSendHook = if (@import("builtin").is_test) struct {
+    func: ?*const fn (context: ?*anyopaque, conn_id: u64, payload_len: usize) u32 = null,
+    context: ?*anyopaque = null,
+} else struct {};
 
 pub const AppContext = struct {
     pub const WakeFn = *const fn (*anyopaque) void;
@@ -179,6 +205,8 @@ pub const AppContext = struct {
     direct_tx_send_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     direct_tx_budget_yields: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     direct_tx_pending_full: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// D6.7 测试注入钩子（仅 test 构建有效；生产为空结构，零开销）。
+    direct_send_hook: DirectSendHook = .{},
     /// W4: TCP 直达 SHM 批量提交开关（可回退到 W1 单条路径）。
     direct_shm_tcp_batch_enabled: bool = true,
     shm_rx_batch_stats_enabled: bool = false,
@@ -684,30 +712,71 @@ pub const AppContext = struct {
     /// 把 typed RX 提交到分片 lane 而不触碰引擎，因此若无此
     /// 调用，停靠的 App worker 无法感知该 lane 变为非空并会
     /// 停留在空闲 futex 直到超时（观测为约 10k / 约 45k QPS 的
-    /// 双峰平台）。睡眠探测让常见的忙 worker 情形无需共享
-    /// 序号 RMW；睡眠者在注册后重新检查 lane 深度，
-    /// 因此并发的提交不会丢失。
+    /// 双峰平台）。逐 shard 进入发布/睡眠握手；不能在 full barrier
+    /// 之前用 aggregate sleeping_workers==0 提前丢掉广播边沿。
     pub fn wakeAppWorkers(self: *AppContext) void {
-        if (self.sleeping_workers.load(.acquire) == 0) return;
         self.wakeWorkers();
+    }
+
+    /// 发布新等待模式并唤醒旧私有字；worker 登记后还须复核所选字，覆盖尚未 WAIT 的旧轮次。
+    pub fn activateShardDirect(self: *AppContext) void {
+        self.shard_direct_active.store(true, .release);
+        for (0..@min(self.stack_runtime.app_shards.len, APP_SHARD_DIAG_BUCKETS)) |i| {
+            _ = self.worker_wake_seq[i].fetchAdd(1, .release);
+            wakeWorkerFutex(@ptrCast(&self.worker_wake_seq[i].inner), true);
+        }
+    }
+
+    /// 睡眠登记后的最终谓词：停止或 attach 切换后不能沿用本轮缓存的等待字。
+    pub fn workerWaitInvalidated(self: *AppContext, shard_index: usize, selected_word: ?*std.atomic.Value(u32)) bool {
+        return !self.is_running.load(.acquire) or
+            !self.stack_runtime.app_shards[shard_index].is_running.load(.acquire) or
+            selected_word != self.directWakeSeq(shard_index);
+    }
+
+    /// Shard-Direct：每 shard 的跨进程唤醒字位于共享 region 的专用
+    /// cacheline 保留区；App/daemon 双方对同一字做非 private futex。
+    pub fn directWakeSeq(self: *AppContext, shard_index: usize) ?*std.atomic.Value(u32) {
+        if (!self.shard_direct_active.load(.acquire)) return null;
+        if (shard_index > std.math.maxInt(u16)) return null;
+        const raw = self.getApp() orelse return null;
+        const app: *App = @ptrCast(@alignCast(raw));
+        if (app.shard_direct_fd < 0) return null;
+        const layout = app.shard_direct_layout orelse return null;
+        const region = app.shard_direct_mapping orelse return null;
+        return zabi.shard_direct_shm.shardWakeSeqPtr(region, layout, @intCast(shard_index));
+    }
+
+    pub fn directWakeClaimed(self: *AppContext, shard_index: usize) ?*std.atomic.Value(u32) {
+        if (!self.shard_direct_active.load(.acquire)) return null;
+        if (shard_index > std.math.maxInt(u16)) return null;
+        const raw = self.getApp() orelse return null;
+        const app: *App = @ptrCast(@alignCast(raw));
+        if (app.shard_direct_fd < 0) return null;
+        const layout = app.shard_direct_layout orelse return null;
+        const region = app.shard_direct_mapping orelse return null;
+        return zabi.shard_direct_shm.shardWakeClaimedPtr(region, layout, @intCast(shard_index));
     }
 
     pub fn wakeWorker(self: *AppContext, shard_index: usize) void {
         if (shard_index >= APP_SHARD_DIAG_BUCKETS) return;
-        _ = self.worker_wake_seq[shard_index].fetchAdd(1, .release);
+        // 与 worker 的 sleeping 发布/工作重查构成 Dekker 顺序：先发布工作（调用方），
+        // 再以 full barrier 读取 sleeping；未睡眠时完全跳过唤醒字 RMW/共享 cacheline
+        // 写入与 futex 系统调用，避免活跃流量下对每个事件做无谓唤醒。
+        wakeFullFence();
         if (!self.worker_sleeping[shard_index].load(.acquire)) return;
-        _ = std.os.linux.futex(
-            @ptrCast(&self.worker_wake_seq[shard_index].inner),
-            .{ .cmd = .WAKE, .private = true },
-            1,
-            .{ .val2 = 0 },
-            null,
-            0,
-        );
+        if (self.directWakeSeq(shard_index)) |seq| {
+            _ = seq.fetchAdd(1, .release);
+            // 独立 claimed 位无法区分睡眠周期：迟到的上一周期认领可能抑制当前
+            // 已阻塞 waiter 的唯一 WAKE。保留布局字段，但不再用它做通知准入。
+            wakeWorkerFutex(@ptrCast(&seq.raw), false);
+            return;
+        }
+        _ = self.worker_wake_seq[shard_index].fetchAdd(1, .release);
+        wakeWorkerFutex(@ptrCast(&self.worker_wake_seq[shard_index].inner), true);
     }
 
     fn wakeWorkers(self: *AppContext) void {
-        if (self.sleeping_workers.load(.acquire) == 0) return;
         for (0..@min(self.spawned_thread_count, APP_SHARD_DIAG_BUCKETS)) |i| {
             self.wakeWorker(i);
         }
@@ -1515,4 +1584,182 @@ test "app_context: deinit drains direct TX lane/pending before App unmaps region
     try std.testing.expect(app.shard_direct_fd == attachment_fd);
     const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(app.shard_direct_mapping.?.ptr));
     try std.testing.expectEqual(@as(u16, 820), header.app_id);
+}
+test "app_context: wakeWorker skips wake word while awake and signals sleeping target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    app.app_id = 7;
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(830, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = std.os.linux.close(attachment_fd);
+    }
+    attachment.fd = -1;
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 830, 1030, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 830, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+    ctx.shard_direct_active.store(true, .release);
+
+    const seq = ctx.directWakeSeq(0) orelse return error.TestUnexpectedResult;
+    const claimed = ctx.directWakeClaimed(0) orelse return error.TestUnexpectedResult;
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 0), seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), claimed.load(.acquire));
+
+    ctx.worker_sleeping[0].store(true, .seq_cst);
+    const wake_calls = test_worker_wake_calls;
+    // 模拟上一睡眠周期迟到的认领；它不得抑制本周期真正的 WAKE 系统调用。
+    claimed.store(1, .release);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 1), seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), claimed.load(.acquire));
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 2), seq.load(.acquire));
+    try std.testing.expectEqual(wake_calls + 2, test_worker_wake_calls);
+
+    // 非 shard-direct 路径同样只在目标睡眠时推进私有唤醒序号。
+    ctx.shard_direct_active.store(false, .release);
+    ctx.worker_sleeping[0].store(false, .seq_cst);
+    ctx.worker_wake_seq[0].store(0, .monotonic);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 0), ctx.worker_wake_seq[0].load(.acquire));
+    ctx.worker_sleeping[0].store(true, .seq_cst);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 1), ctx.worker_wake_seq[0].load(.acquire));
+
+    ctx.is_running.store(true, .release);
+    runtime.app_shards[0].is_running.store(true, .release);
+    try std.testing.expect(!ctx.workerWaitInvalidated(0, null));
+    // 覆盖 worker 已选旧私有字、尚未登记或尚未 WAIT 的 attach 窗口。
+    const private_observed = ctx.worker_wake_seq[0].load(.acquire);
+    ctx.activateShardDirect();
+    try std.testing.expect(ctx.worker_wake_seq[0].load(.acquire) != private_observed);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, null));
+    try std.testing.expect(!ctx.workerWaitInvalidated(0, seq));
+    // stop 可发生在登记/observed 之前；即使序号被吸收，level 谓词也必须阻止 WAIT。
+    ctx.is_running.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, seq));
+    ctx.is_running.store(true, .release);
+    runtime.app_shards[0].is_running.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, seq));
+    ctx.shard_direct_active.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, null));
+    ctx.is_running.store(false, .release);
+}
+
+test "app_context: attach and stop wake an actually blocked private or shared waiter" {
+    const linux = std.os.linux;
+    const Waiter = struct {
+        word: *const anyopaque,
+        is_private: bool,
+        observed: u32,
+        tid: std.atomic.Value(u32) = .init(0),
+        result: usize = 0,
+
+        fn run(self: *@This()) void {
+            self.tid.store(@intCast(linux.gettid()), .release);
+            const timeout = linux.timespec{ .sec = 3, .nsec = 0 };
+            self.result = linux.futex(self.word, .{ .cmd = .WAIT, .private = self.is_private }, self.observed, .{ .timeout = &timeout }, null, 0);
+        }
+
+        fn nowNs() u64 {
+            var ts: linux.timespec = undefined;
+            if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+
+        fn waitBlocked(self: *@This()) !void {
+            const start = nowNs();
+            if (start == 0) return error.TestClockFailed;
+            while (nowNs() -| start < 2 * std.time.ns_per_s) {
+                const tid = self.tid.load(.acquire);
+                if (tid != 0) {
+                    var path_buf: [80]u8 = undefined;
+                    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/self/task/{d}/wchan", .{tid});
+                    const fd = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+                    if (linux.errno(fd) == .SUCCESS) {
+                        var buf: [128]u8 = undefined;
+                        const n = linux.read(@intCast(fd), &buf, buf.len);
+                        _ = linux.close(@intCast(fd));
+                        if (linux.errno(n) == .SUCCESS and std.mem.indexOf(u8, buf[0..n], "futex") != null) return;
+                    }
+                }
+                _ = linux.sched_yield();
+            }
+            return error.TestWaiterNotBlocked;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    app.app_id = 7;
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(831, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = linux.close(attachment_fd);
+    }
+    attachment.fd = -1;
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 831, 1031, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 831, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+    ctx.spawned_thread_count = 1;
+    defer ctx.spawned_thread_count = 0;
+
+    for (0..3) |scenario| {
+        ctx.is_running.store(true, .release);
+        runtime.app_shards[0].is_running.store(true, .release);
+        ctx.shard_direct_active.store(scenario == 2, .release);
+        const selected = ctx.directWakeSeq(0);
+        const word: *const anyopaque = if (selected) |seq| @ptrCast(&seq.raw) else @ptrCast(&ctx.worker_wake_seq[0].inner);
+        const observed = if (selected) |seq| seq.load(.acquire) else ctx.worker_wake_seq[0].load(.acquire);
+        var waiter = Waiter{ .word = word, .is_private = selected == null, .observed = observed };
+        ctx.worker_sleeping[0].store(true, .seq_cst);
+        const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        {
+            defer thread.join();
+            try waiter.waitBlocked();
+            if (scenario == 0) {
+                ctx.activateShardDirect();
+            } else {
+                if (scenario == 1) ctx.is_running.store(false, .release) else runtime.app_shards[0].is_running.store(false, .release);
+                ctx.wakeAppWorkers();
+            }
+            // aggregate==0 仍必须唤醒；返回 1 证明不是仅序号变化或超时兜底。
+            try std.testing.expectEqual(@as(usize, 1), test_worker_wake_result);
+        }
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(waiter.result));
+        try std.testing.expect(ctx.workerWaitInvalidated(0, selected));
+        ctx.worker_sleeping[0].store(false, .seq_cst);
+    }
+    ctx.is_running.store(false, .release);
 }

@@ -651,6 +651,21 @@ pub const AppProtocolRuntime = struct {
         return app_protocol_io.sendLentResolvedLocked(self, app, conn_id, chunk_idx, generation, data);
     }
 
+    /// 仅供 owner 内已校验 lend 分区和载荷切片的直消费路径使用；租约状态仍逐次核验。
+    pub fn sendLentPreparedLocked(
+        self: *AppProtocolRuntime,
+        app: *uds_app.App,
+        conn_id: u64,
+        chunk_idx: u32,
+        generation: u32,
+        lend_queue: u32,
+        physical_queue: u32,
+        umem: []u8,
+        data: []const u8,
+    ) !SendLentResult {
+        return app_protocol_io.sendLentPreparedLocked(self, app, conn_id, chunk_idx, generation, lend_queue, physical_queue, umem, data);
+    }
+
     /// 向 AppShard 属主提交一次同步发送。生产者保留输入切片直到本函数返回，
     /// 因此现有的 SHM ABI 路径无需拷贝载荷。lane 已满是背压，
     /// 与 Engine.send 一样映射为 WouldBlock。
@@ -776,10 +791,6 @@ pub const AppProtocolRuntime = struct {
     /// 是否仍可能存在未排空的命令边沿。
     pub fn hasPendingProtocolCommands(self: *AppProtocolRuntime) bool {
         return !self.command_lane.queue.isEmpty();
-    }
-
-    pub fn finishProtocolCommandWake(self: *AppProtocolRuntime) void {
-        protocol_command_lane.finishProtocolCommandWake(self);
     }
 
     pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {

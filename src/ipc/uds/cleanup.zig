@@ -309,6 +309,51 @@ test "cleanup: outstanding UMEM lend retains App and ID" {
     try std.testing.expect(app_registry.registry.app_id_bitmap.isSet(2));
 }
 
+test "cleanup: exit phases quarantine borrowed lend and preserve protocol-owned until DMA completion" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/cleanup_lend_phase_pool", .{tmp.sub_path});
+    var app: App = undefined;
+    app.shm_pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 16, 2048, 16, true);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    app.shm_pool.header.lend_queue_count = 1;
+    app.shm_pool.header.lend_queues[0].chunk_base = 1;
+    app.shm_pool.header.lend_queues[0].chunk_count = 2;
+    app.shm_pool.lendInitStack();
+    // token0 模拟协议已接受、DMA 在途；token1 模拟提交前 App 崩溃遗留的 app_borrowed。
+    const token0 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const token1 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    try testing.expect(app.shm_pool.transitionChunkState(0, token0.chunk_idx, token0.generation, .app_borrowed, .protocol_owned, 0, 0));
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+
+    app.app_id = 3;
+    app.quarantine_next = null;
+    app.pool_closed = false;
+    app.has_shm_pool = true;
+    app.app_runtime_handle = null;
+    var store = QuarantineStore{};
+    try testing.expect(store.retainIfLendOutstanding(&app) != null);
+    try testing.expectEqual(@as(usize, 1), store.count);
+
+    // 提交前 app_borrowed 被转为 quarantined，避免后续被误归还/认领；protocol_owned 保持不变。
+    try testing.expect(!app.shm_pool.transitionChunkState(0, token1.chunk_idx, token1.generation, .app_borrowed, .quarantined, 0, 0));
+    try testing.expect(app.shm_pool.transitionChunkState(0, token1.chunk_idx, token1.generation, .quarantined, .app_borrowed, 0, 0));
+    try testing.expect(app.shm_pool.lendReturnInFlightWithGen(0, token0.chunk_idx, token0.generation));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    try testing.expect(store.retainIfLendOutstanding(&app) != null);
+
+    // 被隔离的 app_borrowed chunk 经安全回收路径归还后，快照完整且不再触发新的保留。
+    try testing.expect(app.shm_pool.lendReturnChunkForQueueWithGen(0, token1.chunk_idx, token1.generation));
+    try testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    try testing.expect(zabi.shm_pool.lendFreeStackSnapshotComplete(app.shm_pool.header, app.shm_pool.lend_stack, 0));
+    try testing.expectEqual(@as(?usize, null), store.retainIfLendOutstanding(&app));
+}
+
 test "cleanup: missing lend node with full counter retains App" {
     const header = try std.testing.allocator.create(zabi.shm_pool.ShmPoolHeader);
     defer std.testing.allocator.destroy(header);

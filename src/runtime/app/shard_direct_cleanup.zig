@@ -185,3 +185,71 @@ test "shard_direct_cleanup: returns pending and unconsumed copy buffers and lent
     try testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
     try testing.expect(zabi.shm_pool.lendFreeStackSnapshotComplete(app.shm_pool.header, app.shm_pool.lend_stack, 0));
 }
+
+test "shard_direct_cleanup: protocol-owned lent chunk survives exit cleanup until DMA completion" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/in_flight_pool", .{tmp.sub_path});
+    var app: App = undefined;
+    app.shm_pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 16, 2048, 16, true);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    app.shard_direct_fd = 0;
+    app.shard_direct_mapping = null;
+    app.shard_direct_layout = null;
+
+    app.shm_pool.header.lend_queue_count = 1;
+    app.shm_pool.header.lend_queues[0].chunk_base = 1;
+    app.shm_pool.header.lend_queues[0].chunk_count = 2;
+    app.shm_pool.lendInitStack();
+    const token = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    // 协议接受：chunk 从 app_borrowed 转入 protocol_owned，随后 DMA 在途。
+    try testing.expect(app.shm_pool.transitionChunkState(0, token.chunk_idx, token.generation, .app_borrowed, .protocol_owned, 0, 0));
+
+    const layout = try sd.computeLayout(1, 1, 4);
+    const region = try testing.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(4096), layout.total_size);
+    defer testing.allocator.free(region);
+    const header: *sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+    sd.initHeader(header, 901, 12, layout);
+    const lane = sd.laneControlPtr(region, layout, 0);
+    lane.* = .{
+        .capacity = layout.ring_capacity,
+        .mask = layout.ring_mask,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.LaneKind.app_tx_submit),
+        .epoch = 12,
+    };
+    app.shard_direct_mapping = region;
+    app.shard_direct_layout = layout;
+    // 描述符已被 AppShard 消费（read_index 推进），chunk 所有权在协议/DMA 侧。
+    const slot0 = sd.slotDescPtr(region, layout, 0, 0);
+    slot0.* = .{
+        .conn_id = 9,
+        .buf_index = token.chunk_idx,
+        .generation = token.generation,
+        .len = 64,
+        .flags = @intCast(ShmDescriptor.FLAG_LENT),
+        .kind = @intFromEnum(sd.SubmitKind.lent_tx),
+    };
+    lane.write_index.store(1, .release);
+    lane.read_index.store(1, .release);
+
+    var pending_slots = [_]app_shard_mod.DirectTxPending{.{}} ** app_shard_mod.MAX_DIRECT_TX_PENDING;
+    var pending_mask: u64 = 0;
+    releaseUnconsumedForShard(&app, 0, pending_slots[0..], &pending_mask, 1);
+    // 退出清理不得把协议/DMA 仍持有的 chunk 重复归还。
+    try testing.expectEqual(@as(u64, 1), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    try testing.expect(!zabi.shm_pool.lendFreeStackSnapshotComplete(app.shm_pool.header, app.shm_pool.lend_stack, 0));
+
+    // 延迟 DMA 完成时才归还 chunk（from_state=cq_completed 接受 protocol_owned）。
+    try testing.expect(app.shm_pool.lendReturnInFlightWithGen(0, token.chunk_idx, token.generation));
+    try testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    try testing.expect(zabi.shm_pool.lendFreeStackSnapshotComplete(app.shm_pool.header, app.shm_pool.lend_stack, 0));
+}

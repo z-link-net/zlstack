@@ -1065,6 +1065,7 @@ pub fn ingestBackendRxIntoScratch(
         }
         for (0..n) |i| {
             self.rx_packets[i] = @ptrCast(@alignCast(self.rx_raw[i]));
+            @import("../../common/rx_retrans_trace.zig").observe(1, self.rx_packets[i].head());
             if (maybe_engine) |rx_engine| {
                 _ = physical_rx_reclaim.installPhysicalRxReclaim(self, rx_engine, self.rx_packets[i]);
             }

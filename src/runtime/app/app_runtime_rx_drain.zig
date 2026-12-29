@@ -341,6 +341,7 @@ fn flushPendingCommits(
     const pushed = source.enqueueRxOwnerCommands(pending.cmds[0..count]);
     if (pushed < count) {
         const failed = count - pushed;
+        std.log.warn("RX_COMMIT_PARTIAL|pushed={d}|count={d}|failed={d}", .{ pushed, count, failed });
         for (pending.adopted[pushed..count], pending.cargos[pushed..count]) |is_adopted, cargo| {
             if (!is_adopted) engine.pool.free(cargo);
         }
@@ -398,14 +399,17 @@ pub fn shardDrainTypedRxSpscWithCargo(
         for (admissions[0..n], 0..) |*admitted, admission_index| {
             const source = admitted.source;
             const envelope = &admitted.envelope;
+            if (envelope.packet) |frame_packet| @import("../../common/rx_retrans_trace.zig").observe(4, frame_packet.head());
             if (pending.count != 0 and pending.source.? != source) {
                 flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
             }
-            source.validateRxHandoff(envelope, context.handle()) catch {
+            source.validateRxHandoff(envelope, context.handle()) catch |verr| {
+                std.log.warn("RX_DRAIN_DROP|tag=validate|err={s}|shard={d}", .{ @errorName(verr), shard_index });
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
             };
             const packet = envelope.packet orelse {
+                @import("../../common/rx_retrans_trace.zig").logDrop("no_packet", null);
                 _ = self.rollbackTypedRx(source, envelope);
                 continue;
             };
@@ -418,6 +422,7 @@ pub fn shardDrainTypedRxSpscWithCargo(
                     engine.ingestBatch(cloned[0..cloned_count], now_ns);
                     cloned_count = 0;
                 }
+                @import("../../common/rx_retrans_trace.zig").logDrop(@errorName(err), packet.head());
                 _ = self.rollbackTypedRx(source, envelope);
                 if (self.rx_clone_fail_count < 8) {
                     self.rx_clone_fail_count += 1;
@@ -433,7 +438,8 @@ pub fn shardDrainTypedRxSpscWithCargo(
             };
             const cargo = materialized.cargo;
             const adopted = materialized.adopted;
-            const cmd = context.rxOwnerCommitCommand(envelope, adopted) catch {
+            const cmd = context.rxOwnerCommitCommand(envelope, adopted) catch |cerr| {
+                @import("../../common/rx_retrans_trace.zig").logDrop(@errorName(cerr), cargo.head());
                 flushPendingCommits(self, engine, now_ns, &pending, cloned[0..], &cloned_count, &consumed);
                 if (!adopted) engine.pool.free(cargo);
                 if (cloned_count != 0) {

@@ -43,6 +43,7 @@ comptime {
     _ = @import("../io/shard_direct_primitives.zig");
     _ = @import("../io/shm_buffer_cache.zig");
     _ = @import("../io/app_drr_scheduler.zig");
+    _ = @import("../io/queue_owner_drr.zig");
     _ = @import("../io/shard_direct_route.zig");
     _ = @import("../runtime/core/object_identity.zig");
     _ = @import("../runtime/app/app_handle.zig");

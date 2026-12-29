@@ -239,7 +239,6 @@ pub const CommandLane = struct {
     rejected: std.atomic.Value(u64) = .init(0),
     send_batch_commands: std.atomic.Value(u64) = .init(0),
     send_batch_items: std.atomic.Value(u64) = .init(0),
-    wake_pending: std.atomic.Value(bool) = .init(false),
     wake_fn: ?ProtocolCommandWakeFn = null,
     wake_user_data: ?*anyopaque = null,
 

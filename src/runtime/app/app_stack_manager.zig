@@ -409,6 +409,14 @@ pub const AppStackManager = struct {
         // 优化项 15：Shard Worker 私有单调时钟，彻底消除 4 个 Worker 跨核争写 ctx.last_app_now_ns
         const runtime_tx = @import("../core/runtime_tx.zig");
         var local_now_ns: u64 = runtime_tx.monotonicNowNs();
+        // 可选分 shard 每秒诊断（默认关闭，仅 ZLSTACK_SHARD_DIAG 设置时启用）。
+        const shard_diag_enabled = std.c.getenv("ZLSTACK_SHARD_DIAG") != null;
+        var shard_diag_last_ns: u64 = local_now_ns;
+        var shard_diag_rounds: u64 = 0;
+        var shard_diag_busy: u64 = 0;
+        var shard_diag_typed: u64 = 0;
+        var shard_diag_direct: u64 = 0;
+        var shard_diag_tx: u64 = 0;
 
         while (ctx.is_running.load(.acquire) and shard.is_running.load(.acquire)) {
             local_rounds += 1;
@@ -613,6 +621,25 @@ pub const AppStackManager = struct {
                 _ = ctx.worker_tx_ns.fetchAdd(runtime_tx.monotonicNowNs() -| tx_t0, .monotonic);
             }
             const total_work = command_count + typed_count + packet_count + runtime_rx_events + tx_flushed + direct_tx_items;
+            if (shard_diag_enabled) {
+                shard_diag_rounds += 1;
+                if (total_work > 0) shard_diag_busy += 1;
+                shard_diag_typed += typed_count;
+                shard_diag_direct += direct_tx_items;
+                shard_diag_tx += tx_flushed;
+                if (now_ns -| shard_diag_last_ns >= std.time.ns_per_s) {
+                    std.log.warn("SHARD_DIAG|shard={d}|rounds={d}|busy={d}|typed={d}|direct={d}|tx={d}|idle_streak={d}|rxev={d}|rx_pending={} ingress={} tx_ready={} backoff={d}", .{
+                        shard_index, shard_diag_rounds, shard_diag_busy,                                       shard_diag_typed,             shard_diag_direct,         shard_diag_tx,
+                        idle_streak, runtime_rx_events, ctx.stack_runtime.shardHasTypedRxPending(shard_index), !ctx.ingress_queue.isEmpty(), shard.hasTxReadyPending(), shard.direct_tx_backoff_until_ns,
+                    });
+                    shard_diag_last_ns = now_ns;
+                    shard_diag_rounds = 0;
+                    shard_diag_busy = 0;
+                    shard_diag_typed = 0;
+                    shard_diag_direct = 0;
+                    shard_diag_tx = 0;
+                }
+            }
             if (total_work > 0) {
                 local_busy += 1;
                 idle_streak = 0;
@@ -693,37 +720,40 @@ pub const AppStackManager = struct {
                     );
 
                     if (sleep_ns > 0) {
+                        const direct_wake_word = ctx.directWakeSeq(shard_index);
                         markAppShardSleeping(ctx, shard_index, true);
                         if (shard_index < ctx.worker_sleeping.len) {
                             ctx.worker_sleeping[shard_index].store(true, .seq_cst);
                         }
                         _ = ctx.sleeping_workers.fetchAdd(1, .acq_rel);
-                        const observed = if (shard_index < ctx.worker_wake_seq.len)
+                        const observed: u32 = if (direct_wake_word) |word|
+                            word.load(.acquire)
+                        else if (shard_index < ctx.worker_wake_seq.len)
                             ctx.worker_wake_seq[shard_index].load(.acquire)
                         else
                             0;
-                        // 丢失唤醒守卫：生产者在 worker 注册为
-                        // sleeping 之前发布工作并递增
-                        // worker_wake_seq 时，会观察到 sleeping_workers == 0 而跳过
-                        // FUTEX_WAKE。注册之后重查队列
-                        // （与上面的 acquire 加载配对）
-                        // 使该工作在此可见，从而 worker 不会在工作已挂起时
-                        // 睡满整个超时。
-                        const work_after_register = ctx.runtimeRxEventDepthForShard(shard_index) != 0 or
+                        // 生产者在登记前发布的工作由 level 谓词重查覆盖；登记后发布
+                        // 则改变 expected 或唤醒已等待者。停止与 attach 切字也必须参与重查。
+                        const work_after_register = ctx.workerWaitInvalidated(shard_index, direct_wake_word) or
+                            ctx.runtimeRxEventDepthForShard(shard_index) != 0 or
                             ctx.stack_runtime.shardRxBacklog(shard_index) != 0 or
                             !ctx.ingress_queue.isEmpty() or
                             shard.protocol.hasPendingProtocolCommands() or
                             ctx.stack_runtime.shardProtocolWorkPending(shard_index) or
                             shard_direct_consume.hasRunnableInShard(ctx, shard_index, runtime_tx.monotonicNowNs()) or
                             shard.hasTxReadyPending();
-                        if (!work_after_register and shard_index < ctx.worker_wake_seq.len) {
+                        if (!work_after_register and (direct_wake_word != null or shard_index < ctx.worker_wake_seq.len)) {
                             var timeout = std.os.linux.timespec{
                                 .sec = @intCast(sleep_ns / std.time.ns_per_s),
                                 .nsec = @intCast(sleep_ns % std.time.ns_per_s),
                             };
+                            const wait_uaddr: *const anyopaque = if (direct_wake_word) |word|
+                                @as(*const anyopaque, @ptrCast(&word.raw))
+                            else
+                                @as(*const anyopaque, @ptrCast(&ctx.worker_wake_seq[shard_index].inner));
                             _ = std.os.linux.futex(
-                                @ptrCast(&ctx.worker_wake_seq[shard_index].inner),
-                                .{ .cmd = .WAIT, .private = true },
+                                wait_uaddr,
+                                .{ .cmd = .WAIT, .private = direct_wake_word == null },
                                 observed,
                                 .{ .timeout = &timeout },
                                 null,
@@ -1090,6 +1120,8 @@ pub const AppStackManager = struct {
             info.protocol_stage_tx_push_fail = protocol_stats.stage_tx_ring_push_fail;
             info.protocol_tcp_flow_cache_hits = protocol_stats.tcp_flow_cache_hits;
             info.protocol_tcp_flow_cache_misses = protocol_stats.tcp_flow_cache_misses;
+            info.protocol_tcp_flow_cache_cross_shard_drops = protocol_stats.tcp_flow_cache_cross_shard_drops;
+            info.protocol_tcp_rx_unknown_data_drops = protocol_stats.tcp_rx_unknown_data_drops;
             info.protocol_tcp_last_flow_hits = protocol_stats.tcp_last_flow_hits;
             info.protocol_stage_tx_push_fail = protocol_stats.stage_tx_ring_push_fail;
             info.protocol_event_queue_depth = protocol_stats.event_queue_depth;

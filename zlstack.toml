@@ -58,6 +58,9 @@ tx_flush_poll_interval = 2
 batch_size = 1024
 # TX 描述符单轮派发预算（默认 256，高吞吐扩至 1024）
 tx_submit_budget = 1024
+# Shard-Direct pending 重试退避（微秒；0 按 1us 处理）。无 credit/部分发送连接在该退避后重试，
+# 协议/IO 有进展时可由 kickPendingRetries 提前唤醒。
+shard_direct_pending_retry_us = 50
 # CPU 亲和性模式: "none", "flow_hash", "core_local"
 affinity = "core_local"
 # 管理面 UDS Socket 路径

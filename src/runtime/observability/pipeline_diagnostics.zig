@@ -161,7 +161,7 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.worker_timer_late_max_ns / std.time.ns_per_ms,
         });
         std.log.warn("APP_RX_ADOPTION|app_id={d}|adopted={d}", .{ info.app_id, info.rx_adoptions });
-        std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{
+        std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|flow_cross_shard_drops={d}|flow_lookup_null={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{
             info.app_id,
             info.protocol_session_lookup_hits,
             info.protocol_session_lookup_misses,
@@ -169,6 +169,8 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.protocol_listener_lookup_misses,
             info.protocol_tcp_flow_cache_hits,
             info.protocol_tcp_flow_cache_misses,
+            info.protocol_tcp_flow_cache_cross_shard_drops,
+            info.protocol_tcp_rx_unknown_data_drops,
             info.protocol_tcp_last_flow_hits,
             info.protocol_stage_tx_push_ok,
             info.protocol_stage_tx_push_fail,
@@ -318,8 +320,8 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
 /// 依 rt（debugAfXdp/config/afXdpQueueSnapshot）与 pipeline 全局，无累加器依赖。
 fn emitAfXdpPipelineDiagnostics(rt: *runtime.StackRuntime) void {
     if (rt.debugAfXdp()) |af| {
-        std.log.warn("PIPELINE_AF_XDP: fill_level={} comp_level={} rx_entries={} tx_entries={} rx_seen={} rx_dropped={} tx_ring_full={} free_ring_full={} free_ring_deferred_overflow={} free_reclaim_retry={} free_reclaim_terminal_fail={} rx_chunk_claim_fail={} rx_chunk_duplicate={} rx_chunk_fill_return={} umem_bytes={}", .{
-            af.fill_level,     af.comp_level,                  af.rx_entries,                af.tx_entries,                      af.rx_seen_packets,     af.rx_dropped,         af.tx_ring_full,
+        std.log.warn("PIPELINE_AF_XDP: fill_level={} comp_level={} rx_entries={} tx_entries={} rx_seen={} rx_dropped={} rx_dropped_sys={} tx_ring_full={} free_ring_full={} free_ring_deferred_overflow={} free_reclaim_retry={} free_reclaim_terminal_fail={} rx_chunk_claim_fail={} rx_chunk_duplicate={} rx_chunk_fill_return={} umem_bytes={}", .{
+            af.fill_level,     af.comp_level,                  af.rx_entries,                af.tx_entries,                      af.rx_seen_packets,     af.rx_dropped,         af.rx_dropped_sys, af.tx_ring_full,
             af.free_ring_full, af.free_ring_deferred_overflow, af.free_ring_reclaim_retries, af.free_ring_reclaim_terminal_fail, af.rx_chunk_claim_fail, af.rx_chunk_duplicate, af.rx_chunk_fill_return,
             af.umem_bytes,
         });

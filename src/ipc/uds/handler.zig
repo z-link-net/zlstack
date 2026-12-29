@@ -98,7 +98,7 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
                         app.shard_direct_fd = attachment.fd;
                         app.shard_direct_mapping = attachment.mapping;
                         app.shard_direct_layout = attachment.layout;
-                        if (app.app_context) |ctx| ctx.shard_direct_active.store(true, .release);
+                        if (app.app_context) |ctx| ctx.activateShardDirect();
                         transferred = true;
                         return;
                     }

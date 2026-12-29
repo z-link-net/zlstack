@@ -9,6 +9,24 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+python3 - <<'PY'
+import os
+from pathlib import Path
+import subprocess
+
+lines = Path("scripts/ops/start_af_xdp.sh").read_text().splitlines()
+assignments = [line.strip() for line in lines if '"ZLWEBSERVER_ENABLE_HTTP3=' in line]
+assert len(assignments) == 1, "H3 app environment wiring missing or duplicated"
+for value in (None, "false", "true", "0"):
+    env = dict(os.environ)
+    env.pop("ZLWEBSERVER_ENABLE_HTTP3", None)
+    if value is not None:
+        env["ZLWEBSERVER_ENABLE_HTTP3"] = value
+    result = subprocess.run(["bash", "-c", 'printf "%s" ' + assignments[0]],
+                            env=env, check=True, capture_output=True, text=True)
+    assert result.stdout == "ZLWEBSERVER_ENABLE_HTTP3=" + (value or "true"), result.stdout
+print("PASS start_af_xdp H3 explicit override and unchanged default")
+PY
 work=$(mktemp -d /tmp/zlstack-guard.XXXXXX)
 trap '/bin/rm -rf "$work"' EXIT
 mkdir "$work/bin"

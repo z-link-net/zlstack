@@ -163,6 +163,12 @@ pub const DirectTxPending = struct {
 /// 索引使用 lane_index，保证同一 lane/连接后缀顺序且不阻塞其他 lane。
 pub const MAX_DIRECT_TX_PENDING: usize = 64;
 
+/// D6.7: 单连接在 pending 链中可占用的最大槽位数，防止一条慢连接（长后缀链）
+/// 耗尽整个共享 pending slab 而饿死其他连接。超过该上限后该连接的新描述符
+/// 保留在 lane 头（有界 HOL 背压），其余连接仍可继续消费其他 lane。
+/// 该值仅约束“同连接后缀”路径（连接已有 pending 时），新连接首个 pending 不受限。
+pub const DIRECT_TX_PENDING_PER_CONN: usize = 8;
+
 /// D3.4: AppShard→QueueOwner TX-ready 背压暂存环容量。
 /// 仅暂存已从 Engine flushTx 取出的 PacketBuf 指针；环满则停止继续 flush
 /// Engine TX，形成协议侧背压，不再因 mailbox 满静默丢弃已接受 TCP 字节。
@@ -198,6 +204,18 @@ pub const TxReadyPending = struct {
         return TX_READY_PENDING_CAPACITY - self.len;
     }
 };
+
+/// 当前线程 tid 的 TLS 缓存：owner 校验路径每轮都会读取，
+/// 避免每次比较都被迫走 gettid 系统调用（Debug/ReleaseSafe 下亦然）。
+threadlocal var cached_thread_tid: i32 = 0;
+
+fn currentThreadId() i32 {
+    if (comptime @import("builtin").os.tag != .linux) return 0;
+    if (cached_thread_tid == 0) {
+        cached_thread_tid = @intCast(@import("std").os.linux.gettid());
+    }
+    return cached_thread_tid;
+}
 
 /// 每分片协议运行时，拥有独立的 Engine、SessionTable 与 worker。
 /// 每个 AppShardRuntime 拥有自己的 AppProtocolRuntime（其内含一个
@@ -241,16 +259,16 @@ pub const AppShardRuntime = struct {
     }
 
     pub fn bindOwnerThread(self: *AppShardRuntime) void {
-        if (@import("builtin").os.tag == .linux) {
-            self.owner_thread_id.store(@intCast(@import("std").os.linux.gettid()), .release);
+        if (comptime @import("builtin").os.tag == .linux) {
+            self.owner_thread_id.store(currentThreadId(), .release);
         }
     }
 
     pub fn isOwnerThread(self: *const AppShardRuntime) bool {
-        if (@import("builtin").os.tag != .linux) return true;
+        if (comptime @import("builtin").os.tag != .linux) return true;
         const owner = self.owner_thread_id.load(.acquire);
         if (owner == 0) return true;
-        return owner == @as(i32, @intCast(@import("std").os.linux.gettid()));
+        return owner == currentThreadId();
     }
 
     pub fn hasDirectPending(self: *const AppShardRuntime) bool {
@@ -281,6 +299,19 @@ pub const AppShardRuntime = struct {
             if (p.active and !p.is_udp and p.conn_id == conn_id) return true;
         }
         return false;
+    }
+
+    /// D6.7: 指定连接当前在 pending 链中占用的槽位数（用于单连接上限检查）。
+    pub fn directPendingConnCount(self: *const AppShardRuntime, conn_id: u64) usize {
+        var count: usize = 0;
+        var mask = self.direct_tx_pending_mask;
+        while (mask != 0) {
+            const slot: usize = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const p = &self.direct_tx_pending[slot];
+            if (p.active and p.conn_id == conn_id) count += 1;
+        }
+        return count;
     }
 
     pub fn allocDirectPendingSlot(self: *AppShardRuntime) ?usize {
@@ -367,6 +398,13 @@ test "app_shard: AppShard quota is isolated and stale generation fails closed" {
     try factory.release(a, .rx);
     try std.testing.expectEqual(@as(u32, 0), factory.usageFor(a).?.rx);
 }
+test "app_shard: cached thread id matches gettid and stays stable" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const actual: i32 = @intCast(@import("std").os.linux.gettid());
+    try std.testing.expectEqual(actual, currentThreadId());
+    try std.testing.expectEqual(currentThreadId(), currentThreadId());
+}
+
 test "app_shard: TX-ready pending ring is bounded and preserves FIFO across wrap" {
     var ring = TxReadyPending{};
     var bytes = [_]u8{0} ** 8;

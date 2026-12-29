@@ -259,7 +259,45 @@ pub fn sendLentResolvedLocked(self: anytype, app: *uds_app.App, conn_id: u64, ch
     if (!validLentAppPayload(app.app_id, geom.chunk_base, geom.chunk_count, base, count, chunk_idx, umem, data)) return error.BadFd;
     const chunk_off = @as(usize, chunk_idx) * 4096;
     if (chunk_off + 4096 > umem.len) return error.BadFd;
+    return sendLentValidatedLocked(self, app, conn_id, zconn, engine, chunk_idx, generation, lend_queue, physical_queue, umem, chunk_off, data);
+}
 
+/// shard-direct 消费端已在 `LentGeometry` 内完成几何/应用分区与切片边界校验：
+/// 复用解析结果，跳过重复的配置读取、物理队列映射与 `validLentAppPayload`。
+pub fn sendLentPreparedLocked(
+    self: anytype,
+    app: *uds_app.App,
+    conn_id: u64,
+    chunk_idx: u32,
+    generation: u32,
+    lend_queue: u32,
+    physical_queue: u32,
+    umem: []u8,
+    data: []const u8,
+) !SendLentResult {
+    const session = self.context.sessions.getConn(conn_id) orelse return error.BadFd;
+    const zconn = session.zlink_conn orelse return error.BadFd;
+    const engine = self.context.protocolEngine() orelse return error.NotSupported;
+    if (lend_queue >= zabi.shm_pool.MAX_AF_XDP_QUEUES) return error.BadFd;
+    const chunk_off = @as(usize, chunk_idx) * 4096;
+    if (chunk_off + 4096 > umem.len) return error.BadFd;
+    return sendLentValidatedLocked(self, app, conn_id, zconn, engine, chunk_idx, generation, lend_queue, physical_queue, umem, chunk_off, data);
+}
+
+fn sendLentValidatedLocked(
+    self: anytype,
+    app: *uds_app.App,
+    conn_id: u64,
+    zconn: zlink.ConnHandle,
+    engine: *zlink.Engine,
+    chunk_idx: u32,
+    generation: u32,
+    lend_queue: u32,
+    physical_queue: u32,
+    umem: []u8,
+    chunk_off: usize,
+    data: []const u8,
+) !SendLentResult {
     // 在 sendExternal 推进 TCP 状态或在该借出 chunk 内移动载荷之前，
     // 先检查归属与邮箱容量。
     const global_runtime = @import("../core/init.zig").getOrNull() orelse return error.BackendUnavailable;
@@ -454,11 +492,16 @@ pub fn processEvent(self: anytype, event: zlink.Event) !?completion.Completion {
     return null;
 }
 
-pub fn validLentAppPayload(app_id: u32, app_base: u64, app_count: u32, backend_base: u32, backend_count: u32, chunk: u32, umem: []u8, data: []const u8) bool {
+/// 校验 App 的 lend 分区恰好匹配物理队列分配，供普通与预解析发送共用。
+pub fn validLentAppGeometry(app_id: u32, app_base: u64, app_count: u32, backend_base: u32, backend_count: u32) bool {
     if (app_id == 0 or app_id > uds_state.MAX_APPS) return false;
     const per_app = backend_count / uds_state.MAX_APPS;
     const expected_base = @as(u64, backend_base) + @as(u64, app_id - 1) * per_app;
-    if (app_base != expected_base or app_count != per_app or !zabi.shm_pool.validLendGeometry(app_base, app_count)) return false;
+    return app_base == expected_base and app_count == per_app and zabi.shm_pool.validLendGeometry(app_base, app_count);
+}
+
+pub fn validLentAppPayload(app_id: u32, app_base: u64, app_count: u32, backend_base: u32, backend_count: u32, chunk: u32, umem: []u8, data: []const u8) bool {
+    if (!validLentAppGeometry(app_id, app_base, app_count, backend_base, backend_count)) return false;
     if (chunk < app_base or chunk - app_base >= app_count) return false;
     const chunk_size: usize = @import("../../backend/af_xdp/umem.zig").UMEM_CHUNK_SIZE;
     const chunk_start = std.math.mul(usize, chunk, chunk_size) catch return false;
