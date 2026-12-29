@@ -4,7 +4,7 @@
 > 不要手工编辑；改字段后运行 `python3 scripts/lib/gen_config_reference.py`，
 > `scripts/gate/ci_gate.sh` 会用 `--check` 校验是否过期。
 
-当前共 **248** 个 `Config` 字段。标量和枚举字段可用
+当前共 **256** 个 `Config` 字段。标量和枚举字段可用
 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级：环境变量 > TOML > 默认值）；`dns` 使用 TOML。
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
@@ -24,7 +24,8 @@
 | `prometheus_port` | `u16` | `9100` | `ZLSTACK_PROMETHEUS_PORT` | Prometheus HTTP 指标导出器监听端口。 |
 | `zero_copy` | `bool` | `true` | `ZLSTACK_ZERO_COPY` | 在支持时使用零拷贝 RX/TX。 |
 | `typed_rx_zero_copy` | `bool` | `true` | `ZLSTACK_TYPED_RX_ZERO_COPY` | 类型化 RX 零拷贝接管：把物理 QueueOwner 缓冲区直接交给 App 引擎，而不是将载荷复制到其池中。需要基础 零拷贝姿态；此时源提交仅关闭自身账本，由 缓冲区自身的物理回收回调将最终的 pool.free 路由 回 QueueOwner。零拷贝（true）是默认生产姿态。 |
-| `lent_async_tx` | `bool` | `true` | `ZLSTACK_LENT_TX_ASYNC` | Stage1 LENT/拷贝 TX 异步提交（SHM Ring Dataplane V2）：批量命令提交即返回，结果经 App done 队列由 drain 线程批量收割，替代逐批同步命令往返；false 回退既有同步路径。仅 AF_XDP 后端生效，需重启。详见 docs/shm-ring-dataplane-v2-plan.md。 |
+| `lent_async_tx` | `bool` | `true` | `ZLSTACK_LENT_TX_ASYNC` | Stage1 LENT TX 异步提交（SHM Ring Dataplane V2 方案）：true 时 send_lent_batch 提交即返回，结果经 App done 队列批量收割， 不再逐批 waitProtocolCommand 同步往返；false 回退既有同步路径。 仅 AF_XDP 后端生效；需重启生效。 环境变量 ZLSTACK_LENT_TX_ASYNC 可覆盖。 |
+| `shard_direct_enabled` | `bool` | `false` | `ZLSTACK_SHARD_DIRECT` | 独立 Shard-Direct 数据面 region（P1/P2 预实现）：默认关闭，开启后 register_app 可回置 NEG_CAP_SHARD_DIRECT 并按 shard_direct_attach 分配 region。 环境变量 ZLSTACK_SHARD_DIRECT 可覆盖。 |
 | `tx_zero_copy_mode` | `TxZeroCopyMode` | `.auto` | `ZLSTACK_TX_ZERO_COPY_MODE` | TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。 |
 | `lend_high_watermark` | `u32` | `75` | `ZLSTACK_LEND_HIGH_WATERMARK` | 直接 UMEM 块借出高水位百分比（0..100）。空闲块 >= high 时切换到 zero_copy。 |
 | `lend_low_watermark` | `u32` | `25` | `ZLSTACK_LEND_LOW_WATERMARK` | 直接 UMEM 块借出低水位百分比（0..100）。空闲块 <= low 时切换到复制。 |
@@ -118,6 +119,9 @@
 | `timer_budget` | `u32` | `128` | `ZLSTACK_TIMER_BUDGET` |  |
 | `shm_delivery_budget` | `u32` | `256` | `ZLSTACK_SHM_DELIVERY_BUDGET` |  |
 | `tx_submit_budget` | `u32` | `256` | `ZLSTACK_TX_SUBMIT_BUDGET` |  |
+| `tx_submit_budget_bytes` | `u32` | `256 * 1024` | `ZLSTACK_TX_SUBMIT_BUDGET_BYTES` | Shard-Direct copy TX 单轮字节预算（D2.6/D3.7；0 表示不额外限制）。 |
+| `tx_submit_budget_time_us` | `u32` | `200` | `ZLSTACK_TX_SUBMIT_BUDGET_TIME_US` | Shard-Direct copy TX 单轮时间预算（微秒；0 表示不额外限制）。 |
+| `shard_direct_pending_retry_us` | `u32` | `50` | `ZLSTACK_SHARD_DIRECT_PENDING_RETRY_US` | Shard-Direct pending 重试退避（微秒；0 按 1us 处理）。 |
 | `reclaim_budget` | `u32` | `256` | `ZLSTACK_RECLAIM_BUDGET` |  |
 | `advance_time_budget_us` | `u32` | `50` | `ZLSTACK_ADVANCE_TIME_BUDGET_US` |  |
 | `reclaim_full_interval_ms` | `u32` | `100` | `ZLSTACK_RECLAIM_FULL_INTERVAL_MS` | App worker 全量兜底回收间隔（毫秒）。 |
@@ -147,10 +151,10 @@
 | `stale_runtime_timeout_ms` | `u32` | `5000` | `ZLSTACK_STALE_RUNTIME_TIMEOUT_MS` | stale runtime 心跳窗口（毫秒）。 |
 | `heap_trim_interval_ms` | `u32` | `15000` | `ZLSTACK_HEAP_TRIM_INTERVAL_MS` | 采样器触发的堆内存修剪间隔（毫秒）。 |
 | `io_idle_deep_block_ms` | `u32` | `5000` | `ZLSTACK_IO_IDLE_DEEP_BLOCK_MS` | IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。 |
-| `io_idle_poll_timeout_s` | `u32` | `1` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_S` | IO worker 常规空闲阻塞 poll 超时（历史命名为 `_s`，实际按毫秒传给 poll）。 |
-| `io_idle_deep_poll_timeout_s` | `u32` | `5` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_S` | IO worker 深空闲阻塞 poll 超时（毫秒语义），同时作为非 AF_XDP 后端的超时上限。 |
-| `io_idle_poll_timeout_us` | `u32` | `250` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_US` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）。内核 zero-copy 下 `poll(xsk_fd)` 不按包唤醒，µs 档把首包唤醒延迟从 1ms 压到 250µs；被毫秒档钳制（只提前不推迟）；`0`=禁用回退毫秒档。 |
-| `io_idle_deep_poll_timeout_us` | `u32` | `0` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_US` | AF_XDP 深空闲阻塞 poll 的 ppoll µs 超时；`0`=沿用 5ms 深档（默认禁用：深空闲下 µs 级唤醒仍要跑完整 poll 簿记，实测空闲 IO worker 8–19% CPU/线程）。 |
+| `io_idle_poll_timeout_s` | `u32` | `1` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_S` | IO worker 常规空闲阻塞 poll 超时（注意：历史命名为 _s，实际以毫秒传给 poll()；µs 粒度见 io_idle_poll_timeout_us）。 |
+| `io_idle_deep_poll_timeout_s` | `u32` | `5` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_S` | IO worker 深空闲阻塞 poll 超时（同上，毫秒语义），同时作为非 AF_XDP 后端的超时上限。 |
+| `io_idle_poll_timeout_us` | `u32` | `250` | `ZLSTACK_IO_IDLE_POLL_TIMEOUT_US` | AF_XDP 常规空闲阻塞 poll 的 µs 超时（ppoll）。实测内核 zero-copy 路径 poll(xsk_fd) 不按包早唤醒，睡眠唤醒靠超时；µs 档把低中载首包延迟从 ~0.5-1ms 压到 ≤250µs。被毫秒档钳制（只提前不推迟）；0=禁用回退毫秒档。 |
+| `io_idle_deep_poll_timeout_us` | `u32` | `0` | `ZLSTACK_IO_IDLE_DEEP_POLL_TIMEOUT_US` | AF_XDP 深空闲阻塞 poll 的 µs 超时（ppoll）；0=沿用 5ms 深档。 默认禁用：深空闲在 5s 之后，每 µs 级唤醒仍要走一整轮 poll 簿记 （实测空闲 IO worker 8-19% CPU/线程 @1ms），冷启动 5ms 首包延迟可接受。 |
 | `io_cleanup_interval_ms` | `u32` | `100` | `ZLSTACK_IO_CLEANUP_INTERVAL_MS` | IO worker 已关闭连接清理间隔（毫秒）。 |
 | `processing_cleanup_interval_ms` | `u32` | `5` | `ZLSTACK_PROCESSING_CLEANUP_INTERVAL_MS` | processing worker 已关闭连接清理间隔（毫秒）。 |
 | `processing_idle_sleep_us` | `u32` | `1000` | `ZLSTACK_PROCESSING_IDLE_SLEEP_US` | processing worker 每轮空闲休眠时长（微秒）。 |
@@ -205,6 +209,7 @@
 | `tcp_enable_sack` | `bool` | `true` | `ZLSTACK_TCP_ENABLE_SACK` |  |
 | `tcp_enable_nagle` | `bool` | `false` | `ZLSTACK_TCP_ENABLE_NAGLE` |  |
 | `tcp_enable_delayed_ack` | `bool` | `true` | `ZLSTACK_TCP_ENABLE_DELAYED_ACK` |  |
+| `tcp_defer_pure_ack` | `bool` | `false` | `ZLSTACK_TCP_DEFER_PURE_ACK` | 强化捎带确认：抑制"TX 环空即立即发独立纯 ACK"启发式（跨进程部署专用）。 详见 zlink config.tcp.defer_pure_ack。env: ZLSTACK_TCP_DEFER_PURE_ACK。 |
 | `tcp_max_retrans` | `u8` | `5` | `ZLSTACK_TCP_MAX_RETRANS` |  |
 | `tcp_default_ctrl_window` | `u16` | `65535` | `ZLSTACK_TCP_DEFAULT_CTRL_WINDOW` |  |
 | `tcp_max_rx_window_bytes` | `u32` | `1048576` | `ZLSTACK_TCP_MAX_RX_WINDOW_BYTES` | TCP 最大接收窗口上限（字节），默认 1MB (1048576)，解耦于 max_rx_frames_per_conn |
