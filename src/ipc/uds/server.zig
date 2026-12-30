@@ -40,8 +40,6 @@ pub const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 
 pub const addEpollFd = epoll_register_mod.addEpollFd;
 
-pub const setClientInterest = epoll_register_mod.setClientInterest;
-
 pub const drainEventFd = epoll_register_mod.drainEventFd;
 
 /// 在 daemon 侧 App-session 清扫销毁 conn 槽后，

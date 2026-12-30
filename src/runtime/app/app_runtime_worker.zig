@@ -18,6 +18,7 @@ const buffer_mod = zlink.buffer;
 const build_options = @import("build_options");
 const flow_ctrl_mod = @import("../../backend/af_xdp/flow_ctrl.zig");
 const mpsc_queue = @import("../core/mpsc_queue.zig");
+const object_identity = @import("../core/object_identity.zig");
 const __worker_physical_rx = @import("../worker/worker_physical_rx.zig");
 const __worker_telemetry = @import("../worker/worker_telemetry.zig");
 const __worker_completion = @import("../worker/worker_completion.zig");
@@ -35,6 +36,7 @@ const tx_owner_command = @import("../datapath/tx_owner_command.zig");
 const detached_tx_ledger = @import("../../io/detached_tx_ledger.zig");
 const detached_reclaim = @import("../datapath/detached_reclaim_directory.zig");
 const typed_tx_descriptor = @import("../../io/typed_tx_descriptor.zig");
+const typed_tx_fair_scheduler = @import("../../io/typed_tx_fair_scheduler.zig");
 const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const runtime_context_mod = @import("../core/runtime_context.zig");
 const rx_batch_mod = @import("../datapath/rx_batch.zig");
@@ -91,6 +93,7 @@ pub const pending_conn_fifo_capacity: u32 = 4096;
 pub const DrainHot = worker_stage.DrainHot;
 
 pub const AppRuntimeWorker = struct {
+    pub const TX_OWNER_COMMAND_CAPACITY: usize = 4096;
     const tx_owner_work = @import("../datapath/tx_owner_work.zig");
     pub const TxOwnerWorkKind = tx_owner_work.TxOwnerWorkKind;
     pub const TxOwnerWork = tx_owner_work.TxOwnerWork;
@@ -182,6 +185,9 @@ pub const AppRuntimeWorker = struct {
     /// P7 纯值 descriptor 路径。QueueOwner 在代际校验后分配物理
     /// PacketBuf；该 mailbox 不携带指针。
     app_tx_descriptor_mailbox: typed_tx_descriptor.Mailbox = undefined,
+    /// QueueOwner 本地的 per-App 字节轮转暂存。生产者仍写入上面的 MPSC
+    /// mailbox，只有 owner 线程访问该调度器的待发描述符和 deficit。
+    app_tx_fair_scheduler: typed_tx_fair_scheduler.Scheduler = undefined,
     app_tx_stale_drops: std.atomic.Value(u64) = .init(0),
     app_tx_alloc_drops: std.atomic.Value(u64) = .init(0),
     app_tx_ring_drops: std.atomic.Value(u64) = .init(0),
@@ -394,12 +400,28 @@ pub const AppRuntimeWorker = struct {
         self.tx_agg_queue = try owner_mailbox_mod.OwnerMailbox(tx_envelope.TxEnvelope).init(allocator, queue_id, worker_id, 4096);
         errdefer self.tx_agg_queue.deinit(allocator);
         self.tx_agg_queue.setBindingCapability(queue_runtime.bindingCapability());
-        self.tx_owner_commands = try owner_mailbox_mod.OwnerMailbox(TxOwnerWork).init(allocator, queue_id, worker_id, 4096);
+        self.tx_owner_commands = try owner_mailbox_mod.OwnerMailbox(TxOwnerWork).init(
+            allocator,
+            queue_id,
+            worker_id,
+            TX_OWNER_COMMAND_CAPACITY,
+        );
         errdefer self.tx_owner_commands.deinit(allocator);
         self.tx_owner_commands.setBindingCapability(queue_runtime.bindingCapability());
         context.bindTxLane(&self.tx_agg_queue);
         self.app_tx_descriptor_mailbox = try typed_tx_descriptor.Mailbox.initWithCapacity(allocator, self.cfg.app_tx_mailbox_capacity);
         errdefer self.app_tx_descriptor_mailbox.deinit(allocator);
+        self.app_tx_fair_scheduler = try typed_tx_fair_scheduler.Scheduler.initWithConfig(
+            allocator,
+            self.cfg.app_tx_mailbox_capacity,
+            .{
+                .quantum_bytes = self.cfg.app_tx_quantum_bytes,
+                .deficit_cap_bytes = self.cfg.app_tx_deficit_cap_bytes,
+                .max_burst_bytes = self.cfg.app_tx_max_burst_bytes,
+                .default_weight = self.cfg.app_tx_default_weight,
+            },
+        );
+        errdefer self.app_tx_fair_scheduler.deinit();
         self.app_tx_descriptor_scratch = try allocator.alloc(typed_tx_descriptor.TypedTxDescriptor, 128);
         errdefer allocator.free(self.app_tx_descriptor_scratch);
         self.app_lent_mailbox = try lent_tx_mod.LentTxMailbox.initWithCapacity(allocator, self.cfg.lent_tx_mailbox_capacity);
@@ -575,28 +597,32 @@ pub const AppRuntimeWorker = struct {
             // 命令被回收时物理回调可能入队
             // sidecar，因此每一轮排空
             // 前后都要处理 owner 本地释放队列。
-            var rx_owner_round: usize = 0;
-            while (rx_owner_round < 16) : (rx_owner_round += 1) {
+            var rx_owner_remaining: usize =
+                queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity + queue_runtime_mod.AppIoLane.RxHandoffLedger;
+            while (rx_owner_remaining > 0) {
                 self.processPendingFreePackets();
-                const drained = queue_runtime.drainRxOwnerCommands(self.worker_id, self.cfg.worker_budget) catch |err| {
+                const rx_owner_batch = @min(@max(@as(usize, 1), self.cfg.worker_budget), rx_owner_remaining);
+                const drained = queue_runtime.drainRxOwnerCommands(self.worker_id, rx_owner_batch) catch |err| {
                     std.log.warn("AppRuntimeWorker RX owner teardown drain failed queue={} err={}", .{ self.queue_id, err });
                     break;
                 };
                 self.processPendingFreePackets();
                 if (drained == 0) break;
+                rx_owner_remaining -= @min(drained, rx_owner_remaining);
             }
         } else {
             // 即使兼容 lane 已分离，也要保持物理队列
             // owner 本地。
             self.processPendingFreePackets();
         }
-        var owner_round: usize = 0;
-        while (owner_round < 16) : (owner_round += 1) {
+        var tx_owner_remaining: usize = TX_OWNER_COMMAND_CAPACITY;
+        while (tx_owner_remaining > 0) {
             const drained = self.drainTxOwnerCommands(self.cfg.worker_budget) catch |err| {
                 std.log.warn("AppRuntimeWorker TX owner teardown drain failed queue={} err={}", .{ self.queue_id, err });
                 break;
             };
             if (drained == 0) break;
+            tx_owner_remaining -= @min(drained, tx_owner_remaining);
         }
         if (self.purgePendingEngineTx() != 0) {
             std.log.warn("AppRuntimeWorker reclaimed unsent engine TX during teardown queue={}", .{self.queue_id});
@@ -615,6 +641,12 @@ pub const AppRuntimeWorker = struct {
         self.pending_physical_rx.deinit(self.allocator);
         self.tx_owner_commands.deinit(self.allocator);
         self.tx_agg_queue.deinit(self.allocator);
+        while (self.app_tx_fair_scheduler.pop()) |item| {
+            if (item.packet) |packet| {
+                if (packet.free_cb) |cb| cb(packet);
+            }
+        }
+        self.app_tx_fair_scheduler.deinit();
         self.app_tx_descriptor_mailbox.deinit(self.allocator);
         if (self.app_tx_descriptor_scratch.len > 0) self.allocator.free(self.app_tx_descriptor_scratch);
         if (self.rx_deferred_scratch.len > 0) self.allocator.free(self.rx_deferred_scratch);
@@ -1165,6 +1197,12 @@ pub const AppRuntimeWorker = struct {
     /// 完成/回收。此处不跨越任何 App 指针或逻辑 lease。
     pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize) usize {
         return tx_egress.drainTypedTxDescriptors(self, engine, budget);
+    }
+
+    /// 控制面在 App 注册或策略更新后调用。实际 deficit 状态只在 QueueOwner
+    /// owner 线程修改，生产者不会直接触碰调度器内部数组。
+    pub fn setTypedTxAppWeight(self: *AppRuntimeWorker, handle: object_identity.AppRuntimeHandle, weight: u16) bool {
+        return self.app_tx_fair_scheduler.setWeight(handle, weight);
     }
 
     pub fn selectedExecutionMode(self: *const AppRuntimeWorker) runtime_context_mod.RuntimeContext.ExecutionMode {

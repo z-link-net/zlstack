@@ -11,6 +11,7 @@ const app_registry = @import("app_registry.zig");
 const state_obs = @import("state_observability.zig");
 const io = @import("io.zig");
 const shm_forward = @import("shm_forward.zig");
+const tx_drain = @import("tx_drain.zig");
 const App = @import("app.zig").App;
 const Handle = zabi.Handle;
 const pipeline = @import("../../observability/pipeline_counters.zig");
@@ -47,7 +48,6 @@ fn ownsPhysicalConnection(app: *App, conn_id: u64) bool {
 
 fn processConnCloseAuthorized(worker_id: u16, fd: i32, conn_id: u64, app_opt_close: ?*App, do_drain: bool, drained: *bool) i32 {
     var status: i32 = @intFromEnum(zabi.Error.SUCCESS);
-    _ = fd;
     // null 表示未注册调用方，绝不是管理员能力。
     const caller = app_opt_close orelse return @intFromEnum(zabi.Error.INVALID);
     if (!caller.retainProducer()) return @intFromEnum(zabi.Error.INVALID);
@@ -95,6 +95,18 @@ fn processConnCloseAuthorized(worker_id: u16, fd: i32, conn_id: u64, app_opt_clo
     if (do_drain and !drained.* and caller.has_shm_pool and !caller.pool_closed) {
         shm_forward.drainTxTrafficForApp(caller, true, cfg_injection.get());
         drained.* = true;
+    }
+    if (fd >= 0 and do_drain and caller.shard_direct_fd < 0 and caller.has_shm_pool and !caller.pool_closed and
+        (caller.deferred_uds_close_count != 0 or !tx_drain.legacyTxDrainedForClose(caller)))
+    {
+        const pending = caller.deferred_uds_closes[0..caller.deferred_uds_close_count];
+        if (std.mem.indexOfScalar(u64, pending, conn_id) != null) return status;
+        if (pending.len == caller.deferred_uds_closes.len) return @intFromEnum(zabi.Error.WOULD_BLOCK);
+        caller.deferred_uds_closes[pending.len] = conn_id;
+        caller.deferred_uds_close_count += 1;
+        state.noteAppTxReady(caller);
+        state.signalDeliveryWorkForApp(caller);
+        return status;
     }
     if (is_runtime_handle) {
         if (app_opt_close) |app| {
@@ -272,6 +284,34 @@ fn removeUdpShardRegistration(caller: *App, shard_handle: u64) void {
     caller.removeListener(shard_handle);
 }
 
+/// 为下一条 UDS 记录预留完整批次的空间，满时让 socket 自身提供背压。
+pub fn refreshUdsCloseReadInterest(app: *App) bool {
+    const paused = app.deferred_uds_closes.len - app.deferred_uds_close_count < zabi.ipc.CLOSE_BATCH_MAX;
+    if (paused != app.deferred_uds_read_paused) {
+        app.deferred_uds_read_paused = paused;
+        @import("epoll_register.zig").setClientInterestForApp(app, app.hasPendingAccepts());
+    }
+    return !paused;
+}
+
+/// 旧 UDS 客户端异步提交 close。成功响应表示请求已受理，
+/// 在旧 TX 排空前保留连接和通知 fd。
+pub fn drainDeferredUdsCloses(worker_id: u16, app: *App) void {
+    if (app.deferred_uds_close_count == 0) return;
+    if (!tx_drain.legacyTxDrainedForClose(app)) {
+        state.noteAppTxReady(app);
+        return;
+    }
+    const limit = @min(app.deferred_uds_close_count, zabi.ipc.CLOSE_BATCH_MAX);
+    for (app.deferred_uds_closes[0..limit]) |conn_id| {
+        _ = processConnCloseInternal(worker_id, -1, conn_id, app, false);
+    }
+    const remaining = app.deferred_uds_closes[limit..app.deferred_uds_close_count];
+    std.mem.copyForwards(u64, app.deferred_uds_closes[0..remaining.len], remaining);
+    app.deferred_uds_close_count = remaining.len;
+    _ = refreshUdsCloseReadInterest(app);
+}
+
 pub fn handleCloseConn(worker_id: u16, fd: i32, req: CloseConnReq) !void {
     // P2-OPT: 使用 fd→app 直接映射，无锁查找。
     const app_opt_close = state.findAppByFdOnWorker(worker_id, fd);
@@ -402,6 +442,95 @@ test "close_conn: UDS close rejects foreign opaque listener and conn with intact
     }
     try std.testing.expectEqual(@as(?u16, 28915), registered.context.stack_runtime.listenerPort(listener));
     try std.testing.expectEqual(@as(?u16, 28916), registered.context.stack_runtime.udpPort(conn));
+}
+
+test "close_conn: delayed close after terminal publication preserves reused session slot" {
+    const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
+    var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
+    defer probe.deinit();
+    const registered = try probe.registerApp(1006);
+    probe.stopWorkerForTest(registered);
+
+    var owner = closeTestApp(12009);
+    defer deinitCloseTestApp(&owner);
+    owner.app_context = registered.context;
+    owner.app_runtime_handle = registered.handle;
+    const raw_fd = std.os.linux.eventfd(0, std.os.linux.EFD.NONBLOCK | std.os.linux.EFD.CLOEXEC);
+    try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(raw_fd));
+    const shared_fd: i32 = @intCast(raw_fd);
+    defer _ = std.os.linux.close(shared_fd);
+    owner.rx_efd = shared_fd;
+    owner.tx_efd = shared_fd;
+
+    const runtime = registered.context.stack_runtime;
+    runtime.setReclaimConnCallback(@import("server.zig").reclaimAppRuntimeConn, @ptrCast(&owner));
+    defer runtime.setReclaimConnCallback(ignoreTestReclaim, null);
+    const sessions = runtime.sessionTable();
+    const worker: u16 = @intCast(registered.handle.slot);
+    const old_slot = try sessions.createConn(1, worker);
+    const old_handle = try runtime.protocol.opaqueObject(.conn, old_slot);
+    owner.addRuntimeConn(old_handle, shared_fd, shared_fd);
+    (sessions.getConn(old_slot) orelse return error.TestUnexpectedResult).markClosed();
+    registered.context.finalizeTerminalDescriptor(old_handle);
+    try std.testing.expectEqual(zig_api.HandleClass.stale_opaque, zig_api.classifyHandle(old_handle));
+    try std.testing.expect(!owner.conn_indices.contains(old_handle));
+
+    const new_slot = try sessions.createConn(2, worker);
+    try std.testing.expectEqual(old_slot, new_slot);
+    const new_handle = try runtime.protocol.opaqueObject(.conn, new_slot);
+    try std.testing.expect(new_handle != old_handle);
+    owner.addRuntimeConn(new_handle, shared_fd, shared_fd);
+    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), processConnClose(0, -1, old_handle, &owner));
+    try std.testing.expect(sessions.getConn(new_slot) != null);
+    try std.testing.expectEqual(@as(?i32, shared_fd), owner.runtimeRxEventFd(new_handle));
+    try std.testing.expect(owner.conn_indices.contains(new_handle));
+    const value: u64 = 1;
+    try std.testing.expectEqual(@as(usize, @sizeOf(u64)), std.os.linux.write(shared_fd, std.mem.asBytes(&value), @sizeOf(u64)));
+}
+
+fn ignoreTestReclaim(_: ?*anyopaque, _: u64) void {}
+
+test "close_conn: legacy UDS fallback retains authorized close while TX is pending" {
+    const probe_mod = @import("../../tests/support/app_runtime_probe.zig");
+    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
+    var probe = try probe_mod.AppProbe.init(std.testing.allocator, .tap);
+    defer probe.deinit();
+    const registered = try probe.registerApp(1014);
+    const conn = try fixture.createAppConnectedConn(&probe, registered, 0xc000020a, 43123);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buffer, ".zig-cache/tmp/{s}/deferred-close", .{tmp.sub_path});
+    var owner = try fixture.makeUdsTestAppAt(path);
+    defer owner.deinit();
+    defer state.pruneStoppedTxSchedules();
+    owner.app_context = registered.context;
+    owner.app_runtime_handle = registered.handle;
+    owner.addRuntimeConn(conn, -1, -1);
+
+    var request: CloseBatchReq = std.mem.zeroes(CloseBatchReq);
+    request.count = 2;
+    request.conn_ids[0] = conn;
+    request.conn_ids[1] = conn;
+    try std.testing.expect(owner.shm_pool.txPush(.{ .conn_id = conn, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
+    {
+        try std.testing.expect(owner.tx_drain_lock.tryLock());
+        defer owner.tx_drain_lock.unlock();
+        const response = processCloseBatch(0, 1, request, &owner);
+        try std.testing.expectEqual(@intFromEnum(zabi.Error.SUCCESS), response.status);
+        try std.testing.expectEqual(@as(usize, 1), owner.deferred_uds_close_count);
+        drainDeferredUdsCloses(0, &owner);
+        try std.testing.expectEqual(@as(usize, 1), owner.deferred_uds_close_count);
+        try std.testing.expect(owner.conn_indices.contains(conn));
+    }
+    drainDeferredUdsCloses(0, &owner);
+    try std.testing.expectEqual(@as(usize, 1), owner.deferred_uds_close_count);
+    var desc: zabi.ipc.ShmDescriptor = undefined;
+    try std.testing.expect(owner.shm_pool.txPop(&desc));
+    drainDeferredUdsCloses(0, &owner);
+    try std.testing.expectEqual(@as(usize, 0), owner.deferred_uds_close_count);
+    try std.testing.expect(!owner.conn_indices.contains(conn));
+    owner.app_context = null;
 }
 
 test "close_conn: UDS close batch rejects foreign items and keeps partial success" {

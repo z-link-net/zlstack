@@ -127,7 +127,15 @@ pub fn sendRawUdsRecord(fd: i32, header: zabi.ipc.IpcHeader, payload: []const u8
 pub fn makeUdsTestApp() !uds_app.App {
     const path = "/dev/shm/zlstack_uds_app_test";
     _ = std.os.linux.unlink(path);
-    const pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 4, 64, 4, true);
+    return makeUdsTestAppAt(path);
+}
+
+pub fn makeUdsTestAppAt(path: []const u8) !uds_app.App {
+    var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 4, 64, 4, true);
+    errdefer {
+        pool.unlink();
+        pool.close();
+    }
     return .{
         .app_id = 1,
         .pid = 0,

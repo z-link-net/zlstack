@@ -73,7 +73,8 @@ pub fn driveCompletionsInExecution(self: *AppRuntimeWorker, backend: *const @imp
     if (self.is_io_worker and (cfg.completion_poll_interval == 1 or (self.completion_poll_tick % cfg.completion_poll_interval) == 1)) {
         const do_sample = self.completion_poll_tick % 64 == 0;
         const poll_t0 = if (do_sample) monotonicNowNs() else 0;
-        _ = try backend.poll(timeout_ms);
+        const poll_timeout = if (timeout_ms != 0 and self.runtime_context.hasRxOwnerCommandWork()) 0 else timeout_ms;
+        _ = try backend.poll(poll_timeout);
         self.shard_stage_stats.poll_calls += 1;
         trace.emit(.poll, 0, 1);
         if (do_sample) {

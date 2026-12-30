@@ -756,6 +756,8 @@ test "runtime_rx_handoff: reclaim request racing commit preserves accounting" {
 test "runtime_rx_handoff: repeated reclaim requests produce one terminal reclaim" {
     var source: queue_runtime.AppIoLane = undefined;
     try source.initInPlace(30, 300);
+    var owner_pending = std.atomic.Value(bool).init(false);
+    source.bindOwnerRxOwnerHot(&owner_pending);
     var bytes: [64]u8 = undefined;
     var packet = zlink.buffer.PacketBuf.init(&bytes);
     packet.data_len = 8;
@@ -774,13 +776,70 @@ test "runtime_rx_handoff: repeated reclaim requests produce one terminal reclaim
     _ = try source.pop(300);
     const envelope = try source.detachRxLeaseWithMetadata(300, &packet, 11, 9, item.flow_hash, item.timestamp_ns);
     try source.requestRxReclaim(&envelope);
+    try std.testing.expect(owner_pending.swap(false, .acq_rel));
     try source.requestRxReclaim(&envelope);
+    try std.testing.expect(owner_pending.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), source.pending_reclaims.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), try source.drainRxOwnerCommands(300, 1));
     try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), probe.count);
     try std.testing.expectError(error.StaleLease, source.requestRxReclaim(&envelope));
+}
+
+test "runtime_rx_handoff: reclaim advances under sustained RX owner backlog" {
+    var source: queue_runtime.AppIoLane = undefined;
+    for ([_]usize{ 1, 2, 64 }) |budget| {
+        try source.initInPlace(30, 300);
+        var buffers: [2][64]u8 = undefined;
+        var packets: [2]zlink.buffer.PacketBuf = undefined;
+        var probe = ReclaimProbe{};
+        for (&packets, &buffers) |*packet, *bytes| {
+            packet.* = zlink.buffer.PacketBuf.init(bytes);
+            packet.data_len = 8;
+            packet.free_cb = countReclaim;
+            packet.free_ctx = @ptrCast(&probe);
+            const item = descriptor.PacketDescriptor{
+                .queue_id = 30,
+                .buffer_id = @truncate(@intFromPtr(packet)),
+                .offset = 0,
+                .length = packet.data_len,
+                .flow_hash = 1,
+                .timestamp_ns = 2,
+            };
+            _ = try source.admitPacket(300, item, packet, 1);
+            _ = try source.pop(300);
+            const envelope = try source.detachRxLeaseWithMetadata(300, packet, 11, 9, item.flow_hash, item.timestamp_ns);
+            try source.requestRxReclaim(&envelope);
+        }
+        const stale: rx_owner_command.RxOwnerCommand = .{ .commit = .{ .ticket = .{
+            .source_queue_id = 30,
+            .buffer_id = 0,
+            .generation = 0,
+            .lease_id = 0,
+            .completion_incarnation = 0,
+            .target_runtime_id = 0,
+            .target_generation = 0,
+        } } };
+        const backlog = budget + 1;
+        for (0..backlog) |_| try source.enqueueRxOwnerCommand(stale);
+        const rounds: usize = if (budget == 1) 4 else 2;
+        for (0..rounds) |round| {
+            try std.testing.expectEqual(budget, try source.drainRxOwnerCommands(300, budget));
+            const reclaims = if (budget == 1) (round + 1) / 2 else round + 1;
+            try std.testing.expectEqual(reclaims, probe.count);
+            const commands = if (budget == 1) 1 - round % 2 else budget - 1;
+            try std.testing.expectEqual(backlog - commands, source.rxOwnerCommandDepth());
+            for (0..commands) |_| {
+                try source.enqueueRxOwnerCommand(stale);
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 0), source.pending_reclaims.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
+        try std.testing.expectEqual(backlog, try source.drainRxOwnerCommands(300, backlog));
+        try std.testing.expect(source.teardownReady());
+        try std.testing.expectEqual(@as(usize, 2), probe.count);
+    }
 }
 
 test "runtime_rx_handoff: stale reclaim cannot target reused packet storage" {

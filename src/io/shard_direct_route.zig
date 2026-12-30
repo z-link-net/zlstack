@@ -13,7 +13,8 @@ pub const RouteKind = enum(u8) {
 
 pub const RouteKey = struct {
     app_id: u16 = 0,
-    runtime_generation: u32 = 0,
+    runtime_generation: u64 = 0,
+    worker_index: u16 = 0,
     shard_index: u8 = 0,
     io_queue_id: u8 = 0,
     kind: RouteKind = .app_tx_submit,
@@ -101,10 +102,7 @@ pub const RouteStore = struct {
         pub fn lookup(self: *const Reader, key: RouteKey) RouteError!u32 {
             const snapshot = &self.store.snapshots[self.slot];
             for (snapshot.entries[0..snapshot.len]) |entry| {
-                if (entry.key.app_id != key.app_id or
-                    entry.key.shard_index != key.shard_index or
-                    entry.key.io_queue_id != key.io_queue_id or
-                    entry.key.kind != key.kind) continue;
+                if (!sameRoute(entry.key, key)) continue;
                 if (entry.key.runtime_generation != key.runtime_generation) return error.StaleGeneration;
                 return entry.endpoint;
             }
@@ -157,6 +155,17 @@ pub const RouteStore = struct {
     fn lock(self: *Self) void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
     }
+
+    fn referencedLanes(self: *Self) u64 {
+        self.lock();
+        defer self.mutex.unlock();
+        var used: u64 = 0;
+        for (&self.snapshots, 0..) |*snapshot, index| {
+            if (index != self.current and snapshot.refs.load(.acquire) == 0) continue;
+            for (snapshot.entries[0..snapshot.len]) |entry| used |= @as(u64, 1) << @intCast(entry.endpoint);
+        }
+        return used;
+    }
 };
 
 pub const RegistryError = error{
@@ -169,32 +178,42 @@ pub const RegistryError = error{
     InvalidLane,
 };
 
-fn keysEqual(a: RouteKey, b: RouteKey) bool {
-    return a.app_id == b.app_id and
-        a.runtime_generation == b.runtime_generation and
-        a.shard_index == b.shard_index and
-        a.io_queue_id == b.io_queue_id and
-        a.kind == b.kind;
+fn sameRoute(a: RouteKey, b: RouteKey) bool {
+    if (a.app_id != b.app_id or a.shard_index != b.shard_index or a.kind != b.kind) return false;
+    return switch (a.kind) {
+        .app_tx_submit, .app_result_release => a.worker_index == b.worker_index,
+        .rx_envelope, .tx_ready, .dma_return => a.io_queue_id == b.io_queue_id,
+    };
 }
 
 /// 控制面注册事务原型：为 App 路由分配 lane 并发布新快照；失败时回滚与保持旧快照。
-/// 仅单控制线程串行调用；真实 App 注册接线（含在途 drain 后再释放端点）留待 P3。
+/// 由单控制线程串行修改。注销保留旧快照仍可访问的端点，生产接线还需保证在途工作排空。
 pub const RouteRegistry = struct {
+    /// UDS worker 可能并发执行注册和注销。快照有自己的读者锁，
+    /// 此锁保护控制面 entries、allocator 和 retired_lanes 的事务状态。
+    mutex: std.atomic.Mutex = .unlocked,
     store: RouteStore = .{},
     allocator: LaneAllocator = .{},
     entries: [MAX_ROUTES]RouteEntry = undefined,
     len: usize = 0,
+    retired_lanes: u64 = 0,
 
     const Self = @This();
 
     pub fn registerApp(self: *Self, specs: []const RouteKey) RegistryError!u64 {
+        self.lock();
+        defer self.mutex.unlock();
         if (specs.len == 0) return error.TooManyRoutes;
         if (self.len + specs.len > MAX_ROUTES) return error.TooManyRoutes;
-        for (specs) |key| {
+        for (specs, 0..) |key, index| {
             for (self.entries[0..self.len]) |existing| {
-                if (keysEqual(existing.key, key)) return error.DuplicateRoute;
+                if (sameRoute(existing.key, key)) return error.DuplicateRoute;
+            }
+            for (specs[0..index]) |previous| {
+                if (sameRoute(previous, key)) return error.DuplicateRoute;
             }
         }
+        self.collectRetiredLanesLocked();
         var allocated: [MAX_ROUTES]u32 = undefined;
         var alloc_count: usize = 0;
         for (specs) |_| {
@@ -220,7 +239,9 @@ pub const RouteRegistry = struct {
         return epoch;
     }
 
-    pub fn unregisterApp(self: *Self, app_id: u16, runtime_generation: u32) RegistryError!u64 {
+    pub fn unregisterApp(self: *Self, app_id: u16, runtime_generation: u64) RegistryError!u64 {
+        self.lock();
+        defer self.mutex.unlock();
         var next: [MAX_ROUTES]RouteEntry = undefined;
         var removed_lanes: [MAX_ROUTES]u32 = undefined;
         var removed: usize = 0;
@@ -240,7 +261,8 @@ pub const RouteRegistry = struct {
         };
         for (next[0..kept], 0..) |entry, i| self.entries[i] = entry;
         self.len = kept;
-        self.releaseAllocated(removed_lanes[0..removed]);
+        for (removed_lanes[0..removed]) |lane| self.retired_lanes |= @as(u64, 1) << @intCast(lane);
+        self.collectRetiredLanesLocked();
         return epoch;
     }
 
@@ -252,12 +274,97 @@ pub const RouteRegistry = struct {
         return self.store.currentEpoch();
     }
 
+    pub fn collectRetiredLanes(self: *Self) void {
+        self.lock();
+        defer self.mutex.unlock();
+        self.collectRetiredLanesLocked();
+    }
+
+    fn collectRetiredLanesLocked(self: *Self) void {
+        if (self.retired_lanes == 0) return;
+        var reclaimable = self.retired_lanes & ~self.store.referencedLanes();
+        self.retired_lanes &= ~reclaimable;
+        while (reclaimable != 0) {
+            const lane: u32 = @intCast(@ctz(reclaimable));
+            self.releaseAllocated(&.{lane});
+            reclaimable &= reclaimable - 1;
+        }
+    }
+
+    fn lock(self: *Self) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+
     fn releaseAllocated(self: *Self, lanes: []const u32) void {
         for (lanes) |lane| {
             self.allocator.release(lane) catch continue;
         }
     }
 };
+
+test "shard_direct_route: registration rejects ambiguous routes and preserves full generation" {
+    var registry = RouteRegistry{};
+    const first = RouteKey{ .app_id = 1, .runtime_generation = 1 };
+    var next = first;
+    next.runtime_generation = 0x1_0000_0001;
+
+    try std.testing.expectError(error.DuplicateRoute, registry.registerApp(&.{ first, first }));
+    try std.testing.expectError(error.DuplicateRoute, registry.registerApp(&.{ first, next }));
+    try std.testing.expectEqual(@as(u64, 0), registry.currentEpoch());
+    try std.testing.expectEqual(@as(usize, 0), registry.allocator.allocatedCount());
+    _ = try registry.registerApp(&.{first});
+    try std.testing.expectError(error.DuplicateRoute, registry.registerApp(&.{next}));
+    try std.testing.expectEqual(@as(u64, 1), registry.currentEpoch());
+    try std.testing.expectEqual(@as(usize, 1), registry.allocator.allocatedCount());
+    _ = try registry.unregisterApp(first.app_id, first.runtime_generation);
+    _ = try registry.registerApp(&.{next});
+    var reader = registry.acquire();
+    defer reader.release();
+    try std.testing.expectError(error.StaleGeneration, reader.lookup(first));
+    _ = try reader.lookup(next);
+    try std.testing.expectError(error.NotFound, registry.unregisterApp(first.app_id, first.runtime_generation));
+}
+
+test "shard_direct_route: worker and queue endpoints use independent selectors" {
+    var registry = RouteRegistry{};
+    const submit0 = RouteKey{ .app_id = 4, .runtime_generation = 5, .shard_index = 1 };
+    var submit2 = submit0;
+    submit2.worker_index = 2;
+    var result2 = submit2;
+    result2.kind = .app_result_release;
+    var ready = submit0;
+    ready.kind = .tx_ready;
+    ready.io_queue_id = 3;
+    _ = try registry.registerApp(&.{ submit0, submit2, result2, ready });
+    var other_queue = submit2;
+    other_queue.io_queue_id = 9;
+    try std.testing.expectError(error.DuplicateRoute, registry.registerApp(&.{other_queue}));
+    var other_worker = ready;
+    other_worker.worker_index = 2;
+    try std.testing.expectError(error.DuplicateRoute, registry.registerApp(&.{other_worker}));
+
+    var reader = registry.acquire();
+    defer reader.release();
+    const old_submit = try reader.lookup(submit2);
+    try std.testing.expect(old_submit != try reader.lookup(submit0));
+    try std.testing.expect(old_submit != try reader.lookup(result2));
+    var unbound_worker = submit2;
+    unbound_worker.worker_index = 1;
+    try std.testing.expectError(error.NotFound, reader.lookup(unbound_worker));
+    var unbound_queue = ready;
+    unbound_queue.io_queue_id = 2;
+    try std.testing.expectError(error.NotFound, reader.lookup(unbound_queue));
+
+    _ = try registry.unregisterApp(4, 5);
+    var replacement = submit2;
+    replacement.runtime_generation = 6;
+    _ = try registry.registerApp(&.{replacement});
+    var current = registry.acquire();
+    defer current.release();
+    try std.testing.expectError(error.StaleGeneration, current.lookup(submit2));
+    try std.testing.expectEqual(old_submit, try reader.lookup(submit2));
+    try std.testing.expect(old_submit != try current.lookup(replacement));
+}
 
 test "shard_direct_route: registry registers apps and rolls back lane allocation on failure" {
     var registry = RouteRegistry{};
@@ -277,11 +384,23 @@ test "shard_direct_route: registry registers apps and rolls back lane allocation
     try std.testing.expectEqual(@as(u64, 3), epoch3);
     var new_reader = registry.acquire();
     defer new_reader.release();
-    defer old_reader.release();
+    var old_released = false;
+    defer if (!old_released) old_reader.release();
     try std.testing.expectError(error.NotFound, new_reader.lookup(key_a));
     _ = try new_reader.lookup(key_b);
-    _ = try old_reader.lookup(key_a);
-    try std.testing.expectEqual(@as(usize, 1), registry.allocator.allocatedCount());
+    const old_endpoint = try old_reader.lookup(key_a);
+    try std.testing.expectEqual(@as(usize, 3), registry.allocator.allocatedCount());
+    var replacement = key_a;
+    replacement.runtime_generation += 1;
+    _ = try registry.registerApp(&.{replacement});
+    var latest = registry.acquire();
+    defer latest.release();
+    try std.testing.expect((try latest.lookup(replacement)) != old_endpoint);
+    try std.testing.expectError(error.StaleGeneration, latest.lookup(key_a));
+    old_reader.release();
+    old_released = true;
+    registry.collectRetiredLanes();
+    try std.testing.expectEqual(@as(usize, 2), registry.allocator.allocatedCount());
     try std.testing.expectError(error.NotFound, registry.unregisterApp(9, 9));
 }
 
@@ -312,6 +431,40 @@ test "shard_direct_route: registry rolls back lanes when snapshot pool is exhaus
     var reader = registry.acquire();
     defer reader.release();
     try std.testing.expectError(error.NotFound, reader.lookup(keys[4]));
+}
+
+test "shard_direct_route: app registration publishes five production endpoints atomically" {
+    var registry = RouteRegistry{};
+    const generation: u64 = 0x1_0000_0001;
+    const specs = [_]RouteKey{
+        .{ .app_id = 55, .runtime_generation = generation, .worker_index = 1, .shard_index = 2, .kind = .app_tx_submit },
+        .{ .app_id = 55, .runtime_generation = generation, .worker_index = 1, .shard_index = 2, .kind = .app_result_release },
+        .{ .app_id = 55, .runtime_generation = generation, .shard_index = 2, .io_queue_id = 3, .kind = .rx_envelope },
+        .{ .app_id = 55, .runtime_generation = generation, .shard_index = 2, .io_queue_id = 3, .kind = .tx_ready },
+        .{ .app_id = 55, .runtime_generation = generation, .shard_index = 2, .io_queue_id = 3, .kind = .dma_return },
+    };
+
+    try std.testing.expectEqual(@as(u64, 1), try registry.registerApp(specs[0..]));
+    try std.testing.expectEqual(@as(usize, specs.len), registry.allocator.allocatedCount());
+    var old_reader = registry.acquire();
+    defer old_reader.release();
+    for (specs) |spec| _ = try old_reader.lookup(spec);
+
+    _ = try registry.unregisterApp(55, generation);
+    var current = registry.acquire();
+    defer current.release();
+    for (specs) |spec| try std.testing.expectError(error.NotFound, current.lookup(spec));
+
+    var replacement = specs;
+    for (&replacement) |*spec| spec.runtime_generation += 1;
+    _ = try registry.registerApp(replacement[0..]);
+    var latest = registry.acquire();
+    defer latest.release();
+    for (replacement, specs) |next, old| {
+        _ = try latest.lookup(next);
+        try std.testing.expectError(error.StaleGeneration, latest.lookup(old));
+        _ = try old_reader.lookup(old);
+    }
 }
 
 test "shard_direct_route: publish epoch lookup validates generation and shard" {
@@ -448,7 +601,7 @@ test "shard_direct_route: lane allocator releases on unregister and reuses freed
 test "shard_direct_route: unregister epoch removes routes while old readers stay consistent" {
     var store = RouteStore{};
     const entries = [_]RouteEntry{.{
-        .key = .{ .app_id = 7, .runtime_generation = 3, .shard_index = 2, .io_queue_id = 1, .kind = .app_tx_submit },
+        .key = .{ .app_id = 7, .runtime_generation = 3, .shard_index = 2, .worker_index = 1, .kind = .app_tx_submit },
         .endpoint = 77,
     }};
     try std.testing.expectEqual(@as(u64, 1), try store.publish(entries[0..]));

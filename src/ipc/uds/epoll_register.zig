@@ -121,8 +121,10 @@ pub fn addEpollFd(epoll_fd: i32, fd: i32, events: u32) void {
     var event = std.os.linux.epoll_event{ .events = events, .data = .{ .fd = fd } };
     _ = std.os.linux.syscall4(std.os.linux.SYS.epoll_ctl, @intCast(epoll_fd), std.os.linux.EPOLL.CTL_ADD, @intCast(fd), @intFromPtr(&event));
 }
-pub fn setClientInterest(epoll_fd: i32, fd: i32, wants_write: bool) void {
-    const events: u32 = std.os.linux.EPOLL.IN | if (wants_write) @as(u32, std.os.linux.EPOLL.OUT) else 0;
+fn setClientInterest(epoll_fd: i32, fd: i32, wants_read: bool, wants_write: bool) void {
+    const events = std.os.linux.EPOLL.RDHUP |
+        (if (wants_read) @as(u32, std.os.linux.EPOLL.IN) else 0) |
+        (if (wants_write) @as(u32, std.os.linux.EPOLL.OUT) else 0);
     var event = std.os.linux.epoll_event{
         .events = events,
         .data = .{ .fd = fd },
@@ -423,7 +425,7 @@ pub fn setClientInterestForApp(app: *App, wants_write: bool) void {
     if (worker_id >= state.UDS_WORKER_COUNT) return;
     const epoll_fd = worker_tables.tables.worker_epoll_fds[worker_id];
     if (epoll_fd == -1) return;
-    setClientInterest(epoll_fd, app.socket_fd, wants_write);
+    setClientInterest(epoll_fd, app.socket_fd, !app.deferred_uds_read_paused, wants_write);
 }
 pub fn armListenerRetryTimer(worker_id: u16, armed: bool) void {
     _ = armed;

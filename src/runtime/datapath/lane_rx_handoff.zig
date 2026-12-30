@@ -208,6 +208,7 @@ pub fn requestRxReclaim(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelop
         _ = self.pending_reclaims.fetchAdd(1, .acq_rel);
         pending.reclaim_requested.store(true, .release);
     }
+    if (self.owner_rx_owner_hot) |slot| slot.store(true, .release);
 }
 
 /// 在 backend 适配器上终端回收待处理的 typed RX envelope。
@@ -218,14 +219,11 @@ pub fn reclaimRxHandoff(self: *AppIoLane, owner_id: u64, envelope: *const rx_env
     try validateRxOwnerEnvelope(self, envelope, null);
     const pending = pendingRxSlot(self, envelope) orelse return error.StaleLease;
     const packet = pending.envelope.packet orelse return error.InvalidDescriptor;
-    var restored = pending.envelope.lease;
-    try restored.abortRx(restored.lease_id);
-    try restored.release(restored.lease_id);
-    clearPendingRxSlot(self, pending);
+    try self.completeRxCopy(owner_id, envelope);
     reclaimPhysicalPacket(packet);
 }
 
-/// 在常规命令之后排空属主侧终端回收请求。
+/// 排空属主侧终端回收请求。
 /// 仅当源租约与 PacketBuf 都
 /// 终端回收后，请求才被消费，因此属主瞬时错误仍可重试。
 pub fn drainRxReclaimRequests(self: *AppIoLane, owner_id: u64, budget: *usize) !usize {
@@ -492,6 +490,15 @@ pub fn executeRxOwnerCommand(
 pub fn drainRxOwnerCommands(self: *AppIoLane, owner_id: u64, budget: usize) !usize {
     try self.assertOwner(owner_id);
     var processed: usize = 0;
+    // 持续积压时，终态回收也须取得同一轮预算中的一个名额。
+    if (budget != 0 and self.pending_reclaims.load(.acquire) != 0) {
+        const reserve_reclaim = budget > 1 or self.rx_reclaim_next;
+        if (budget == 1) self.rx_reclaim_next = !self.rx_reclaim_next;
+        if (reserve_reclaim) {
+            var reserve: usize = 1;
+            processed = try drainRxReclaimRequests(self, owner_id, &reserve);
+        }
+    }
     var stale_rejected: usize = 0;
     var commands: [64]rx_owner_command.RxOwnerCommand = undefined;
     while (processed < budget) {

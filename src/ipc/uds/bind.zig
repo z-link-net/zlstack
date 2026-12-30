@@ -344,6 +344,7 @@ pub fn handleBindPort(worker_id: u16, fd: i32, msg_type: zabi.ipc.IpcMsgType, re
         resp.status = @intFromEnum(zabi.Error.INVALID);
     } else {
         const listener_id = bindAppPortTransaction(app_opt.?, req.port) catch |err| blk: {
+            std.log.err("BIND_PORT_FAILED msg={} app_id={} fd={} port={} err={any}", .{ msg_type, app_opt.?.app_id, fd, req.port, err });
             resp.status = @intFromEnum(zabi.Error.fromZigError(err));
             break :blk Handle.INVALID;
         };

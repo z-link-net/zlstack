@@ -74,14 +74,6 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
 
         const shard_timeout = if (index == 0) timeout_ms else 0;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-        if (shard.queue_runtime) |queue_runtime| {
-            if (queue_runtime.rxOwnerCommandDepth() != 0) {
-                _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, self.config.rx_route_budget) catch |err| {
-                    std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
-                    continue;
-                };
-            }
-        }
 
         if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
             _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {

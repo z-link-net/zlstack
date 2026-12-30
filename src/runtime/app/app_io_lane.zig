@@ -102,6 +102,8 @@ pub const AppIoLane = struct {
     max_probe_depth: u32 = 0,
     pending_rx: [RxHandoffLedger]PendingRxHandoff = undefined,
     pending_reclaims: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 预算为 1 时，由 owner 在普通命令与终态回收之间轮转。
+    rx_reclaim_next: bool = false,
     rx_owner_command_storage: [RxOwnerCommandCapacity]rx_owner_command.RxOwnerCommand = undefined,
     rx_owner_commands: owner_mailbox.OwnerMailbox(rx_owner_command.RxOwnerCommand) = undefined,
     distributor: ?spmc.SpmcDistributor(descriptor.PacketDescriptor) = null,
@@ -877,7 +879,7 @@ pub const AppIoLane = struct {
         return lane_rx_handoff.reclaimRxHandoff(self, owner_id, envelope);
     }
 
-    /// 在普通命令之后排空属主侧终态回收请求。仅当源租约与 PacketBuf 二者都
+    /// 排空属主侧终态回收请求。仅当源租约与 PacketBuf 二者都
     /// 已终态回收后才消费请求，因此瞬时属主错误仍可重试。
     fn drainRxReclaimRequests(self: *AppIoLane, owner_id: u64, budget: *usize) !usize {
         return lane_rx_handoff.drainRxReclaimRequests(self, owner_id, budget);

@@ -175,6 +175,8 @@ pub const App = struct {
     has_shm_pool: bool = false,
     /// 注册协商：客户端请求 ABI>=3 且 daemon 支持 peer passthrough v2。
     peer_passthrough_v2: bool = false,
+    /// 注册响应已为该 App 协商独立数据面 region。
+    shard_direct_negotiated: bool = false,
     shm_pool: shm_pool.ShmPool,
     conns: std.ArrayList(u64),
     conn_indices: std.AutoHashMapUnmanaged(u64, usize) = .{},
@@ -189,6 +191,8 @@ pub const App = struct {
     /// 消除 accept/close 之间的锁竞争。
     conns_lock: Mutex = .{},
     write_mutex: Mutex = .{},
+    /// 旧 TX 环与异步完成由 IO drain 和 UDS force drain 互斥消费。
+    tx_drain_lock: std.atomic.Mutex = .unlocked,
     listener_mutex: Mutex = .{},
     /// 串行化 App UMEM 借出栈的一次性初始化。
     lend_geometry_mutex: Mutex = .{},
@@ -204,6 +208,10 @@ pub const App = struct {
     delivery_retry_count: usize = 0,
     delivery_wake_pending: ?DeliveryItem = null,
     delivery_ack_pending: ?DeliveryItem = null,
+    /// 由 App 所在的 UDS worker 持有，连接代际在执行 close 时重新校验。
+    deferred_uds_closes: [4 * zabi.ipc.CLOSE_BATCH_MAX]u64 = undefined,
+    deferred_uds_close_count: usize = 0,
+    deferred_uds_read_paused: bool = false,
     /// daemon 拥有的 FIFO，用于离开共享 TX ring 后
     /// 遭遇瞬时背压的 AppRuntime TX 描述符。
     ///
@@ -248,6 +256,9 @@ pub const App = struct {
     shard_direct_fd: i32 = -1,
     shard_direct_mapping: ?[]align(4096) u8 = null,
     shard_direct_layout: ?zabi.shard_direct_shm.Layout = null,
+    /// 已由注册事务发布到全局 shard-direct 路由表。
+    shard_direct_route_registered: bool = false,
+    shard_direct_route_epoch: u64 = 0,
 
     pub fn appGeneration(self: *const App) u16 {
         if (self.app_runtime_handle) |h| return @truncate(h.generation);

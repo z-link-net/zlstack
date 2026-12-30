@@ -374,6 +374,16 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.deferred_backlog_capacity) |v| cfg.deferred_backlog_capacity = v;
     if (g.flow_table_capacity) |v| cfg.flow_table_capacity = v;
     if (g.app_tx_mailbox_capacity) |v| cfg.app_tx_mailbox_capacity = v;
+    if (g.app_tx_quantum_bytes) |v| cfg.app_tx_quantum_bytes = v;
+    if (g.app_tx_deficit_cap_bytes) |v| cfg.app_tx_deficit_cap_bytes = v;
+    if (g.app_tx_max_burst_bytes) |v| cfg.app_tx_max_burst_bytes = v;
+    if (g.app_tx_default_weight) |v| cfg.app_tx_default_weight = v;
+    if (g.app_tx_control_reserved_packets) |v| cfg.app_tx_control_reserved_packets = v;
+    if (g.app_tx_control_reserved_bytes) |v| cfg.app_tx_control_reserved_bytes = v;
+    if (g.app_tx_reclaim_reserved_packets) |v| cfg.app_tx_reclaim_reserved_packets = v;
+    if (g.app_tx_reclaim_reserved_bytes) |v| cfg.app_tx_reclaim_reserved_bytes = v;
+    if (g.app_tx_lent_reserved_packets) |v| cfg.app_tx_lent_reserved_packets = v;
+    if (g.app_tx_lent_reserved_bytes) |v| cfg.app_tx_lent_reserved_bytes = v;
     if (g.lent_tx_mailbox_capacity) |v| cfg.lent_tx_mailbox_capacity = v;
     if (g.listener_table_capacity) |v| cfg.listener_table_capacity = v;
     if (g.app_shard_protocol_owner) |v| cfg.app_shard_protocol_owner = v;
@@ -403,6 +413,7 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.completion_poll_interval) |v| cfg.completion_poll_interval = v;
     if (g.rx_poll_budget) |v| cfg.rx_poll_budget = v;
     if (g.rx_route_budget) |v| cfg.rx_route_budget = v;
+    if (g.rx_owner_command_budget) |v| cfg.rx_owner_command_budget = v;
     if (g.protocol_ingest_budget) |v| cfg.protocol_ingest_budget = v;
     if (g.engine_event_budget) |v| cfg.engine_event_budget = v;
     if (g.timer_budget) |v| cfg.timer_budget = v;
@@ -729,6 +740,10 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_APP_TX_MAILBOX_CAPACITY")) |v| {
         cfg.app_tx_mailbox_capacity = std.fmt.parseUnsigned(usize, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_mailbox_capacity;
     }
+    if (getEnv("ZLSTACK_APP_TX_QUANTUM_BYTES")) |v| cfg.app_tx_quantum_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_quantum_bytes;
+    if (getEnv("ZLSTACK_APP_TX_DEFICIT_CAP_BYTES")) |v| cfg.app_tx_deficit_cap_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_deficit_cap_bytes;
+    if (getEnv("ZLSTACK_APP_TX_MAX_BURST_BYTES")) |v| cfg.app_tx_max_burst_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_max_burst_bytes;
+    if (getEnv("ZLSTACK_APP_TX_DEFAULT_WEIGHT")) |v| cfg.app_tx_default_weight = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_default_weight;
     if (getEnv("ZLSTACK_APP_SHARD_COUNT")) |v| {
         cfg.app_shard_count = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_shard_count;
     }

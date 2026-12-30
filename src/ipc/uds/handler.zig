@@ -10,6 +10,7 @@ const connect = @import("connect.zig");
 const close_conn = @import("close_conn.zig");
 const handoff = @import("handoff.zig");
 const shard_direct_attach = @import("shard_direct_attach.zig");
+const state = @import("state.zig");
 
 // server.zig 直接到达 app 拆除入口。
 pub const cleanupAppByFd = @import("cleanup.zig").cleanupAppByFd;
@@ -52,7 +53,7 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
             var resp = zabi.ipc.ShardDirectAttachResp{};
             if (app_opt) |app| {
                 const cfg = cfg_injection.get();
-                if (!cfg.shard_direct_enabled) {
+                if (!cfg.shard_direct_enabled or !app.shard_direct_negotiated) {
                     resp.status = @intFromEnum(zabi.Error.NOT_SUPPORTED);
                 } else if (app.shard_direct_fd >= 0) {
                     resp.status = @intFromEnum(zabi.Error.INVALID);
@@ -224,6 +225,9 @@ pub fn handleClientCommandWithBatch(worker_id: u16, fd: i32, batch: []io.IpcReco
 
     // Phase 1: 读取消息，close_conn 立即处理，非 close_conn 缓冲
     while (total_processed < BATCH_LIMIT) {
+        if (state.findAppByFdOnWorker(worker_id, fd)) |app| {
+            if (!close_conn.refreshUdsCloseReadInterest(app)) break;
+        }
         const record = (try io.recvRecord(fd)) orelse break;
         total_processed += 1;
         const header = record.header;
@@ -258,6 +262,127 @@ test "handler: DNS IPC rejects an unregistered peer on the wire" {
     const resp = try fixture.receiveDaemonRecord(zabi.ipc.GetDnsConfigResp, pair.client, .get_dns_config);
     try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), resp.status);
     try std.testing.expectEqual(@as(u32, 0), resp.server_count);
+}
+
+test "handler: legacy UDS close backpressure leaves the next record on the socket" {
+    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
+    const worker_tables = @import("worker_tables.zig");
+    const linux = std.os.linux;
+    const pair = try fixture.UdsPair.open();
+    defer pair.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buffer, ".zig-cache/tmp/{s}/close-backpressure", .{tmp.sub_path});
+    var app = try fixture.makeUdsTestAppAt(path);
+    defer app.deinit();
+    app.socket_fd = pair.server;
+    const worker_id = state.workerForClientFd(pair.server);
+    app.uds_worker_id = worker_id;
+    app.client_worker_id = worker_id;
+    try state.addAppToWorker(pair.server, &app);
+    defer state.removeAppFromWorker(pair.server);
+
+    const raw_epoll = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw_epoll));
+    const epoll_fd: i32 = @intCast(raw_epoll);
+    defer _ = linux.close(epoll_fd);
+    const previous_epoll = worker_tables.tables.worker_epoll_fds[worker_id];
+    worker_tables.tables.worker_epoll_fds[worker_id] = epoll_fd;
+    defer worker_tables.tables.worker_epoll_fds[worker_id] = previous_epoll;
+    @import("epoll_register.zig").addEpollFd(epoll_fd, pair.server, linux.EPOLL.IN | linux.EPOLL.RDHUP);
+
+    @memset(&app.deferred_uds_closes, zabi.Handle.INVALID);
+    app.deferred_uds_close_count = app.deferred_uds_closes.len;
+    const req = zabi.ipc.CloseConnReq{ .conn_id = zabi.Handle.INVALID };
+    try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .close_conn, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
+    try handleClientCommand(worker_id, pair.server);
+    try std.testing.expect(app.deferred_uds_read_paused);
+    var events: [1]linux.epoll_event = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.syscall4(linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), 1, 0));
+    try std.testing.expectEqual(app.deferred_uds_closes.len, app.deferred_uds_close_count);
+
+    close_conn.drainDeferredUdsCloses(worker_id, &app);
+    try std.testing.expect(!app.deferred_uds_read_paused);
+    try std.testing.expectEqual(@as(usize, 1), linux.syscall4(linux.SYS.epoll_wait, @intCast(epoll_fd), @intFromPtr(&events), 1, 0));
+    try std.testing.expect(events[0].events & linux.EPOLL.IN != 0);
+    try handleClientCommand(worker_id, pair.server);
+    const response = try fixture.receiveDaemonRecord(zabi.ipc.CloseConnResp, pair.client, .close_conn);
+    try std.testing.expectEqual(@intFromEnum(zabi.Error.INVALID), response.status);
+}
+
+test "handler: direct attach requires the capability granted at registration" {
+    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
+    const app_registry = &@import("app_registry.zig").registry;
+    const pair = try fixture.UdsPair.open();
+    defer pair.close();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buf, ".zig-cache/tmp/{s}/attach", .{tmp.sub_path});
+    var app = try fixture.makeUdsTestAppAt(path);
+    defer app.deinit();
+    app.socket_fd = pair.server;
+    app.uds_worker_id = 0;
+    const generation: u64 = 0x1_0000_0001;
+    app.app_runtime_handle = .{ .slot = 32768, .generation = generation };
+    {
+        app_registry.global_apps_lock.lock();
+        defer app_registry.global_apps_lock.unlock();
+        try app_registry.global_apps.append(std.heap.c_allocator, &app);
+    }
+    defer {
+        app_registry.global_apps_lock.lock();
+        defer app_registry.global_apps_lock.unlock();
+        for (app_registry.global_apps.items, 0..) |item, index| {
+            if (item == &app) {
+                _ = app_registry.global_apps.swapRemove(index);
+                break;
+            }
+        }
+    }
+    const cfg = cfg_injection.getMut();
+    const saved = cfg.shard_direct_enabled;
+    defer cfg.shard_direct_enabled = saved;
+
+    const req = zabi.ipc.ShardDirectAttachReq{ .ring_capacity = 4 };
+    for ([_]struct { enabled: bool, granted: bool, expected: zabi.Error }{
+        .{ .enabled = false, .granted = true, .expected = .NOT_SUPPORTED },
+        .{ .enabled = true, .granted = false, .expected = .NOT_SUPPORTED },
+        .{ .enabled = true, .granted = true, .expected = .SUCCESS },
+        .{ .enabled = true, .granted = true, .expected = .INVALID },
+    }) |case| {
+        cfg.shard_direct_enabled = case.enabled;
+        app.shard_direct_negotiated = case.granted;
+        const before_fd = app.shard_direct_fd;
+        try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .shard_direct_attach, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
+        try handleClientCommand(0, pair.server);
+        var record = try io.recvResponseForTest(pair.client, .shard_direct_attach);
+        defer record.closeFds();
+        const response = try io.decodePayload(zabi.ipc.ShardDirectAttachResp, &record);
+        try std.testing.expectEqual(@intFromEnum(case.expected), response.status);
+        if (case.expected == .SUCCESS) {
+            try std.testing.expect(app.shard_direct_fd >= 0);
+            try std.testing.expectEqual(@as(u8, 1), record.fd_count);
+            const linux = std.os.linux;
+            const raw = linux.mmap(null, response.region_size, .{ .READ = true }, .{ .TYPE = .SHARED }, record.fds[0], 0);
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(raw));
+            const ptr: [*]align(4096) const u8 = @ptrFromInt(raw);
+            const region = ptr[0..response.region_size];
+            defer std.posix.munmap(region);
+            const sd = zabi.shard_direct_shm;
+            const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(region.ptr));
+            const layout = try sd.validateHeader(header, region.len);
+            try std.testing.expectEqual(response.layout_hash, layout.layout_hash);
+            try std.testing.expectEqual(app.shard_direct_layout.?, layout);
+            try std.testing.expectEqual(@as(u16, @intCast(app.app_id)), header.app_id);
+            try std.testing.expectEqual(generation, header.app_generation);
+        } else {
+            try std.testing.expectEqual(@as(u8, 0), record.fd_count);
+            try std.testing.expectEqual(before_fd, app.shard_direct_fd);
+        }
+        try std.testing.expectEqual(@as(u32, 0), app.producer_refs.load(.acquire));
+    }
 }
 
 test "handler: DNS IPC releases the registered app reference" {

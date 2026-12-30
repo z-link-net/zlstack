@@ -162,6 +162,20 @@ pub const Config = struct {
     flow_table_capacity: usize = 65536,
     /// App-to-QueueOwner TX 描述符投递队列深度
     app_tx_mailbox_capacity: usize = 2048,
+    /// Typed TX per-App 字节 DRR 的量子、deficit 上限和单轮突发上限。
+    app_tx_quantum_bytes: u32 = 4096,
+    app_tx_deficit_cap_bytes: u32 = 16384,
+    app_tx_max_burst_bytes: u32 = 8192,
+    /// Typed TX 默认相对权重。注册后可由 owner API 调整单个 App 权重。
+    app_tx_default_weight: u16 = 1,
+    /// 为控制、reclaim 和 lent TX 保留的 QueueOwner 单轮额度。
+    /// 数据型 TX 不得消耗这些包数或字节数。
+    app_tx_control_reserved_packets: u32 = 8,
+    app_tx_control_reserved_bytes: u32 = 16 * 1024,
+    app_tx_reclaim_reserved_packets: u32 = 8,
+    app_tx_reclaim_reserved_bytes: u32 = 16 * 1024,
+    app_tx_lent_reserved_packets: u32 = 8,
+    app_tx_lent_reserved_bytes: u32 = 16 * 1024,
     /// UMEM 借出 TX 投递队列深度
     lent_tx_mailbox_capacity: usize = 16384,
     /// IngressRouter 监听器哈希表容量（开放寻址，1024 槽位满足 >500 监听器，节省 ~17.5MB 内存）
@@ -346,6 +360,8 @@ pub const Config = struct {
     /// 不得继承同一个共享的无界服务配额。
     rx_poll_budget: u32 = 256,
     rx_route_budget: u32 = 256,
+    /// RX 源属主命令单轮数量预算；耗尽后保留 pending 并在下一轮继续。
+    rx_owner_command_budget: u32 = 64,
     protocol_ingest_budget: u32 = 512,
     engine_event_budget: u32 = 128,
     timer_budget: u32 = 128,

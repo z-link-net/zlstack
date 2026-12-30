@@ -512,18 +512,40 @@ test "tx_drain: UDP TX retry retains buffers and is restored before an unconsume
     try std.testing.expectEqual(@as(u64, 0), app.tx_retry_exhausted.load(.monotonic));
 }
 
-/// shard zero 是应用共享 TX ring 的唯一消费者。它
-/// 绝不把弹出的描述符放回 ring：满的目标队列拥有
-/// 待处理头，直到空间可用，从而精确保持 FIFO。
-/// force=true 时绕过 schedule 检查，直接检查 SHM TX ring。
-/// 这解决了连接关闭后 TX eventfd 被关闭导致 noteAppTxReady 不被调用、
-/// SHM TX ring 不被排空的问题（282 响应卡住 → 连接超时）。
+/// 旧客户端未携带连接级序号。在 App 的旧 TX 通道排空后再消费 SHM close。
+pub fn legacyTxDrainedForClose(app: *App) bool {
+    if (app.shard_direct_fd >= 0 or !app.has_shm_pool or app.pool_closed) return true;
+    if (!app.tx_drain_lock.tryLock()) return false;
+    defer app.tx_drain_lock.unlock();
+    const header = app.shm_pool.header;
+    if (header.tx_read_index.load(.acquire) != header.tx_write_index.load(.acquire)) return false;
+    if (state.appPendingTxHead(app) != null or app.hasTxRetry()) return false;
+    if (app.lent_async) |async_state| return async_state.pending == 0;
+    return true;
+}
+
+/// 已弹出的描述符留在本轮或 retry FIFO。force=true 时直接检查 SHM TX 环。
 pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) void {
     // P3 D3.1: Shard-Direct App 由 AppShard 直接消费新 region lane，
     // 旧业务 TX 提交环不再由 IO/UDS drain 路径读取。
     if (app.shard_direct_fd >= 0) return;
     if (!app.has_shm_pool or app.pool_closed) return;
+    if (!app.tx_drain_lock.tryLock()) {
+        state.noteAppTxReady(app);
+        return;
+    }
+    defer app.tx_drain_lock.unlock();
     _ = state_obs.counters.tx_flush_calls.fetchAdd(1, .monotonic);
+    // 先收割并恢复前序批次的部分写后缀，再继续出队。
+    const take = state.takeTxSchedule(app, force) orelse return;
+    _ = batch_async.reapAppAsyncCompletions(app);
+    if (app.lent_async) |async_state| {
+        if (async_state.pending != 0) {
+            state.restoreTxSchedule(app, take.pending_head);
+            state.noteAppTxReady(app);
+            return;
+        }
+    }
     var did_dispatch = false;
     var popped: usize = 0;
     // 批量唤醒：在本轮冲刷中把需要 eventfd_write 的目标 shard
@@ -535,12 +557,6 @@ pub fn drainTxTrafficForApp(app: *App, force: bool, cfg: *const config.Config) v
         if (did_dispatch) _ = state_obs.counters.tx_flush_dispatched.fetchAdd(1, .monotonic);
         state.flushTxWakes(wake_mask);
     }
-
-    // P1-opt: 合并取用 —— 在一次锁内完成检查 + 清除 scheduled + 提取 pending_head。
-    // 此前：appTxScheduled + setAppTxScheduled(false) + appPendingTxHead + clearAppPendingTxHead = 4 次锁。
-    // 现在：1 次锁。无工作时返回 null（scheduled=false 且 pending_head=null）。
-    // force=true: 始终返回非 null，确保 SHM TX ring 被检查（修复 TX eventfd 关闭后的 drain stall）。
-    const take = state.takeTxSchedule(app, force) orelse return;
 
     if (take.pending_head) |head| {
         if (!dispatchTxEntry(head, &wake_mask)) {

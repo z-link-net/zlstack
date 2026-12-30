@@ -8,6 +8,7 @@
 const std = @import("std");
 const app_mod = @import("app.zig");
 const limits = @import("limits.zig");
+const route_mod = @import("../../io/shard_direct_route.zig");
 
 const App = app_mod.App;
 
@@ -27,6 +28,10 @@ pub var registry: AppRegistryState = .{
     .global_listeners = std.AutoHashMap(u64, *App).init(std.heap.c_allocator),
     .app_id_bitmap = std.bit_set.IntegerBitSet(MAX_APPS).initEmpty(),
 };
+
+/// App 注册事务使用的 shard-direct 路由表。旧快照保留到读者释放，
+/// lane 不会在代际切换前复用。
+pub var shard_direct_routes: route_mod.RouteRegistry = .{};
 
 /// 从位图中分配空闲的 app_id (1 .. MAX_APPS)；若超过 MAX_APPS 个活跃 App 则返回 null (fail-closed)
 pub fn allocateAppId() ?u32 {

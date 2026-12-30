@@ -501,7 +501,7 @@ pub fn writeTxText(writer: anytype) void {
     const lent_tx_dispatch = tx_extra_mod.lentTxDispatchCounters();
     const app_lent = appLentRuntimeAccounting();
     writer.print(
-        "tx_packets={d}\ntx_bytes={d}\ntx_ring_occupancy={d}\ncompletion_ring_occupancy={d}\ncopy_calls={d}\ncopy_bytes={d}\ncopy_len_le_64={d}\ncopy_len_65_128={d}\ncopy_len_129_512={d}\ncopy_len_gt_512={d}\napp_tx_mode={s}\napp_tx_typed_enqueued={d}\napp_tx_typed_dequeued={d}\napp_tx_typed_pending={d}\napp_tx_typed_mailbox_drops={d}\napp_tx_typed_validation_drops={d}\napp_tx_typed_drained={d}\napp_tx_typed_bytes={d}\napp_tx_copy_enqueued={d}\napp_tx_copy_dequeued={d}\napp_tx_copy_pending={d}\napp_tx_copy_mailbox_drops={d}\napp_tx_copy_drained={d}\napp_tx_copy_ring_drops={d}\ndelivery_queue_depth_avg={d}\ndelivery_queue_depth_max={d}\ndelivery_queue_depth_samples={d}\nflush_avg_batch={d}\nflush_items={d}\n",
+        "tx_packets={d}\ntx_bytes={d}\ntx_ring_occupancy={d}\ncompletion_ring_occupancy={d}\ncopy_calls={d}\ncopy_bytes={d}\ncopy_len_le_64={d}\ncopy_len_65_128={d}\ncopy_len_129_512={d}\ncopy_len_gt_512={d}\napp_tx_mode={s}\napp_tx_typed_enqueued={d}\napp_tx_typed_dequeued={d}\napp_tx_typed_pending={d}\napp_tx_typed_mailbox_drops={d}\napp_tx_typed_validation_drops={d}\napp_tx_typed_drained={d}\napp_tx_typed_bytes={d}\napp_tx_typed_fair_served_descriptors={d}\napp_tx_typed_fair_served_bytes={d}\napp_tx_typed_fair_budget_yields={d}\napp_tx_copy_enqueued={d}\napp_tx_copy_dequeued={d}\napp_tx_copy_pending={d}\napp_tx_copy_mailbox_drops={d}\napp_tx_copy_drained={d}\napp_tx_copy_ring_drops={d}\ndelivery_queue_depth_avg={d}\ndelivery_queue_depth_max={d}\ndelivery_queue_depth_samples={d}\nflush_avg_batch={d}\nflush_items={d}\n",
         .{
             s.tx_packets,
             s.tx_bytes,
@@ -521,6 +521,9 @@ pub fn writeTxText(writer: anytype) void {
             app_tx.typed_validation_drops,
             app_tx.typed_drained,
             app_tx.typed_bytes,
+            app_tx.typed_fair_served_descriptors,
+            app_tx.typed_fair_served_bytes,
+            app_tx.typed_fair_budget_yields,
             app_tx.copy_enqueued,
             app_tx.copy_dequeued,
             app_tx.copy_pending,

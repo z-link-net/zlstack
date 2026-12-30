@@ -19,6 +19,11 @@ fn SpscLane(comptime Entry: type, comptime capacity: usize) type {
             return capacity - self.used();
         }
 
+        fn peek(self: *const Self) ?Entry {
+            if (self.used() == 0) return null;
+            return self.slots[@intCast(self.head % capacity)];
+        }
+
         fn pushUpTo(self: *Self, entries: []const Entry) usize {
             const n = @min(entries.len, self.free());
             for (entries[0..n]) |entry| {
@@ -302,6 +307,63 @@ test "shard_direct_model: partial suffix stays in order and close barrier waits 
     try std.testing.expectEqual(@as(u32, 2), sim.results[2].accepted);
     try std.testing.expectEqual(@as(u32, 4), sim.results[3].accepted);
     try std.testing.expectEqual(@as(u32, 7), sim.results[4].accepted);
+}
+
+const OrderedWrites = struct {
+    const Write = struct { seq: u64, data: []const u8 };
+    const Lane = SpscLane(Write, 1);
+
+    lanes: [2]Lane = .{ .{}, .{} },
+    last_published: u64 = 0,
+    last_terminal: u64 = 0,
+    close_after: ?u64 = null,
+    accepted: usize = 0,
+
+    fn submit(self: *@This(), worker: usize, data: []const u8) error{ Closing, Full }!u64 {
+        if (self.close_after != null) return error.Closing;
+        const seq = self.last_published + 1;
+        if (self.lanes[worker].pushUpTo(&.{.{ .seq = seq, .data = data }}) == 0) return error.Full;
+        self.last_published = seq;
+        return seq;
+    }
+
+    fn consume(self: *@This(), worker: usize, bytes: usize) []const u8 {
+        const lane = &self.lanes[worker];
+        const write = lane.peek() orelse return &.{};
+        if (write.seq != self.last_terminal + 1) return &.{};
+        const start = self.accepted;
+        self.accepted += @min(bytes, write.data.len - start);
+        const accepted = write.data[start..self.accepted];
+        if (self.accepted == write.data.len) {
+            var consumed: [1]Write = undefined;
+            _ = lane.popUpTo(&consumed);
+            self.last_terminal = write.seq;
+            self.accepted = 0;
+        }
+        return accepted;
+    }
+
+    fn canClose(self: *const @This()) bool {
+        return self.last_terminal == (self.close_after orelse return false);
+    }
+};
+
+test "shard_direct_model: two unconsumed lanes preserve connection byte order through close" {
+    var conn = OrderedWrites{};
+    try std.testing.expectEqual(@as(u64, 1), try conn.submit(1, "ABC"));
+    try std.testing.expectError(error.Full, conn.submit(1, "rejected"));
+    try std.testing.expectEqual(@as(u64, 2), try conn.submit(0, "DE"));
+    conn.close_after = conn.last_published;
+    try std.testing.expectError(error.Closing, conn.submit(0, "late"));
+
+    try std.testing.expectEqualStrings("", conn.consume(0, 2));
+    try std.testing.expectEqualStrings("A", conn.consume(1, 1));
+    try std.testing.expectEqualStrings("", conn.consume(0, 2));
+    try std.testing.expect(!conn.canClose());
+    try std.testing.expectEqualStrings("BC", conn.consume(1, 2));
+    try std.testing.expect(!conn.canClose());
+    try std.testing.expectEqualStrings("DE", conn.consume(0, 8));
+    try std.testing.expect(conn.canClose());
 }
 
 const Lease = struct {
@@ -746,16 +808,23 @@ test "shard_direct_model: four-app q!=s w!=s routes stay isolated and hot/cold D
     // 4 App 的 (worker, shard, queue) 组合分别覆盖 q != s、w != s 与 1:1 组合。
     const specs = [_]route_mod.RouteKey{
         // app0: w=2, s=1, q=2
-        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
-        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 1, .kind = .app_tx_submit },
+        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .worker_index = 0, .kind = .app_tx_submit },
+        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .worker_index = 1, .kind = .app_tx_submit },
+        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 0, .kind = .tx_ready },
+        .{ .app_id = 0, .runtime_generation = 1, .shard_index = 0, .io_queue_id = 1, .kind = .tx_ready },
         // app1: w=1, s=2, q=1
         .{ .app_id = 1, .runtime_generation = 2, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
         .{ .app_id = 1, .runtime_generation = 2, .shard_index = 1, .io_queue_id = 0, .kind = .app_tx_submit },
+        .{ .app_id = 1, .runtime_generation = 2, .shard_index = 1, .io_queue_id = 0, .kind = .tx_ready },
         // app2: w=4, s=2, q=4
         .{ .app_id = 2, .runtime_generation = 3, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
-        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 0, .io_queue_id = 1, .kind = .app_tx_submit },
-        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .io_queue_id = 2, .kind = .app_tx_submit },
-        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .io_queue_id = 3, .kind = .app_tx_submit },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 0, .worker_index = 1, .kind = .app_tx_submit },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .worker_index = 2, .kind = .app_tx_submit },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .worker_index = 3, .kind = .app_tx_submit },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 0, .io_queue_id = 0, .kind = .tx_ready },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 0, .io_queue_id = 1, .kind = .tx_ready },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .io_queue_id = 2, .kind = .tx_ready },
+        .{ .app_id = 2, .runtime_generation = 3, .shard_index = 1, .io_queue_id = 3, .kind = .tx_ready },
         // app3: w=1, s=1, q=1 (cold)
         .{ .app_id = 3, .runtime_generation = 4, .shard_index = 0, .io_queue_id = 0, .kind = .app_tx_submit },
     };
@@ -769,10 +838,12 @@ test "shard_direct_model: four-app q!=s w!=s routes stay isolated and hot/cold D
         try std.testing.expect(endpoint < route_mod.MAX_ROUTES);
         try std.testing.expect(!seen[endpoint]);
         seen[endpoint] = true;
-        // 队列/分片/代次任一不匹配必须 fail-closed，不能跨 App/队列误投。
-        var wrong_q = key;
-        wrong_q.io_queue_id +%= 200;
-        try std.testing.expectError(error.NotFound, reader.lookup(wrong_q));
+        var wrong_endpoint = key;
+        switch (key.kind) {
+            .app_tx_submit, .app_result_release => wrong_endpoint.worker_index +%= 200,
+            .rx_envelope, .tx_ready, .dma_return => wrong_endpoint.io_queue_id +%= 200,
+        }
+        try std.testing.expectError(error.NotFound, reader.lookup(wrong_endpoint));
         var stale = key;
         stale.runtime_generation +%= 100;
         try std.testing.expectError(error.StaleGeneration, reader.lookup(stale));
@@ -963,6 +1034,7 @@ test "shard_direct_model: concurrent route updates with readers stay generation-
     reader_joined = true;
     try std.testing.expect(!reader_failed.load(.acquire));
     try std.testing.expect(lookups.load(.monotonic) > 0);
+    registry.collectRetiredLanes();
     try std.testing.expectEqual(@as(usize, 0), registry.allocator.allocatedCount());
 }
 

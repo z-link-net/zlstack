@@ -25,6 +25,7 @@ const detached_reclaim = @import("detached_reclaim_directory.zig");
 const runtime_context_mod = @import("../core/runtime_context.zig");
 const tx_envelope = @import("../../io/tx_envelope.zig");
 const typed_tx_descriptor = @import("../../io/typed_tx_descriptor.zig");
+const typed_tx_fair_scheduler = @import("../../io/typed_tx_fair_scheduler.zig");
 const runtime_tx = @import("../core/runtime_tx.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const trace = @import("../../observability/trace.zig");
@@ -478,14 +479,46 @@ pub fn drainTxOwnerCommands(self: *AppRuntimeWorker, budget: usize) !usize {
 pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize) usize {
     var drained: usize = 0;
     var remaining = budget;
+    const data_budget = typed_tx_fair_scheduler.dataBudget(
+        self.cfg.tx_submit_budget,
+        if (self.cfg.tx_submit_budget_bytes == 0) std.math.maxInt(u32) else self.cfg.tx_submit_budget_bytes,
+        .{
+            .control_packets = self.cfg.app_tx_control_reserved_packets,
+            .control_bytes = self.cfg.app_tx_control_reserved_bytes,
+            .reclaim_packets = self.cfg.app_tx_reclaim_reserved_packets,
+            .reclaim_bytes = self.cfg.app_tx_reclaim_reserved_bytes,
+            .lent_packets = self.cfg.app_tx_lent_reserved_packets,
+            .lent_bytes = self.cfg.app_tx_lent_reserved_bytes,
+        },
+    );
+    var remaining_bytes: u32 = data_budget.bytes;
+    remaining = @min(remaining, @as(usize, data_budget.packets));
     const descriptors = self.app_tx_descriptor_scratch;
-    while (remaining > 0) {
-        const count = self.app_tx_descriptor_mailbox.popBatch(descriptors[0..@min(descriptors.len, remaining)]);
+    // 先把并发 mailbox 的有界批次转移到 QueueOwner 本地 per-App 调度器。
+    // 调度器只由当前 owner 线程访问，避免把 App 公平性逻辑放回生产者锁。
+    while (self.app_tx_fair_scheduler.len() < self.app_tx_fair_scheduler.capacity() and
+        self.app_tx_descriptor_mailbox.depth() != 0)
+    {
+        const free_slots = self.app_tx_fair_scheduler.capacity() - self.app_tx_fair_scheduler.len();
+        const count = self.app_tx_descriptor_mailbox.popBatch(descriptors[0..@min(descriptors.len, free_slots)]);
         if (count == 0) break;
         for (descriptors[0..count]) |item| {
+            if (!self.app_tx_fair_scheduler.push(item)) {
+                std.log.err("typed TX fair scheduler rejected a descriptor after mailbox pop queue={}", .{self.queue_id});
+                if (item.packet) |packet| {
+                    if (packet.free_cb) |cb| cb(packet);
+                }
+                _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+            }
+        }
+    }
+    while (remaining > 0) {
+        const item = self.app_tx_fair_scheduler.popLimited(remaining_bytes) orelse break;
+        {
             const app_context = @import("../app/app_context.zig").getAppStackManager().getAppContextForRuntimeHandleRetained(item.app) orelse {
                 _ = self.app_tx_stale_drops.fetchAdd(1, .monotonic);
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             };
             defer app_context.releaseIngress();
@@ -499,6 +532,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 }
                 std.log.debug("[TX_DESCRIPTOR_DROP] target_qid={} self_qid={} len={} max_len={}", .{ item.target_queue_id, self.queue_id, item.len, typed_tx_descriptor.MAX_PAYLOAD_BYTES });
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             }
             const packet: *zlink.buffer.PacketBuf = if (item.packet) |pkt| blk: {
@@ -508,6 +542,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 const pkt = engine.pool.alloc(@intCast(self.queue_id), item.len) catch {
                     _ = self.app_tx_alloc_drops.fetchAdd(1, .monotonic);
                     _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                    remaining -= 1;
                     continue;
                 };
                 pkt.data_off = engine.pool.packet_headroom;
@@ -566,6 +601,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 }
                 _ = self.app_tx_ring_drops.fetchAdd(1, .monotonic);
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             }
             const d = item.data();
@@ -578,11 +614,12 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 });
             }
             drained += 1;
+            remaining_bytes -|= item.len;
             std.log.debug("[TX_CHAIN_2] qid={} drained len={} target={} l2={} l3={} l4={}", .{ self.queue_id, item.len, item.target_queue_id, item.l2_len, item.l3_len, item.l4_len });
             _ = self.app_tx_descriptor_drained.fetchAdd(1, .monotonic);
             _ = self.app_tx_descriptor_bytes.fetchAdd(item.len, .monotonic);
         }
-        remaining -= count;
+        remaining -= 1;
     }
     return drained;
 }

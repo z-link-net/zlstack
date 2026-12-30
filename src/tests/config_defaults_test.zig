@@ -23,6 +23,7 @@ test "config_defaults: stage budgets are independent bounded defaults" {
     const cfg = Config{};
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_poll_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_route_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.rx_owner_command_budget);
     try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.tx_submit_budget);
@@ -36,6 +37,7 @@ test "config_defaults: stage budgets are independent bounded defaults" {
     try std.testing.expectEqual(@as(u32, 32768), cfg.worker_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_poll_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_route_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.rx_owner_command_budget);
     try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
     try std.testing.expectEqual(@as(u32, 128), cfg.timer_budget);
@@ -55,10 +57,11 @@ test "config_defaults: stage budgets load from global TOML" {
     var cfg = Config{};
     try parseToml(
         std.testing.allocator,
-        "[global]\nrx_poll_budget = 17\nprotocol_ingest_budget = 23\nadvance_time_budget_us = 7\n",
+        "[global]\nrx_poll_budget = 17\nrx_owner_command_budget = 19\nprotocol_ingest_budget = 23\nadvance_time_budget_us = 7\n",
         &cfg,
     );
     try std.testing.expectEqual(@as(u32, 17), cfg.rx_poll_budget);
+    try std.testing.expectEqual(@as(u32, 19), cfg.rx_owner_command_budget);
     try std.testing.expectEqual(@as(u32, 23), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 7), cfg.advance_time_budget_us);
 }
@@ -413,16 +416,25 @@ test "config_defaults: resource capacity defaults and TOML parsing" {
     const cfg_default = Config{};
     try std.testing.expectEqual(@as(usize, 65536), cfg_default.flow_table_capacity);
     try std.testing.expectEqual(@as(usize, 2048), cfg_default.app_tx_mailbox_capacity);
+    try std.testing.expectEqual(@as(u32, 4096), cfg_default.app_tx_quantum_bytes);
+    try std.testing.expectEqual(@as(u32, 16384), cfg_default.app_tx_deficit_cap_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), cfg_default.app_tx_max_burst_bytes);
+    try std.testing.expectEqual(@as(u16, 1), cfg_default.app_tx_default_weight);
+    try std.testing.expectEqual(@as(u32, 8), cfg_default.app_tx_control_reserved_packets);
+    try std.testing.expectEqual(@as(u32, 16 * 1024), cfg_default.app_tx_control_reserved_bytes);
     try std.testing.expectEqual(@as(usize, 16384), cfg_default.lent_tx_mailbox_capacity);
 
     var cfg = Config{};
     try parseToml(
         std.testing.allocator,
-        "[global]\nflow_table_capacity = 32768\napp_tx_mailbox_capacity = 1024\nlent_tx_mailbox_capacity = 8192\n",
+        "[global]\nflow_table_capacity = 32768\napp_tx_mailbox_capacity = 1024\napp_tx_quantum_bytes = 2048\napp_tx_default_weight = 3\napp_tx_control_reserved_packets = 4\nlent_tx_mailbox_capacity = 8192\n",
         &cfg,
     );
     try std.testing.expectEqual(@as(usize, 32768), cfg.flow_table_capacity);
     try std.testing.expectEqual(@as(usize, 1024), cfg.app_tx_mailbox_capacity);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.app_tx_quantum_bytes);
+    try std.testing.expectEqual(@as(u16, 3), cfg.app_tx_default_weight);
+    try std.testing.expectEqual(@as(u32, 4), cfg.app_tx_control_reserved_packets);
     try std.testing.expectEqual(@as(usize, 8192), cfg.lent_tx_mailbox_capacity);
 }
 

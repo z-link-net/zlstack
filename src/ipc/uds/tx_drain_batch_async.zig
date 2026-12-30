@@ -180,8 +180,8 @@ pub fn flushCopyBatchDispatched(app: *App, entries: []const state.TxDispatchEntr
     if (items.len == 0) return false;
     var descs: [APP_TX_BATCH_CAPACITY]ShmDescriptor = undefined;
     for (entries, 0..) |entry, i| descs[i] = entry.desc;
-    var retry = reapAppAsyncCompletions(app);
-    const r = zig_api.submitCopyBatchAsync(app, descs[0..items.len], items, retry_prefix);
+    var retry = false;
+    const r = zig_api.submitCopyBatchAsync(app, descs[0..items.len], items, true);
     if (r.lane_unready) return null;
     if (r.submitted != 0) {
         if (did_dispatch) |dd| dd.* = true;
@@ -208,15 +208,15 @@ pub fn flushCopyBatchDispatched(app: *App, entries: []const state.TxDispatchEntr
         retry = true;
     }
     if (retry) state.setAppTxScheduled(app, true);
-    return retry;
+    return retry or r.submitted != 0;
 }
 
 /// LENT 热派发(自 tx_drain_lent 迁入,改用统一收割)。
 pub fn flushLentBatchDispatched(app: *App, entries: []const ShmDescriptor, items: []lent_mod.AppSendLentBatchItem, retry_prefix: bool, did_dispatch: ?*bool) bool {
     const cfg = cfg_injection.get();
     if (cfg.lent_async_tx and cfg.backend == .af_xdp and app.lent_async != null) {
-        var retry = reapAppAsyncCompletions(app);
-        const r = zig_api.submitLentBatchAsync(app, entries, items, retry_prefix);
+        var retry = false;
+        const r = zig_api.submitLentBatchAsync(app, entries, items, true);
         if (r.lane_unready) {
             const sync_retry = lent_mod.flushAppLentBatch(app, entries, items, retry_prefix, did_dispatch);
             if (sync_retry) state.setAppTxScheduled(app, true);
@@ -237,7 +237,7 @@ pub fn flushLentBatchDispatched(app: *App, entries: []const ShmDescriptor, items
             if (lent_mod.queueLentRetryDescriptors(app, retry_descs[0..rc], retry_prefix)) retry = true;
         }
         if (retry) state.setAppTxScheduled(app, true);
-        return retry;
+        return retry or r.submitted != 0;
     }
     return lent_mod.flushAppLentBatch(app, entries, items, retry_prefix, did_dispatch);
 }

@@ -949,8 +949,12 @@ pub const RuntimeContext = struct {
     /// 消费型门控（load-first）：取走 rx_owner_commands 待处理标志；
     /// drain 出错/中断时调用方须 markRxOwnerCommandWork 恢复。
     pub fn takeRxOwnerCommandWork(self: *RuntimeContext) bool {
-        if (!self.exec_hot.rx_owner_pending.load(.acquire)) return false;
+        if (!self.hasRxOwnerCommandWork()) return false;
         return self.exec_hot.rx_owner_pending.swap(false, .acq_rel);
+    }
+
+    pub inline fn hasRxOwnerCommandWork(self: *const RuntimeContext) bool {
+        return self.exec_hot.rx_owner_pending.load(.acquire);
     }
 
     pub fn markRxOwnerCommandWork(self: *RuntimeContext) void {

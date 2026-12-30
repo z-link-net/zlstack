@@ -48,6 +48,7 @@ comptime {
 pub const CfgHot = struct {
     batch_size: u32 = 0,
     rx_poll_budget: u32 = 0,
+    rx_owner_command_budget: u32 = 0,
     protocol_ingest_budget: u32 = 0,
     engine_event_budget: u32 = 0,
     timer_budget: u32 = 0,
@@ -72,6 +73,7 @@ pub fn cfgHotFrom(cfg: anytype) CfgHot {
     return .{
         .batch_size = cfg.batch_size,
         .rx_poll_budget = cfg.rx_poll_budget,
+        .rx_owner_command_budget = cfg.rx_owner_command_budget,
         .protocol_ingest_budget = cfg.protocol_ingest_budget,
         .engine_event_budget = cfg.engine_event_budget,
         .timer_budget = cfg.timer_budget,

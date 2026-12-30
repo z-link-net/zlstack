@@ -126,11 +126,14 @@ pub fn appTxAccounting(self: *StackRuntime) AppTxAccounting {
     for (self.shards) |*shard| {
         result.typed_enqueued += shard.app_tx_descriptor_mailbox.enqueued.load(.monotonic);
         result.typed_dequeued += shard.app_tx_descriptor_mailbox.dequeued.load(.monotonic);
-        result.typed_pending += shard.app_tx_descriptor_mailbox.depth();
+        result.typed_pending += shard.app_tx_descriptor_mailbox.depth() + shard.app_tx_fair_scheduler.len();
         result.typed_mailbox_drops += shard.app_tx_descriptor_mailbox.dropped_full.load(.monotonic);
         result.typed_validation_drops += shard.app_tx_descriptor_drops.load(.monotonic);
         result.typed_drained += shard.app_tx_descriptor_drained.load(.monotonic);
         result.typed_bytes += shard.app_tx_descriptor_bytes.load(.monotonic);
+        result.typed_fair_served_descriptors += shard.app_tx_fair_scheduler.served_descriptors.load(.monotonic);
+        result.typed_fair_served_bytes += shard.app_tx_fair_scheduler.served_bytes.load(.monotonic);
+        result.typed_fair_budget_yields += shard.app_tx_fair_scheduler.budget_yields.load(.monotonic);
     }
     return result;
 }

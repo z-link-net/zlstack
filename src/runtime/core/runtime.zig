@@ -85,6 +85,9 @@ pub const AppTxAccounting = struct {
     typed_validation_drops: u64 = 0,
     typed_drained: u64 = 0,
     typed_bytes: u64 = 0,
+    typed_fair_served_descriptors: u64 = 0,
+    typed_fair_served_bytes: u64 = 0,
+    typed_fair_budget_yields: u64 = 0,
     // 为现有管理文本 ABI 保留的零值兼容字段；
     // 兼容复制 TX 路径已被移除。
     copy_enqueued: u64 = 0,
@@ -260,8 +263,7 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
         runtime_context.leaveExecution(shard.worker_id) catch |err| logLeaveExecutionFailure(shard, err);
     };
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-    // rxOwnerCommands 由同轮 driveEngineInExecution 顶部以 maxInt 预算排空
-    // （driveCompletions -> driveEngine 必经），此处不再重复检查/排空同一邮箱。
+    // driveEngineInExecution 在同一执行权下按预算处理 RX owner 邮箱。
     if (runtime_entry.queue_id != null and runtime_context.takeRxMailboxWork()) {
         const rx_drained = self.drainRuntimeRx(@intCast(runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| return handleRuntimeRxDrainFailure(shard, err);
         // budget 截断时保守重标，下一轮继续排空（循环到 pop 为空才小于 budget）。
@@ -352,33 +354,26 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
         @as(u32, @intCast(self.shards.len));
     var has_immediate_work = false;
     for (self.shards[0..active_shards]) |*shard| {
-        if (shard.sessionTable().pendingDepth() > 0) {
+        if (shard.sessionTable().pendingDepth() > 0 or
+            (shard.runtime_context.hasRxOwnerCommandWork() and self.runningRuntimeEntry(shard.runtime_context) != null))
+        {
             has_immediate_work = true;
             break;
         }
     }
-    if (timeout_ms > 0 and !has_immediate_work) {
-        _ = try self.backend.poll(timeout_ms);
-    } else {
-        _ = try self.backend.poll(0);
-    }
+    const poll_timeout = if (timeout_ms > 0 and !has_immediate_work) timeout_ms else 0;
+    _ = try self.backend.poll(poll_timeout);
     var total: usize = 0;
     for (self.shards[0..active_shards]) |*shard| {
         const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse continue;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-        if (shard.queue_runtime) |queue_runtime| {
-            _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, std.math.maxInt(usize)) catch |err| {
-                std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
-                continue;
-            };
-        }
         if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
             _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
                 std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
                 continue;
             };
         }
-        total += shard.driveCompletions(&self.backend, timeout_ms) catch |err| {
+        total += shard.driveCompletions(&self.backend, if (has_immediate_work) 0 else timeout_ms) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
                 std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });

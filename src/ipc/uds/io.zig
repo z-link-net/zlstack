@@ -194,9 +194,7 @@ fn validateInboundCommand(record: *const IpcRecord, total_len: usize) !void {
     if (record.fd_count != 0) return error.UnexpectedFdCount;
 }
 
-/// 接收一条命令记录，仅当非阻塞 socket 无记录时返回 null。
-/// 任何接收到的描述符都会在返回校验失败前关闭。
-pub fn recvRecord(fd: i32) !?IpcRecord {
+fn recvRecordRaw(fd: i32) !?IpcRecord {
     var raw: [zabi.ipc.MAX_IPC_RECORD_BYTES]u8 = undefined;
     var control_buf: [control_len]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
     var iov = [1]std.posix.iovec{.{ .base = &raw, .len = raw.len }};
@@ -249,7 +247,27 @@ pub fn recvRecord(fd: i32) !?IpcRecord {
     if (total_len < header_len) return error.InvalidHeader;
     record.payload_len = total_len - header_len;
     @memcpy(record.payload[0..record.payload_len], raw[header_len..total_len]);
-    try validateInboundCommand(&record, total_len);
+    return record;
+}
+
+/// 接收一条命令记录，仅当非阻塞 socket 无记录时返回 null。
+/// 任何接收到的描述符都会在返回校验失败前关闭。
+pub fn recvRecord(fd: i32) !?IpcRecord {
+    var record = (try recvRecordRaw(fd)) orelse return null;
+    errdefer record.closeFds();
+    try validateInboundCommand(&record, header_len + record.payload_len);
+    return record;
+}
+
+pub fn recvResponseForTest(fd: i32, expected_type: zabi.ipc.IpcMsgType) !IpcRecord {
+    if (!@import("builtin").is_test) @compileError("test-only response reader");
+    var record = (try recvRecordRaw(fd)) orelse return error.TestUnexpectedResult;
+    errdefer record.closeFds();
+    try std.testing.expectEqual(expected_type, record.header.msg_type);
+    try std.testing.expectEqual(zabi.contract.magic.ipc, record.header.magic);
+    try std.testing.expectEqual(@as(u8, 0), record.header.reserved);
+    try std.testing.expectEqual(record.payload_len, @as(usize, record.header.len));
+    try validateResponse(expected_type, record.payloadSlice(), record.fds[0..record.fd_count]);
     return record;
 }
 
@@ -293,9 +311,10 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     }
 
     if (msg_type == .shard_direct_attach) {
-        // 成功时最多携带 1 个 region memfd；失败时必须 0 个。
+        // 成功必须携带一个 region memfd，失败须返回零个。
         const is_success = std.mem.readInt(i32, payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
-        if (fds.len > 1 or (!is_success and fds.len != 0)) return error.UnexpectedFdCount;
+        const expected_fds: usize = if (is_success) 1 else 0;
+        if (fds.len != expected_fds) return error.UnexpectedFdCount;
         return;
     }
 
@@ -322,6 +341,17 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     };
     const expected_fd_count: usize = if (needs_eventfds) 2 else 0;
     if (fds.len != expected_fd_count) return error.UnexpectedFdCount;
+}
+
+test "ipc: direct attach response requires one fd on success and none on failure" {
+    const fds = [_]i32{ 3, 4 };
+    var response = zabi.ipc.ShardDirectAttachResp{};
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &.{}));
+    try validateResponse(.shard_direct_attach, std.mem.asBytes(&response), fds[0..1]);
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &fds));
+    response.status = @intFromEnum(zabi.Error.NOT_SUPPORTED);
+    try validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &.{});
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), fds[0..1]));
 }
 
 pub fn sendAsyncEvent(app: *App, event_type: zabi.ipc.AsyncEventType, handle: u64) void {

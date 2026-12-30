@@ -487,7 +487,9 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         item.admitted = false;
         return .consumed;
     };
-    const direct = if (source.bindingSnapshot()) |snapshot| snapshot.affinity.direct() else false;
+    // Shard-direct 应用由 AppShard 消费 RX。物理亲和性只影响旧模式的入站路径。
+    const direct = !ctx.shard_direct_active.load(.acquire) and
+        if (source.bindingSnapshot()) |snapshot| snapshot.affinity.direct() else false;
     // 方案 B（设计评审 20261105）：QUIC 分片归属由显式 CID 登记表决定，不再用
     // “DCID 最低 1 bit + 端口奇偶”的公式——该公式输入只有 2 bit，单监听端口可达
     // 分片恒 ≤ 2，且与握手 Initial 的五元组路由不同源，会把 1-RTT 送到并未持有

@@ -10,6 +10,7 @@ const io = @import("io.zig");
 const App = @import("app.zig").App;
 const util = @import("util.zig");
 const cleanup = @import("cleanup.zig");
+const route_mod = @import("../../io/shard_direct_route.zig");
 
 fn negotiateControlRing(req: zabi.ipc.RegisterAppReq) struct { cap: u32, ver: u32, caps: u64 } {
     var cap: u32 = zabi.shm_control.AppControlShm.RING_CAPACITY;
@@ -208,6 +209,15 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     var app_initialized = false;
     var publication: Publication = .{};
     errdefer {
+        if (app.shard_direct_route_registered) {
+            if (app.app_runtime_handle) |handle| {
+                _ = app_registry.shard_direct_routes.unregisterApp(@intCast(app.app_id), handle.generation) catch |err| {
+                    std.log.err("register rollback could not revoke shard-direct route app_id={} generation={} err={any}", .{ app.app_id, handle.generation, err });
+                };
+            }
+            app.shard_direct_route_registered = false;
+            app.shard_direct_route_epoch = 0;
+        }
         // 在拆除 runtime 前反向撤销发布。查找
         // 绝不能观察到 context 已在销毁的 App。
         if (publication.fd) state.removeAppFromWorker(fd);
@@ -278,6 +288,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .worker_rx_efd_count = worker_rx_efd_count,
         .has_shm_pool = true,
         .peer_passthrough_v2 = req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
+        .shard_direct_negotiated = shardDirectCapability(cfg_global.shard_direct_enabled, req.requested_abi_version) != 0,
         .shm_pool = pool,
         .conns = std.ArrayList(u64).empty,
         .runtime_conn_rx_eventfds = std.AutoHashMap(u64, i32).init(std.heap.c_allocator),
@@ -317,6 +328,21 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     // 每 App conn 注册。UDS 层在 App worker 回收
     // 已关闭 conn 槽时释放 eventfd 和 conn 条目。
     context.stack_runtime.setReclaimConnCallback(@import("server.zig").reclaimAppRuntimeConn, @ptrCast(app));
+
+    // D2.2：注册完成后立即发布 worker、shard 和 drain queue 的不可变
+    // 路由快照。publishApp 之前的任何失败都会由现有 errdefer 回滚。
+    if (app.shard_direct_negotiated) {
+        const handle = app.app_runtime_handle orelse return error.RuntimeUnavailable;
+        const route_specs = [_]route_mod.RouteKey{
+            .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .worker_index = app.client_worker_id, .shard_index = @intCast(app.app_shard_id), .kind = .app_tx_submit },
+            .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .worker_index = app.client_worker_id, .shard_index = @intCast(app.app_shard_id), .kind = .app_result_release },
+            .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .io_queue_id = @intCast(app.drain_shard), .shard_index = @intCast(app.app_shard_id), .kind = .rx_envelope },
+            .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .io_queue_id = @intCast(app.drain_shard), .shard_index = @intCast(app.app_shard_id), .kind = .tx_ready },
+            .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .io_queue_id = @intCast(app.drain_shard), .shard_index = @intCast(app.app_shard_id), .kind = .dma_return },
+        };
+        app.shard_direct_route_epoch = try app_registry.shard_direct_routes.registerApp(route_specs[0..]);
+        app.shard_direct_route_registered = true;
+    }
 
     // 仅在每个 App 拥有的资源和 runtime 查找都就绪后发布。
     // 发布列表与 worker 本地 fd 索引构成一个查找
@@ -365,7 +391,7 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
             (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0) |
             (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0) |
-            shardDirectCapability(cfg_injection.get().shard_direct_enabled, req.requested_abi_version),
+            (if (app.shard_direct_negotiated) zabi.ipc.NEG_CAP_SHARD_DIRECT else 0),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);

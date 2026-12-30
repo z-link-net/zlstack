@@ -73,6 +73,42 @@ test "shard_direct_actor: paused protocol and completion guard reject stale dupl
     try std.testing.expectEqual(@as(u64, 0), credits.bytes.usedValue());
 }
 
+test "shard_direct_actor: published results retain their credits until consumed" {
+    var credits = primitives.ChannelCredits.init(.{
+        .requests = 1,
+        .results = 2,
+        .data_frames = 1,
+        .active_frames = 1,
+        .bytes = 64,
+    });
+    var results = primitives.SpscRing(DoneEntry, 2){};
+
+    for (0..2) |seq| {
+        try std.testing.expect(credits.reserveRequest(1));
+        try std.testing.expect(results.push(.{ .seq = @intCast(seq), .bytes = 16, .generation = 9 }));
+        try credits.releaseRequest(0);
+    }
+    try std.testing.expectEqual(@as(u64, 0), credits.requests.usedValue());
+    try std.testing.expectEqual(@as(u64, 2), credits.results.usedValue());
+    try std.testing.expect(!credits.reserveRequest(1));
+    try std.testing.expect(credits.takeActiveFrame());
+    try credits.returnActiveFrame();
+
+    try std.testing.expectEqual(@as(u32, 0), results.pop().?.seq);
+    try credits.releaseResult(1);
+    try std.testing.expect(credits.reserveRequest(1));
+    try std.testing.expect(results.push(.{ .seq = 2, .bytes = 16, .generation = 9 }));
+    try credits.releaseRequest(0);
+
+    for (1..3) |seq| {
+        try std.testing.expectEqual(@as(u32, @intCast(seq)), results.pop().?.seq);
+        try credits.releaseResult(1);
+    }
+    try std.testing.expectEqual(@as(u64, 0), credits.requests.usedValue());
+    try std.testing.expectEqual(@as(u64, 0), credits.results.usedValue());
+    try std.testing.expectEqual(@as(usize, 0), results.depth());
+}
+
 const ActorChannel = struct {
     submit: primitives.SpscRing(BatchEntry, 4) = .{},
     done: primitives.SpscRing(DoneEntry, 4) = .{},

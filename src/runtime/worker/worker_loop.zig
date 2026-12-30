@@ -116,10 +116,13 @@ pub fn driveEngineInExecution(self: *AppRuntimeWorker, backend: *const @import("
         // 邮箱由生产者驱动；生产者 enqueueRxOwnerCommand(s) 置位属主
         // ExecHot 热行标志，空轮不读邮箱 static_head/tail。
         if (self.runtime_context.takeRxOwnerCommandWork()) {
-            _ = queue_runtime.drainRxOwnerCommands(self.worker_id, std.math.maxInt(usize)) catch |err| {
+            const rx_owner_budget: usize = @max(1, self.cfg_hot.rx_owner_command_budget);
+            const processed = queue_runtime.drainRxOwnerCommands(self.worker_id, rx_owner_budget) catch |err| blk: {
                 self.runtime_context.markRxOwnerCommandWork();
                 std.log.err("AppRuntimeWorker RX owner command drain failed queue={} err={}", .{ self.queue_id, err });
+                break :blk 0;
             };
+            if (processed >= rx_owner_budget) self.runtime_context.markRxOwnerCommandWork();
         }
     }
     self.expireIngressFlows(now_ns);

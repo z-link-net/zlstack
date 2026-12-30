@@ -877,3 +877,26 @@ test "queue_owner_drr: reserved control budget advances while data budget satura
     try std.testing.expect(!owner.tryChargeControl(1, 64, 1_000));
     try std.testing.expectEqual(@as(u64, 1), owner.stats.control_denied);
 }
+
+test "queue_owner_drr: a serviced descriptor keeps its old identity across slot reuse" {
+    var owner = QueueOwnerDrr.init(.{ .round_packets = 2, .round_bytes = 256, .reserved_packets = 1, .reserved_bytes = 64 });
+    const old = try object_identity.AppRuntimeHandle.init(0x9000, 4);
+    const slot = try owner.registerApp(old, 1);
+    try std.testing.expect(try owner.enqueue(.{ .app = old, .len = 64, .seq = 11 }));
+    owner.beginRound(100);
+    var out: [2]typed_tx_descriptor.TypedTxDescriptor = undefined;
+    const serviced = try owner.serviceOne(out[0..], 101) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 64), serviced.bytes);
+    try std.testing.expectEqual(@as(u32, 1), serviced.descriptors);
+    try std.testing.expectEqual(old, out[0].app);
+    try std.testing.expectEqual(@as(u32, 11), out[0].seq);
+    try std.testing.expectEqual(@as(u64, 0), owner.totalQueuedBytes());
+    const newer = try object_identity.AppRuntimeHandle.init(0x9000, 5);
+    try std.testing.expectError(error.AlreadyRegistered, owner.registerApp(newer, 1));
+    try std.testing.expectEqual(@as(u32, 0), try owner.unregisterApp(old));
+    try std.testing.expectEqual(slot, try owner.registerApp(newer, 1));
+    try std.testing.expectError(error.StaleGeneration, owner.table.lookup(out[0].app));
+    try std.testing.expectError(error.StaleGeneration, owner.enqueue(.{ .app = old, .len = 32, .seq = 12 }));
+    try std.testing.expectEqual(@as(u64, 0), owner.totalQueuedBytes());
+    try std.testing.expectEqual(@as(u64, 1), owner.stats.rejected_stale);
+}

@@ -12,6 +12,7 @@ const completion_scan = @import("completion_scan.zig");
 const monotonicNowNs = @import("server.zig").monotonicNowNs;
 const zabi = @import("zlstack_abi");
 const close_conn = @import("close_conn.zig");
+const tx_drain = @import("tx_drain.zig");
 const log = @import("../../common/log.zig");
 
 const App = app_mod.App;
@@ -21,7 +22,15 @@ fn drainCloseRingForApp(worker_id: u16, app: *App) void {
     // P2.2: 优先消费 AppControlShm 中的无锁 Close 条目
     var close_entries: [zabi.ipc.CLOSE_BATCH_MAX]zabi.shm_control.AppCloseEntry = undefined;
     while (true) {
-        const count = app.shm_pool.popCloseBatchTrusted(&close_entries);
+        if (app.shm_pool.control_capacity == 0) break;
+        const control = app.shm_pool.control_shm;
+        const depth = control.close_write_index.load(.acquire) -% control.close_read_index.load(.monotonic);
+        if (depth == 0) break;
+        if (!tx_drain.legacyTxDrainedForClose(app)) {
+            state.noteAppTxReady(app);
+            return;
+        }
+        const count = app.shm_pool.popCloseBatchTrusted(close_entries[0..@min(depth, close_entries.len)]);
         if (count == 0) break;
         for (close_entries[0..count]) |entry| {
             const status = close_conn.processConnClose(worker_id, -1, entry.conn_id, app);
@@ -31,13 +40,38 @@ fn drainCloseRingForApp(worker_id: u16, app: *App) void {
     }
     var conn_ids: [zabi.ipc.CLOSE_BATCH_MAX]u64 = undefined;
     while (true) {
-        const count = app.shm_pool.closePopBatch(&conn_ids);
+        const header = app.shm_pool.header;
+        const depth = header.close_write_index.load(.acquire) -% header.close_read_index.load(.monotonic);
+        if (depth == 0) break;
+        if (!tx_drain.legacyTxDrainedForClose(app)) {
+            state.noteAppTxReady(app);
+            return;
+        }
+        const count = app.shm_pool.closePopBatch(conn_ids[0..@min(depth, conn_ids.len)]);
         if (count == 0) break;
         for (conn_ids[0..count]) |cid| {
             const status = close_conn.processConnClose(worker_id, -1, cid, app);
             if (status != 0) log.warnRateLimited(&close_warn_limiter, "SHM close failed app_id={} conn_id={} status={}", .{ app.app_id, cid, status });
         }
     }
+}
+
+test "delivery_flush: legacy close remains queued until preceding TX is drained" {
+    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintZ(&path_buffer, ".zig-cache/tmp/{s}/close", .{tmp.sub_path});
+    var app = try fixture.makeUdsTestAppAt(path);
+    defer app.deinit();
+    const pool = &app.shm_pool;
+    try std.testing.expect(pool.txPush(.{ .conn_id = 0, .buf_index = 0, .offset = 0, .len = 1, .flags = 0 }));
+    try std.testing.expectEqual(@as(usize, 1), pool.closePushBatch(&.{0}));
+    drainCloseRingForApp(0, &app);
+    try std.testing.expectEqual(@as(u64, 0), pool.header.close_read_index.load(.acquire));
+    var desc: zabi.ipc.ShmDescriptor = undefined;
+    try std.testing.expect(pool.txPop(&desc));
+    try std.testing.expect(tx_drain.legacyTxDrainedForClose(&app));
 }
 
 const NOTIFIED_EFD_SLOTS: usize = 1024;
@@ -397,6 +431,7 @@ pub fn flushAppDeliveries(worker_id: u16) void {
             }
             flushAppDelivery(app);
             drainCloseRingForApp(worker_id, app);
+            close_conn.drainDeferredUdsCloses(worker_id, app);
             if (app.delivery_pending != null or app.delivery_wake_pending != null or app.delivery_ack_pending != null) {
                 has_pending = true;
             }

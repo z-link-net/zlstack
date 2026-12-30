@@ -17,6 +17,24 @@ const CascadeReaper = @import("../../runtime/core/cascade_reaper.zig").CascadeRe
 const swallowed = @import("../../common/swallowed.zig");
 const common_util = @import("../../common/util.zig");
 
+fn revokeShardDirectRoute(app: *App) bool {
+    if (!app.shard_direct_route_registered) return true;
+    const handle = app.app_runtime_handle orelse return false;
+    app_registry.registry.global_apps_lock.lock();
+    defer app_registry.registry.global_apps_lock.unlock();
+    var revoked = true;
+    _ = app_registry.shard_direct_routes.unregisterApp(@intCast(app.app_id), handle.generation) catch |err| {
+        if (err != error.NotFound) {
+            std.log.warn("App shard-direct route revoke deferred app_id={} generation={} err={any}", .{ app.app_id, handle.generation, err });
+            revoked = false;
+        }
+    };
+    if (!revoked) return false;
+    app.shard_direct_route_registered = false;
+    app.shard_direct_route_epoch = 0;
+    return true;
+}
+
 fn closeTeardownListener(app: *App, listener_id: u64) void {
     const port = if (app.app_context) |ctx|
         ctx.stack_runtime.listenerPort(listener_id)
@@ -421,6 +439,7 @@ fn revokeAppPublications(app: *App) void {
             app.app_id, handle.slot, handle.generation, app.uds_worker_id, app.client_worker_id, app.listenerCount(), app.conns.items.len, app.socket_fd,
         });
     }
+    _ = revokeShardDirectRoute(app);
     if (app.app_context) |ctx| {
         _ = ctx.stopIngress();
         var ports = std.ArrayList(u16).empty;
@@ -556,23 +575,73 @@ fn detachAppByFdOrDeadPeer(fd: i32) ?*App {
     return app;
 }
 
-fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_crash: bool) void {
-    // 在 Router 撤销与 App 生产者屏障之前，停止新的 App
-    // 入站保留者与类型化 RX 生产者。现有使用者必须在
-    // App mailbox 仍权威时排空；在关闭这些
-    // 来源前等待可能让一个在途生产者在对端
-    // 已离开后永久保留。
+fn stopDetachedAppWork(app: *App) void {
     if (app.app_context) |ctx| {
         _ = ctx.stopIngress();
-        ctx.waitForIngress();
         ctx.stack_runtime.protocol.context.stopRxProducers();
+        // 拒绝待执行命令并等已执行命令发布完成，解除同步调用方的等待。
         ctx.stopWorkers();
     }
-    // 生产者可能已排队在睡眠的物理拥有者上。在关闭入站后
-    // 重新发布 stop，使每个拥有者在屏障评估前
-    // 观察到过期条目释放路径。
+    // App 已撤销生产者准入。先让既有派发者退出，再由清理线程独占收割异步批次。
     state.wakeAllTxDispatch();
     app.waitForProducers();
+    @import("tx_drain_batch_async.zig").shutdownLentAsync(app);
+    // 异步 slot 持有的 ingress 引用由收割释放，不能在收割前等待它们归零。
+    if (app.app_context) |ctx| ctx.waitForIngress();
+}
+
+test "cleanup: rejected async TX releases ingress before detached App teardown waits" {
+    const testing = std.testing;
+    const context_mod = @import("../../runtime/app/app_context.zig");
+    const runtime_mod = @import("../../runtime/app/app_runtime.zig");
+    const lane_mod = @import("../../runtime/app/lent_async_lane.zig");
+    var cfg = @import("../../config.zig").global;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try runtime_mod.AppRuntime.create(testing.allocator, 833, 1033, cfg);
+    const ctx = try context_mod.AppContext.init(testing.allocator, 833, runtime);
+    defer ctx.deinit();
+    var lane = lane_mod.LentAsyncState{};
+    try lane.init(testing.allocator);
+    defer lane.deinit(testing.allocator);
+
+    var app: App = undefined;
+    app.app_id = 833;
+    app.app_context = ctx;
+    app.lent_async = &lane;
+    app.producer_refs = .init(0);
+    app.stopping = .init(false);
+    ctx.is_running.store(true, .release);
+    runtime.protocol.enableProtocolCommandLane();
+    const slot = lane.acquireSlot() orelse return error.TestUnexpectedResult;
+    slot.count = 0;
+    slot.gate_index = 0;
+    slot.submitted_ts_ns = 1;
+    try testing.expect(lane.tryGateAcquire(0, slot));
+    try testing.expect(ctx.retainIngress());
+    slot.ingress = ctx;
+    slot.command = .{
+        .kind = .send_lent_batch,
+        .handle = 0,
+        .data = &.{},
+        .async_done = true,
+        .done_queue = &lane.done.?,
+    };
+    runtime.protocol.enqueueProtocolCommand(&slot.command) catch |err| {
+        ctx.releaseIngress();
+        return err;
+    };
+    lane.pending = 1;
+    lane.noteSubmitted(1, 0);
+    try testing.expect(app.beginStopping());
+    stopDetachedAppWork(&app);
+    try testing.expectEqual(@as(u32, 0), ctx.ingress_refs.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), lane.pending);
+    try testing.expect(!slot.in_use);
+}
+
+fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_crash: bool) void {
+    stopDetachedAppWork(app);
 
     // D4.4: AppShard worker 已停止；在 lend outstanding/quarantine 评估前
     // 回收 direct TX 的 pending 与未消费 lane（copy buffer/lent chunk），
@@ -613,6 +682,7 @@ fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_
 
 fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is_crash: bool) bool {
     var cleanup_failed = false;
+    if (!revokeShardDirectRoute(app)) cleanup_failed = true;
     // 在移除 Manager 可见性或释放运行时槽之前撤销
     // 权威路由。完整句柄防止过期的 App
     // 拆除撤销替换代际。
@@ -837,8 +907,6 @@ fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is
     state.releaseAppId(app.app_id);
     app_registry.registry.global_apps_lock.unlock();
     state.markTxEpollRegistryDirty();
-    // Stage1:排空 LENT 异步在途批次(含 ingress 释放),再做池关闭。
-    @import("tx_drain_batch_async.zig").shutdownLentAsync(app);
     app.deinit();
     std.heap.c_allocator.destroy(app);
     return true;
@@ -890,4 +958,150 @@ pub fn cleanupAppByFdAsyncExt(worker_id: u16, fd: i32, is_crash: bool) void {
 
 pub fn cleanupAppByFdAsync(worker_id: u16, fd: i32) void {
     cleanupAppByFdAsyncExt(worker_id, fd, true);
+}
+
+test "cleanup: direct App retirement preserves legacy peer and rejects old handle after reuse" {
+    const testing = std.testing;
+    const linux = std.os.linux;
+    const fixture = @import("../../tests/support/uds_daemon_fixtures.zig");
+    const context_mod = @import("../../runtime/app/app_context.zig");
+    const app_handle = @import("../../runtime/app/app_handle.zig");
+    const handler = @import("handler.zig");
+    const sd = zabi.shard_direct_shm;
+    const manager = context_mod.getAppStackManager();
+
+    try testing.expect(!state.shared.uds_running.load(.acquire));
+    for (&state.shared.worker_apps) |*map| map.* = .init(std.heap.c_allocator);
+    defer for (&state.shared.worker_apps) |*map| {
+        map.deinit();
+        map.* = .init(std.heap.c_allocator);
+    };
+
+    const FixtureApp = struct {
+        fn publish(app_manager: *context_mod.AppStackManager, path: []const u8, fd: i32) !*App {
+            const cfg = @import("../../config.zig").Config{ .backend = .tap, .app_shard_count = 1 };
+            const id = state.allocateAppId() orelse return error.TestUnexpectedResult;
+            errdefer state.releaseAppId(id);
+            const handle = try app_manager.allocateRuntimeHandle(1);
+            const ctx = try app_manager.createAppContextWithHandle(id, handle, &cfg);
+            errdefer app_manager.destroyAppContext(id);
+            const app = try std.heap.c_allocator.create(App);
+            errdefer std.heap.c_allocator.destroy(app);
+            app.* = try fixture.makeUdsTestAppAt(path);
+            app.app_id = id;
+            app.socket_fd = fd;
+            app.uds_worker_id = state.workerForClientFd(fd);
+            app.app_runtime_handle = handle;
+            app.app_context = ctx;
+            errdefer app.deinit();
+            app_registry.registry.global_apps_lock.lock();
+            defer app_registry.registry.global_apps_lock.unlock();
+            try app_registry.registry.global_apps.append(std.heap.c_allocator, app);
+            errdefer _ = app_registry.registry.global_apps.pop();
+            try state.addDrainApp(app);
+            errdefer state.removeDrainApp(app);
+            try state.addAppToWorker(fd, app);
+            return app;
+        }
+    };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_a_buf: [128]u8 = undefined;
+    var path_b_buf: [128]u8 = undefined;
+    const path_a = try std.fmt.bufPrintZ(&path_a_buf, ".zig-cache/tmp/{s}/direct", .{tmp.sub_path});
+    const path_b = try std.fmt.bufPrintZ(&path_b_buf, ".zig-cache/tmp/{s}/legacy", .{tmp.sub_path});
+    const pair_a = try fixture.UdsPair.open();
+    defer pair_a.close();
+    const pair_b = try fixture.UdsPair.open();
+    defer pair_b.close();
+    const a = try FixtureApp.publish(manager, path_a, pair_a.server);
+    var a_published = true;
+    defer if (a_published) cleanupAppByFd(0, pair_a.server);
+    const b = try FixtureApp.publish(manager, path_b, pair_b.server);
+    defer cleanupAppByFd(0, pair_b.server);
+
+    const handle_a = a.app_runtime_handle.?;
+    const token_a = try app_handle.global().bind(handle_a, .conn, 0, 1);
+    try testing.expectEqual(zig_api.HandleClass.active_app, zig_api.classifyHandle(token_a));
+    const id_a = a.app_id;
+    const context_a = a.app_context.?;
+    const attachment = try @import("shard_direct_attach.zig").create(@intCast(id_a), handle_a.generation, 1, 1, 0, 4);
+    a.shard_direct_fd = attachment.fd;
+    a.shard_direct_mapping = attachment.mapping;
+    a.shard_direct_layout = attachment.layout;
+    // 独立 client 映射存活到 daemon 解除其映射后，用于核对归还结果。
+    const raw = linux.mmap(null, attachment.layout.total_size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, attachment.fd, 0);
+    if (linux.errno(raw) != .SUCCESS) return error.TestUnexpectedResult;
+    const mapped: [*]align(4096) u8 = @ptrFromInt(raw);
+    const region = mapped[0..attachment.layout.total_size];
+    defer std.posix.munmap(region);
+    var client_pool = try zabi.shm_pool.ShmPool.createOrOpen(path_a, 4, 64, 4, false);
+    defer client_pool.close();
+    const free_before_submit = client_pool.header.free_stack_top;
+    const buf = a.shm_pool.allocBuffer() orelse return error.TestUnexpectedResult;
+    sd.slotDescPtr(region, attachment.layout, 0, 0).* = .{
+        .conn_id = token_a,
+        .buf_index = buf,
+        .len = 8,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    const lane = sd.laneControlPtr(region, attachment.layout, 0);
+    lane.write_index.store(1, .release);
+
+    // 保留真实 ingress 引用，使 teardown 在拆除发布后等待，直到 B 完成 IPC。
+    try testing.expect(context_a.retainIngress());
+    {
+        const thread = std.Thread.spawn(.{}, cleanupAppByFd, .{ a.uds_worker_id, pair_a.server }) catch |err| {
+            context_a.releaseIngress();
+            return err;
+        };
+        a_published = false;
+        defer {
+            context_a.releaseIngress();
+            thread.join();
+        }
+        const deadline = common_util.monotonicNowNs() + 3 * std.time.ns_per_s;
+        while (manager.getAppContextForRuntimeHandle(handle_a) != null) {
+            if (common_util.monotonicNowNs() >= deadline) return error.TestDetachTimedOut;
+            _ = linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
+        }
+        try expectRetiredTestHandle(token_a);
+        try testing.expectEqual(@as(u64, 0), lane.read_index.load(.acquire));
+        try testing.expectEqual(@as(u32, 1), client_pool.ref_counts[buf].load(.acquire));
+        const req = zabi.ipc.GetDnsConfigReq{};
+        try fixture.sendRawUdsRecord(pair_b.client, .{ .msg_type = .get_dns_config, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
+        try handler.handleClientCommand(b.uds_worker_id, pair_b.server);
+        const response = try fixture.receiveDaemonRecord(zabi.ipc.GetDnsConfigResp, pair_b.client, .get_dns_config);
+        try testing.expectEqual(@as(i32, 0), response.status);
+        try testing.expectEqual(@as(i32, -1), b.shard_direct_fd);
+    }
+
+    try testing.expectEqual(@as(u64, 1), lane.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), client_pool.ref_counts[buf].load(.acquire));
+    try testing.expectEqual(free_before_submit, client_pool.header.free_stack_top);
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(attachment.fd, linux.F.GETFD, 0)));
+    try tmp.dir.access(testing.io, "legacy", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "direct", .{}));
+
+    const replacement = try FixtureApp.publish(manager, path_a, pair_a.server);
+    defer cleanupAppByFd(0, pair_a.server);
+    const next = replacement.app_runtime_handle.?;
+    try testing.expectEqual(id_a, replacement.app_id);
+    try testing.expectEqual(handle_a.slot, next.slot);
+    try testing.expect(handle_a.generation != next.generation);
+    try expectRetiredTestHandle(token_a);
+    const token_next = try app_handle.global().bind(next, .conn, 0, 1);
+    const retained = (try @import("../../abi/zig_api_handles.zig").resolveAppContextForHandle(token_next)) orelse return error.TestUnexpectedResult;
+    defer retained.releaseIngress();
+    try testing.expectEqual(replacement.app_context.?, retained);
+}
+
+fn expectRetiredTestHandle(token: u64) !void {
+    const ctx = @import("../../abi/zig_api_handles.zig").resolveAppContextForHandle(token) catch |err| {
+        try std.testing.expectEqual(error.BadFd, err);
+        return;
+    };
+    if (ctx) |retained| retained.releaseIngress();
+    return error.TestUnexpectedResult;
 }

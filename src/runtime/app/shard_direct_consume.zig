@@ -1739,14 +1739,39 @@ test "shard_direct_consume: lanes validate descriptors, reclaim buffers and reco
     try testing.expectEqual(@as(u32, 2), ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].sent);
     try testing.expectEqual(@as(usize, 2), tcp_state.lens[1]);
     try testing.expectEqual(retries_before + 2, ctx.direct_tx_retries.load(.monotonic));
-    // 再次到期：第三次返回 complete，buffer 恰好释放一次，pending 解除。
+    // 另一 worker 的提交进入同一连接的 pending 链，等待旧描述符的剩余字节。
+    const buf_cross_lane = app.shm_pool.allocBuffer() orelse return error.TestUnexpectedResult;
+    const cross_read = lane1.read_index.load(.acquire);
+    sd.slotDescPtr(attachment.mapping, layout, lane1_index, cross_read).* = .{
+        .conn_id = 55,
+        .buf_index = buf_cross_lane,
+        .len = 6,
+        .worker_index = 1,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].next_retry_ns = std.math.maxInt(u64);
+    lane1.write_index.store(cross_read + 1, .release);
+    try testing.expectEqual(@as(usize, 0), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(cross_read + 1, lane1.read_index.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), tcp_state.calls);
+    try testing.expectEqual(@as(usize, 2), ctx.stack_runtime.app_shards[0].directPendingConnCount(55));
+    try testing.expectEqual(@as(u32, 1), app.shm_pool.ref_counts[buf_cross_lane].load(.acquire));
+    try testing.expect(hasPendingForConnInShard(ctx, 0, 55));
+
+    // 限制本轮只完成旧描述符，close barrier 仍需等待另一 worker 的描述符。
     ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].next_retry_ns = 0;
-    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 1));
     try testing.expect(!ctx.stack_runtime.app_shards[0].direct_tx_pending[tcp_slot].active);
     try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_h].load(.acquire));
-    try testing.expect(!hasPendingForConnInShard(ctx, 0, 55));
     try testing.expectEqual(@as(usize, 2), tcp_state.lens[2]);
     try testing.expectEqual(@as(u32, 3), tcp_state.calls);
+    try testing.expect(hasPendingForConnInShard(ctx, 0, 55));
+    try testing.expectEqual(@as(usize, 1), drainForShard(ctx, 0, 8));
+    try testing.expectEqual(@as(usize, 6), tcp_state.lens[3]);
+    try testing.expectEqual(@as(u32, 4), tcp_state.calls);
+    try testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_cross_lane].load(.acquire));
+    try testing.expect(!hasPendingForConnInShard(ctx, 0, 55));
     ctx.direct_send_hook = .{};
 
     // D6.7: UDP retry -> complete 续传（fake 发送钩子）。
