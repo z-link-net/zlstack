@@ -206,6 +206,13 @@ pub const DebugAppRuntimeInfo = struct {
     worker_drive_ns: u64 = 0,
     worker_reclaim_ns: u64 = 0,
     worker_tx_ns: u64 = 0,
+    worker_pull_rounds: u64 = 0,
+    worker_pull_empty_rounds: u64 = 0,
+    worker_pull_nonempty_rounds: u64 = 0,
+    worker_pull_lane_scans: u64 = 0,
+    worker_pull_items: u64 = 0,
+    worker_pull_wait_ns: u64 = 0,
+    worker_pull_wake_suppressed: u64 = 0,
     /// D3.7 Shard-Direct copy TX 直消费观测。
     direct_tx_consumed: u64 = 0,
     direct_tx_bytes: u64 = 0,

@@ -73,7 +73,7 @@ test "app_runtime_lanes: App runtime lane binding rejects an unbound or closed o
     try std.testing.expectError(error.OwnerUnavailable, lanes.bind(&source, &owner_context));
 }
 
-test "app_runtime_lanes: App runtime RX SPSC gate is opt-in and reserves before commit" {
+test "app_runtime_lanes: App runtime RX SPSC reserves before commit" {
     var source: queue_runtime_mod.AppIoLane = undefined;
     try source.initInPlace(43, 430);
     var owner_context = try runtime_context_mod.RuntimeContext.init(std.testing.allocator, 43);
@@ -88,15 +88,10 @@ test "app_runtime_lanes: App runtime RX SPSC gate is opt-in and reserves before 
     owner_context.bindIngressLane(&source.ingress);
     owner_context.bindTxLane(&tx_lane);
 
-    var disabled = AppRuntimeBackendBindings.init(std.testing.allocator, try app_handle.AppRuntimeHandle.init(0x8003, 1));
-    try disabled.bind(&source, &owner_context);
-    try std.testing.expectError(error.SpscDisabled, disabled.reserveRx(&source));
-    disabled.deinit();
-
-    var enabled = AppRuntimeBackendBindings.initWithRxSpsc(
+    var enabled = AppRuntimeBackendBindings.initWithRxSpscForShards(
         std.testing.allocator,
         try app_handle.AppRuntimeHandle.init(0x8004, 1),
-        true,
+        1,
         1,
     );
     defer enabled.deinit();
@@ -238,7 +233,6 @@ test "app_runtime_lanes: App runtime RX SPSC isolates consumers by AppShard" {
     var lanes = AppRuntimeBackendBindings.initWithRxSpscForShards(
         std.testing.allocator,
         try app_handle.AppRuntimeHandle.init(0x8005, 1),
-        true,
         2,
         2,
     );
@@ -252,6 +246,10 @@ test "app_runtime_lanes: App runtime RX SPSC isolates consumers by AppShard" {
     try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscReadyDepthForShard(0));
     try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscReadyDepthForShard(1));
     try std.testing.expectEqual(@as(usize, 2), lanes.rxSpscReadyDepth());
+    try std.testing.expect(lanes.hasReadyRxForShard(0));
+    try std.testing.expect(lanes.hasReadyRxForShard(1));
+    try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscBacklogForShard(0));
+    try std.testing.expectEqual(@as(usize, 1), lanes.rxSpscBacklogForShard(1));
 
     var cursor_zero: usize = 0;
     var cursor_one: usize = 0;
@@ -261,5 +259,7 @@ test "app_runtime_lanes: App runtime RX SPSC isolates consumers by AppShard" {
     try std.testing.expectEqual(@as(u32, 91), popped_one.envelope.descriptor.queue_id);
     try std.testing.expectEqual(@as(usize, 0), lanes.rxSpscReadyDepthForShard(0));
     try std.testing.expectEqual(@as(usize, 0), lanes.rxSpscReadyDepthForShard(1));
+    try std.testing.expect(!lanes.hasReadyRxForShard(0));
+    try std.testing.expect(!lanes.hasReadyRxForShard(1));
     try std.testing.expectEqual(@as(u64, 0), lanes.rxSpscAccounting().pending);
 }

@@ -143,13 +143,6 @@ pub const Config = struct {
     worker_mode: WorkerMode = .one_to_one,
     /// 每个队列的 Rx 工作线程数（第 1 层）。
     rx_workers_per_queue: u16 = 1,
-    /// 按来源划分的 SPSC lane 矩阵，采用两阶段 reserve/commit 准入。
-    /// 启用时，生产者在分离源租约之前先在目标 lane 上
-    /// 预留槽位——若该 lane 已满，生产者不会
-    /// 分离，从而实现源端反压而非先分离再回滚。
-    /// 禁用时，仍有界 MPSC 邮箱作为兜底。
-    /// 注意：分阶段预算执行与本开关相互独立。
-    rx_spsc: bool = true,
     /// 每条 SPSC RX lane 的容量（必须为 2 的幂）。
     /// 默认 16384，用于在高并发下吸收突发流量并保持内存有界。
     rx_spsc_capacity: usize = 16384,
@@ -231,6 +224,10 @@ pub const Config = struct {
     worker_idle_sleep_med_us: u32 = 1000,
     /// App worker 三级空闲 (完全无流量) 深度休眠时长 (毫秒)
     worker_idle_sleep_max_ms: u32 = 10,
+    /// pull-only 模式短暂空闲的定时退避上限（微秒）。
+    rx_pull_short_idle_us: u32 = 250,
+    /// pull-only 模式深度空闲的定时退避上限（毫秒）。
+    rx_pull_deep_idle_ms: u32 = 5,
 
     /// 管理用 Unix Domain Socket 路径。
     mgmt_path: []const u8 = DEFAULT_MGMT_PATH,
@@ -675,7 +672,6 @@ pub const Config = struct {
             .affinity = self.affinity,
             .worker_mode = self.worker_mode,
             .rx_workers_per_queue = self.rx_workers_per_queue,
-            .rx_spsc = self.rx_spsc,
             .app_shard_protocol_owner = self.app_shard_protocol_owner,
             .app_shard_count = self.app_shard_count,
             .typed_tx_descriptor = self.typed_tx_descriptor,

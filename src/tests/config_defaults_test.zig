@@ -127,6 +127,21 @@ test "config_defaults: runtime timeout and backoff knobs are configurable" {
     try std.testing.expectEqual(@as(u32, 30000), cfg.heap_trim_interval_ms);
 }
 
+test "config_defaults: pull-only idle bounds are configurable" {
+    const defaults = Config{};
+    try std.testing.expectEqual(@as(u32, 250), defaults.rx_pull_short_idle_us);
+    try std.testing.expectEqual(@as(u32, 5), defaults.rx_pull_deep_idle_ms);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[global]\nrx_pull_short_idle_us = 125\nrx_pull_deep_idle_ms = 3\n",
+        &cfg,
+    );
+    try std.testing.expectEqual(@as(u32, 125), cfg.rx_pull_short_idle_us);
+    try std.testing.expectEqual(@as(u32, 3), cfg.rx_pull_deep_idle_ms);
+}
+
 test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
     const cfg_default = Config{};
     try std.testing.expectEqual(@as(u32, 5000), cfg_default.io_idle_deep_block_ms);

@@ -368,8 +368,9 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.lend_high_watermark) |v| cfg.lend_high_watermark = v;
     if (g.lend_low_watermark) |v| cfg.lend_low_watermark = v;
     if (g.rx_workers_per_queue) |v| cfg.rx_workers_per_queue = v;
-    if (g.rx_spsc) |v| cfg.rx_spsc = v;
     if (g.rx_spsc_capacity) |v| cfg.rx_spsc_capacity = v;
+    if (g.rx_pull_short_idle_us) |v| cfg.rx_pull_short_idle_us = v;
+    if (g.rx_pull_deep_idle_ms) |v| cfg.rx_pull_deep_idle_ms = v;
     if (g.rx_ingress_deferred_capacity) |v| cfg.rx_ingress_deferred_capacity = v;
     if (g.deferred_backlog_capacity) |v| cfg.deferred_backlog_capacity = v;
     if (g.flow_table_capacity) |v| cfg.flow_table_capacity = v;
@@ -730,7 +731,6 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_RX_WORKERS_PER_QUEUE")) |v| {
         cfg.rx_workers_per_queue = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.rx_workers_per_queue;
     }
-    if (getEnv("ZLSTACK_RX_SPSC")) |v| cfg.rx_spsc = parseBool(v, cfg.rx_spsc);
     if (getEnv("ZLSTACK_RX_SPSC_CAPACITY")) |v| {
         cfg.rx_spsc_capacity = std.fmt.parseUnsigned(usize, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.rx_spsc_capacity;
     }

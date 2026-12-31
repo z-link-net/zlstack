@@ -578,7 +578,6 @@ fn detachAppByFdOrDeadPeer(fd: i32) ?*App {
 fn stopDetachedAppWork(app: *App) void {
     if (app.app_context) |ctx| {
         _ = ctx.stopIngress();
-        ctx.stack_runtime.protocol.context.stopRxProducers();
         // 拒绝待执行命令并等已执行命令发布完成，解除同步调用方的等待。
         ctx.stopWorkers();
     }

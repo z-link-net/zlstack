@@ -225,7 +225,6 @@ pub const AppShardRuntime = struct {
     protocol: *app_protocol_runtime.AppProtocolRuntime,
     is_running: std.atomic.Value(bool),
     shard_index: u16,
-    rx_consumer_token: u64,
     /// D5.4: AppShard owner 线程 id（0 表示尚未绑定）；用于调用边界断言。
     owner_thread_id: std.atomic.Value(i32) = std.atomic.Value(i32).init(0),
     /// D3.7: 多 worker lane 轮转游标（仅本 AppShard owner 线程读写）。
@@ -241,7 +240,6 @@ pub const AppShardRuntime = struct {
     /// D6.5: pending 槽位历史高水位（用于限额/容量基线）。
     direct_pending_high_water: u32 = 0,
 
-    const RX_NO_CONSUMER: u64 = 0;
 
     pub fn deinit(self: *AppShardRuntime) void {
         while (self.tx_ready_pending.pop()) |packet| {

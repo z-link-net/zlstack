@@ -117,8 +117,6 @@ pub const AppRuntimeWorker = struct {
     /// 供活路径测试使用的可选 router 接缝；未设置时生产环境
     /// 使用全局 StackRuntime router。
     route_router: ?*ingress_router_mod.IngressRouter = null,
-    /// 队列本地 Runtime RX mailbox 的 claim 能力。
-    rx_consumer_token: u64 = runtime_context_mod.RuntimeContext.RX_NO_CONSUMER,
     owns_runtime_context: bool = false,
     pending_frees: mpsc_queue.MpscQueue(?*zlink.buffer.PacketBuf) = undefined,
     /// owner 本地回收溢出，对应 physical_rx_overflow。
@@ -494,26 +492,6 @@ pub const AppRuntimeWorker = struct {
         );
 
         for (&self.rx_scratch_slices, 0..) |*s, i| s.* = self.rx_scratch_bufs[i][0..];
-        self.rx_consumer_token = try context.claimRxConsumer(self.rxConsumerId());
-    }
-
-    pub fn rxConsumerId(self: *const AppRuntimeWorker) u64 {
-        return runtime_context_mod.RuntimeContext.queueRxConsumerId(self.worker_id);
-    }
-
-    pub fn rxConsumerToken(self: *const AppRuntimeWorker) u64 {
-        return self.rx_consumer_token;
-    }
-
-    pub fn claimRxConsumer(self: *AppRuntimeWorker) !void {
-        if (self.rx_consumer_token == runtime_context_mod.RuntimeContext.RX_NO_CONSUMER) {
-            self.rx_consumer_token = try self.runtime_context.claimRxConsumer(self.rxConsumerId());
-        }
-    }
-
-    pub fn releaseRxConsumer(self: *AppRuntimeWorker) !void {
-        try self.runtime_context.releaseRxConsumer(self.rx_consumer_token);
-        self.rx_consumer_token = runtime_context_mod.RuntimeContext.RX_NO_CONSUMER;
     }
 
     pub fn teardownReady(self: *AppRuntimeWorker) bool {
@@ -539,48 +517,9 @@ pub const AppRuntimeWorker = struct {
 
     pub fn deinit(self: *AppRuntimeWorker) bool {
         // StackRuntime 关停会在销毁 shard 之前 join IO worker。
-        // 先关闭 typed 生产者；只有越过该生产者屏障后，
-        // queue worker 才能清除残留 envelope 并释放其能力。
         // 在排空任何保留 envelope 之前吊销 TX 准入。
         // 已关闭的物理 lane 不得继续接受拷贝来的旧能力。
         self.runtime_context.revokeTxBinding();
-        self.runtime_context.stopRxProducers();
-        var mailbox_drained = false;
-        while (!mailbox_drained) {
-            var discard_succeeded = true;
-            var retry_mailbox = false;
-            _ = self.runtime_context.discardRxMailbox(self.rx_consumer_token) catch |err| {
-                discard_succeeded = false;
-                if (err == error.RxMailboxResidualFull) {
-                    retry_mailbox = true;
-                } else {
-                    std.log.warn("AppRuntimeWorker RX mailbox teardown owner mismatch queue={} err={}", .{ self.queue_id, err });
-                    break;
-                }
-            };
-            if (discard_succeeded) mailbox_drained = true;
-            if (self.runtime_context.rxDiscardResidualCount() != 0) {
-                if (self.queue_runtime) |queue_runtime| {
-                    var residual_reclaim_failed = false;
-                    while (self.runtime_context.peekRxDiscardResidual()) |envelope| {
-                        // 终态回收是 owner 本地的。此处不要用 abort-and-
-                        // requeue：teardown 不得在
-                        // PacketBuf 已释放后仍在 ingress 留下 descriptor。
-                        queue_runtime.reclaimRxHandoff(self.worker_id, &envelope) catch |err| {
-                            std.log.warn("AppRuntimeWorker RX residual owner reclaim failed queue={} err={}", .{ self.queue_id, err });
-                            residual_reclaim_failed = true;
-                            break;
-                        };
-                        _ = self.runtime_context.popRxDiscardResidual();
-                    }
-                    if (residual_reclaim_failed) break;
-                } else {
-                    std.log.warn("AppRuntimeWorker RX mailbox residual has no source owner queue={}", .{self.queue_id});
-                    break;
-                }
-            }
-            if (!mailbox_drained and self.runtime_context.rxDiscardResidualCount() == 0 and !retry_mailbox) break;
-        }
         if (self.queue_runtime) |queue_runtime| {
             // App teardown 残留可能在 App 对象消失后留在源 pending
             // 账本中。在销毁 AppIoLane 存储之前，于 owner 上回收这些
@@ -631,10 +570,6 @@ pub const AppRuntimeWorker = struct {
             std.log.err("AppRuntimeWorker teardown deferred queue={} while detached or owner state remains active", .{self.queue_id});
             return false;
         }
-        _ = self.runtime_context.releaseRxConsumer(self.rx_consumer_token) catch |err| {
-            std.log.warn("AppRuntimeWorker RX mailbox owner release failed queue={} err={}", .{ self.queue_id, err });
-        };
-        self.rx_consumer_token = runtime_context_mod.RuntimeContext.RX_NO_CONSUMER;
         self.destroyRetiredPhysicalRx();
         self.pending_frees.deinit(self.allocator);
         self.pending_frees_overflow.deinit(self.allocator);

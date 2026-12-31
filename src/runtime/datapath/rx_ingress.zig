@@ -40,55 +40,6 @@ pub const TypedSubmitResult = enum {
     consumed,
 };
 
-/// 批量 typed-RX 延迟唤醒累积器：同一 batch 中多个包命中同一目标 shard 时
-/// 只做一次 wakeWorker（seq fetchAdd + 可选 futex_wake），避免逐包唤醒。
-/// 跨不同 AppContext 时先 flush 已累积目标。
-pub const DeferredRxWakes = struct {
-    ctx: ?*anyopaque = null,
-    wake_fn: ?*const fn (*anyopaque, u16) void = null,
-    mask: u64 = 0,
-
-    pub fn note(
-        self: *DeferredRxWakes,
-        ctx: *anyopaque,
-        wake_fn: *const fn (*anyopaque, u16) void,
-        shard_index: u16,
-    ) void {
-        if (self.ctx) |existing| {
-            if (existing != ctx) self.flush();
-        }
-        if (shard_index < 64) {
-            self.ctx = ctx;
-            self.wake_fn = wake_fn;
-            self.mask |= @as(u64, 1) << @intCast(shard_index);
-        } else {
-            wake_fn(ctx, shard_index);
-        }
-    }
-
-    pub fn flush(self: *DeferredRxWakes) void {
-        if (self.ctx) |ctx| {
-            if (self.wake_fn) |wake_fn| {
-                var bits = self.mask;
-                while (bits != 0) {
-                    const shard: u16 = @intCast(@ctz(bits));
-                    bits &= bits - 1;
-                    wake_fn(ctx, shard);
-                }
-            }
-        }
-        self.ctx = null;
-        self.wake_fn = null;
-        self.mask = 0;
-    }
-};
-
-fn wakeAppWorkerForShard(ctx_any: *anyopaque, shard_index: u16) void {
-    const app_context_mod = @import("../app/app_context.zig");
-    const ctx: *app_context_mod.AppContext = @ptrCast(@alignCast(ctx_any));
-    ctx.wakeWorker(shard_index);
-}
-
 pub fn shouldReportPressure(count: usize) bool {
     return count == 1 or (count & (count - 1)) == 0;
 }
@@ -159,7 +110,7 @@ pub fn mapHandoffReason(err: anyerror) rx_batch_mod.Reason {
         error.StaleGeneration => .stale_generation,
         error.StaleLease, error.InvalidLease => .lease_invalid,
         error.NotOwner => .wrong_owner,
-        error.MailboxFull => .mailbox_full,
+        error.LaneFull, error.MailboxFull => .mailbox_full,
         error.InvalidRuntime, error.RuntimeNotReady => .runtime_unavailable,
         error.OutOfMemory => .allocation_failed,
         else => .runtime_unavailable,
@@ -383,7 +334,7 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
     return submitTypedRxItemImpl(self, engine, item, now_ns, null);
 }
 
-fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *rx_batch_mod.Item, now_ns: u64, deferred_wakes: ?*DeferredRxWakes) TypedSubmitResult {
+fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *rx_batch_mod.Item, now_ns: u64) TypedSubmitResult {
     if (!self.is_io_worker) return .not_app;
     const packet = item.packet;
     const flow_key = extractIngressFlowKey(packet) orelse return .not_app;
@@ -588,7 +539,6 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
     }
     const spsc_reservation = if (!direct) blk: {
         break :blk ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
-            if (err == error.SpscDisabled) break :blk null;
             item.disposition = .rejected;
             item.reason = mapHandoffReason(err);
             self.rx_batch.recordFailureReason(item.reason);
@@ -598,7 +548,7 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
             return .consumed;
         };
     } else null;
-    if (!direct and ctx.stack_runtime.lanes.rxSpscEnabled() and spsc_reservation == null) {
+    if (!direct and spsc_reservation == null) {
         item.disposition = .rejected;
         item.reason = .mailbox_full;
         self.rx_batch.recordFailureReason(.mailbox_full);
@@ -733,7 +683,7 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         item.reason = reason;
         self.rx_batch.recordFailureReason(reason);
         ctx.recordFailureReason(reason);
-        if (err == error.MailboxFull) execution_paths.recordLaneFull();
+        if (err == error.LaneFull) execution_paths.recordLaneFull();
         if (err == error.StaleGeneration) execution_paths.recordGenerationStale();
         // detach 后源属主命令同时拥有描述符与包
         // 终端动作。不要在此释放或裸回退。
@@ -741,14 +691,9 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         return .owner_pending;
     };
 
-    // lane/邮箱现在拥有 envelope，但 shard worker 可能
-    // 停驻在空闲 futex：这是 typed RX 唯一的
-    // 生产者侧唤醒边沿，typed RX 绕过了 engine 完成回调。
-    if (deferred_wakes) |wakes| {
-        wakes.note(@ptrCast(ctx), &wakeAppWorkerForShard, @intCast(target_shard));
-    } else {
-        ctx.wakeWorker(target_shard);
-    }
+    // Typed RX 的唯一数据面是 AppShard 主动拉取 SPSC lane。生产者只发布
+    // committed slot，不为业务 descriptor 触发逐包 worker 唤醒。
+    ctx.notePullWakeSuppressed();
     item.disposition = .typed_app;
     item.reason = .none;
     handoff_committed = true;
@@ -757,8 +702,6 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
 
 pub fn ingestPacketBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, batch: *rx_batch_mod.RxBatch, now_ns: u64) void {
     if (batch.len() == 0) return;
-    var deferred_rx_wakes = DeferredRxWakes{};
-    defer deferred_rx_wakes.flush();
     var local_packets: [config.GLOBAL_BATCH_SIZE]*zlink.buffer.PacketBuf = undefined;
     var local_count: usize = 0;
     for (batch.items()) |*batch_item| {
@@ -786,7 +729,7 @@ pub fn ingestPacketBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, batch: 
             continue;
         }
 
-        const typed_result = submitTypedRxItemImpl(self, engine, batch_item, now_ns, &deferred_rx_wakes);
+        const typed_result = submitTypedRxItemImpl(self, engine, batch_item, now_ns);
         switch (typed_result) {
             .owner_pending, .consumed => {
                 // SUBMIT_REJECT_DIAG: 每秒 dump 一个 submit 阶段拒绝项的原因。

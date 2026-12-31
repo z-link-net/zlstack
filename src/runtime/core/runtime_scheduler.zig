@@ -27,7 +27,7 @@ pub fn queueScheduleAccounting(self: *const StackRuntime) QueueScheduleAccountin
 }
 
 pub fn queueOwnerBacklog(shard: *const worker_mod.AppRuntimeWorker) usize {
-    var depth = shard.runtime_context.rxDepth();
+    var depth: usize = 0;
     if (shard.queue_runtime) |queue_runtime| depth += queue_runtime.rxOwnerCommandDepth();
     depth += @constCast(&shard.app_tx_descriptor_mailbox).depth();
     if (@constCast(shard).protocolEngine()) |engine| depth += engine.tx.tx_ring.depth();
@@ -75,12 +75,6 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
         const shard_timeout = if (index == 0) timeout_ms else 0;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
 
-        if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
-            _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
-                std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
-                continue;
-            };
-        }
         total += shard.driveCompletions(&self.backend, shard_timeout) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {

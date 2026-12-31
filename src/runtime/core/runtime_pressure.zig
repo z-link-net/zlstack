@@ -87,10 +87,6 @@ pub fn pressureAwareCapability(self: *StackRuntime) PressureAwareCapability {
             result.runtime_contexts_ready = false;
             result.reason = .runtime_context_unready;
         }
-        if (shard.runtime_context.rxDepth() > @import("runtime_context.zig").RuntimeContext.RX_MAILBOX_CAPACITY) {
-            result.app_runtime_ios_ready = false;
-            result.reason = .app_runtime_io_unready;
-        }
     }
     return result;
 }

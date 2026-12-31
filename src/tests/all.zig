@@ -29,7 +29,6 @@ comptime {
     _ = @import("core_scheduler_test.zig");
     _ = @import("fd_table_test.zig");
     _ = @import("dpdk_test.zig");
-    _ = @import("runtime_rx_handoff_test.zig");
     _ = @import("rx_production_path_test.zig");
     _ = @import("../io/buffer_lease.zig");
     _ = @import("../io/lease_state.zig");

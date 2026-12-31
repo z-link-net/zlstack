@@ -76,7 +76,7 @@
 | `ZLSTACK_IPC_PATH` | `/var/run/zlstack.sock` | 控制面路径 |
 | `ZLSTACK_DIAG_PATH` | `/tmp/zlstack.diag` | 诊断输出 |
 | `ZLSTACK_ENABLE_AF_XDP` | — | `0` 时禁用 AF_XDP（TAP 联调用） |
-| `ZLSTACK_RX_SPSC` / `ZLSTACK_RX_SPSC_CAPACITY` | — | RX SPSC 开关/容量 |
+| `ZLSTACK_RX_SPSC_CAPACITY` | — | 每条 AppShard RX SPSC lane 的容量 |
 | `ZLSTACK_FLOW_TABLE_CAPACITY` | — | flow 表容量 |
 | `ZLSTACK_APP_TX_MAILBOX_CAPACITY` / `ZLSTACK_LENT_TX_MAILBOX_CAPACITY` | — | 邮箱容量 |
 | `ZLSTACK_DAEMON` | daemon 自带置 `1` | 标识守护进程模式 |

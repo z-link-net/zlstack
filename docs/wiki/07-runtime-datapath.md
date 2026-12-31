@@ -60,7 +60,7 @@ backend RX 批 → ingress_router/parser（[datapath/](../../src/runtime/datapat
 |------|------|
 | `rx_spsc_lane.zig` | per-source 无锁 RX lane |
 | `rx_envelope.zig` / `tx_envelope.zig` | RX/TX 描述符封装 |
-| `tx_mailbox.zig` / `owner_mailbox.zig` / `runtime_rx_mailbox.zig` | 跨线程邮箱（owner↔app） |
+| `tx_mailbox.zig` / `owner_mailbox.zig` | 跨线程邮箱（owner↔app） |
 | `buffer_lease.zig` / `lease_state.zig` / `lend_arbiter.zig` | 缓冲区租约与借出仲裁 |
 | `typed_tx_descriptor.zig` | typed TX 描述符 |
 | `detached_tx_ledger.zig` / `detached_tx_record.zig` | 分离式 TX 台账（守恒核心） |

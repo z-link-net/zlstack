@@ -13,7 +13,6 @@ const queue_runtime_mod = @import("../app/app_io_lane.zig");
 const tx_envelope = @import("../../io/tx_envelope.zig");
 const owner_mailbox = @import("../../io/owner_mailbox.zig");
 const rx_envelope = @import("../../io/rx_envelope.zig");
-const runtime_rx_mailbox = @import("../../io/runtime_rx_mailbox.zig");
 const rx_owner_command = @import("../datapath/rx_owner_command.zig");
 const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const object_identity = @import("object_identity.zig");
@@ -44,9 +43,6 @@ pub const ExecHot = struct {
     /// tx_lane 有待处理 TxEnvelope（生产者 submitTxChecked 置位，
     /// 属主 drain 消费型 swap 取走）。与 execution_state 同行避免每轮读 mailbox 深度。
     tx_lane_pending: std.atomic.Value(bool) = .init(false),
-    /// rx_mailbox 有待处理 RxEnvelope（生产者 submitRx/submitRxValidated 置位，
-    /// 属主 drain 消费型取走）。避免每轮读 rx mailbox 头尾。
-    rx_mailbox_pending: std.atomic.Value(bool) = .init(false),
     /// rx_owner_commands 有待处理的源 owner 终止动作（AppIoLane 生产者
     /// enqueueRxOwnerCommand(s) 置位，属主 driveEngine 消费型取走）。
     /// 与 execution_state 同行，避免 driveEngine 每轮读 mailbox static_head/tail。
@@ -67,11 +63,6 @@ comptime {
 }
 
 pub const RuntimeContext = struct {
-    // 保持类型化 RX 准入有界。更大的突发必须仍以
-    // 邮箱背压的形式可见，并走源 owner 回滚路径。
-    pub const RX_MAILBOX_CAPACITY: usize = 2048;
-    pub const RX_DISCARD_RESIDUAL_CAPACITY: usize = 256;
-
     /// Engine 执行由显式 owner 身份串行化。该模式
     /// 描述绑定所选择的执行通道；它不是所有权
     /// 证明，且绝不能从物理分片或队列号推导。
@@ -141,12 +132,6 @@ pub const RuntimeContext = struct {
         QueueFull,
     };
 
-    /// 邮箱消费者令牌为零表示没有 worker 拥有出队
-    /// 侧。生产者从不需要该令牌；只有 pop/discard 可以使用它。
-    pub const RX_NO_CONSUMER: u64 = 0;
-    const RX_CONSUMER_ID_BITS: u6 = 17;
-    const RX_CONSUMER_ID_MASK: u64 = (1 << RX_CONSUMER_ID_BITS) - 1;
-
     pub const CongestionControlState = union(enum) {
         newreno: zlink.cc_newreno.NewReno,
         bbr: zlink.bbr.Bbr,
@@ -181,28 +166,6 @@ pub const RuntimeContext = struct {
     flow_ctrl: flow_ctrl_mod.FlowCtrlSampler = .{},
     ingress_lane: ?*queue_runtime_mod.AppIoLane.Lane = null,
     tx_lane: ?*owner_mailbox.OwnerMailbox(tx_envelope.TxEnvelope) = null,
-    rx_mailbox: runtime_rx_mailbox.RuntimeRxMailbox = undefined,
-    /// 遗留丢弃适配器遇到的信封会保留到其源 owner 能执行
-    /// 终止动作为止。携带 PacketBuf 的
-    /// 信封绝不能被清理流程静默丢弃。
-    rx_discard_residuals: []rx_envelope.RxEnvelope = &.{},
-    rx_discard_residual_head: usize = 0,
-    rx_discard_residual_tail: usize = 0,
-    rx_discard_residual_count: usize = 0,
-    rx_discard_residual_overflow: usize = 0,
-    /// 权威的出队能力是打包令牌，而不是调用方可复用的逻辑 id。
-    /// 新声明总是获得新代次，
-    /// 因此先前 owner 的延迟操作不会影响
-    /// 替代消费者。
-    rx_consumer_id: std.atomic.Value(u64) = .init(RX_NO_CONSUMER),
-    rx_consumer_generation: std.atomic.Value(u64) = .init(0),
-    /// 生产者在校验与入队期间持有引用。清理流程
-    /// 先关闭准入，再等待这些引用后开始排空。
-    rx_producers_open: std.atomic.Value(bool) = .init(true),
-    rx_producer_refs: std.atomic.Value(u32) = .init(0),
-    // RX 消费令牌组（IO worker 写、App worker 读）独占缓存行，
-    // 避免与 execution 令牌组（QueueOwner 写、并发读）在共享行上 ping-pong。
-    rx_handoff_pad: CacheLinePad = .{},
     /// 由当前绑定选择的稳定 Engine 执行 owner。owner 为零
     /// 表示尚未发布执行通道。深度
     /// 计数器允许直接 RX 嵌套在所属 QueueOwner 循环内，
@@ -525,42 +488,16 @@ pub const RuntimeContext = struct {
         };
         result.sessions = try session_mod.SessionTable.init(allocator);
         errdefer result.sessions.deinit();
-        result.rx_mailbox = try runtime_rx_mailbox.RuntimeRxMailbox.init(allocator, RX_MAILBOX_CAPACITY);
-        errdefer result.rx_mailbox.deinit(allocator);
-        result.rx_discard_residuals = try allocator.alloc(rx_envelope.RxEnvelope, RX_MAILBOX_CAPACITY);
         return result;
     }
 
     pub fn deinit(self: *RuntimeContext) void {
-        self.stopRxProducers();
-        // 若没有 worker 拥有出队侧，应在销毁邮箱之前建立清理声明。
-        // 这样会把携带 PacketBuf 的信封保留在
-        // 残余队列中，而不是在其下方释放队列存储。
-        // 活跃消费者必须完成自己的停止/排空屏障。
-        if (self.rx_mailbox.len() != 0 and self.rx_consumer_id.load(.acquire) == RX_NO_CONSUMER) {
-            if (self.claimRxConsumer(RX_CONSUMER_ID_MASK)) |token| {
-                _ = self.discardRxMailbox(token) catch |err| {
-                    log.warnRateLimited(&teardown_warn_limiter, "RuntimeContext RX teardown drain failed handle={} err={}", .{ self.app_handle.slot, err });
-                };
-                self.releaseRxConsumer(token) catch |err| {
-                    log.warnRateLimited(&teardown_warn_limiter, "RuntimeContext RX teardown releaseRxConsumer failed handle={} err={}", .{ self.app_handle.slot, err });
-                };
-            } else |_| {}
-        }
         if (self.engine) |engine| {
             engine.deinit();
             self.allocator.destroy(engine);
             self.engine = null;
         }
         self.sessions.deinit();
-        if (self.rx_mailbox.len() != 0 or self.rx_discard_residual_count != 0) {
-            std.log.warn("RuntimeContext RX teardown residuals handle={} mailbox={} retained={}", .{ self.app_handle.slot, self.rx_mailbox.len(), self.rx_discard_residual_count });
-        }
-        self.rx_mailbox.deinit(self.allocator);
-        if (self.rx_discard_residuals.len > 0) {
-            self.allocator.free(self.rx_discard_residuals);
-            self.rx_discard_residuals = &.{};
-        }
         self.* = undefined;
     }
 
@@ -584,7 +521,6 @@ pub const RuntimeContext = struct {
         // 其 owner 可以重试恢复或执行正常清理。
         const replacement_sessions = try session_mod.SessionTable.init(self.allocator);
 
-        self.stopRxProducers();
         self.execution_mode.store(@intFromEnum(ExecutionMode.draining), .release);
         self.execution_owner.store(0, .release);
         const ingress_lane = self.ingress_lane;
@@ -596,8 +532,6 @@ pub const RuntimeContext = struct {
         self.sessions.deinit();
         self.sessions = replacement_sessions;
         self.engine = null;
-        self.rx_producers_open.store(true, .release);
-        self.rx_producer_refs.store(0, .release);
         self.ingress_lane = ingress_lane;
         self.tx_lane = tx_lane;
         self.app_handle.generation +%= 1;
@@ -606,130 +540,6 @@ pub const RuntimeContext = struct {
             @intCast(self.app_handle.generation)
         else
             0;
-    }
-
-    /// 声明该 Runtime RX 邮箱的出队侧。逻辑 id
-    /// 标识角色，而返回的打包令牌标识本次
-    /// 特定声明。在另一个令牌活跃期间的任何声明都会被拒绝，
-    /// 包括第二个携带相同逻辑角色 id 的调用方。
-    pub fn claimRxConsumer(self: *RuntimeContext, consumer_id: u64) !u64 {
-        if (consumer_id == RX_NO_CONSUMER or consumer_id > RX_CONSUMER_ID_MASK)
-            return error.InvalidRxConsumer;
-        while (true) {
-            const current = self.rx_consumer_id.load(.acquire);
-            if (current != RX_NO_CONSUMER) return error.RxMailboxConsumerBusy;
-            var generation = self.rx_consumer_generation.fetchAdd(1, .acq_rel) +% 1;
-            if (generation == 0) {
-                generation = self.rx_consumer_generation.fetchAdd(1, .acq_rel) +% 1;
-                if (generation == 0) return error.RxConsumerGenerationExhausted;
-            }
-            const token = packRxConsumerToken(consumer_id, generation);
-            if (self.rx_consumer_id.cmpxchgWeak(
-                RX_NO_CONSUMER,
-                token,
-                .acq_rel,
-                .acquire,
-            ) == null) return token;
-        }
-    }
-
-    /// 释放出队令牌。释放未声明的邮箱、陈旧
-    /// 令牌或其他 worker 的令牌都属于所有权错误。
-    pub fn releaseRxConsumer(self: *RuntimeContext, consumer_token: u64) !void {
-        if (consumer_token == RX_NO_CONSUMER) return error.InvalidRxConsumer;
-        if (self.rx_consumer_id.cmpxchgStrong(
-            consumer_token,
-            RX_NO_CONSUMER,
-            .release,
-            .acquire,
-        ) != null) return error.RxMailboxConsumerNotOwner;
-    }
-
-    fn validateRxConsumer(self: *const RuntimeContext, consumer_token: u64) !void {
-        if (consumer_token == RX_NO_CONSUMER or
-            self.rx_consumer_id.load(.acquire) != consumer_token)
-        {
-            return error.RxMailboxConsumerNotOwner;
-        }
-    }
-
-    fn packRxConsumerToken(consumer_id: u64, generation: u64) u64 {
-        return (generation << RX_CONSUMER_ID_BITS) | consumer_id;
-    }
-
-    /// 停止新的类型化 RX 生产者，并等待正在校验或入队的生产者完成。
-    /// 调用方必须在排空邮箱之前建立外部 worker 停止
-    /// 屏障。
-    pub fn stopRxProducers(self: *RuntimeContext) void {
-        self.rx_producers_open.store(false, .release);
-        while (self.rx_producer_refs.load(.acquire) != 0) {
-            _ = std.os.linux.nanosleep(&.{ .sec = 0, .nsec = std.time.ns_per_ms }, null);
-        }
-    }
-
-    fn enterRxProducer(self: *RuntimeContext) !void {
-        if (!self.rx_producers_open.load(.acquire)) return error.RxMailboxClosed;
-        _ = self.rx_producer_refs.fetchAdd(1, .acq_rel);
-        if (!self.rx_producers_open.load(.acquire)) {
-            _ = self.rx_producer_refs.fetchSub(1, .release);
-            return error.RxMailboxClosed;
-        }
-    }
-
-    fn leaveRxProducer(self: *RuntimeContext) void {
-        _ = self.rx_producer_refs.fetchSub(1, .release);
-    }
-
-    /// 仅通过 claimRxConsumer() 返回的声明令牌进行弹出。
-    pub fn popRxOwned(self: *RuntimeContext, consumer_token: u64) !?rx_envelope.RxEnvelope {
-        try self.validateRxConsumer(consumer_token);
-        return self.rx_mailbox.pop();
-    }
-
-    /// 仅当调用方拥有邮箱时，恢复/清理才可丢弃兼容信封。
-    /// 携带报文的信封会保留在一个独立的残余队列中
-    /// 供 owner 尝试回收；该方法绝不会
-    /// 把它们当作已回收来处理。
-    pub fn discardRxMailbox(self: *RuntimeContext, consumer_token: u64) !usize {
-        try self.validateRxConsumer(consumer_token);
-        if (self.rx_mailbox.len() > self.rx_discard_residuals.len - self.rx_discard_residual_count)
-            return error.RxMailboxResidualFull;
-        var discarded: usize = 0;
-        while (try self.popRxOwned(consumer_token)) |envelope| {
-            if (envelope.packet != null) {
-                self.rx_discard_residuals[self.rx_discard_residual_tail] = envelope;
-                self.rx_discard_residual_tail = (self.rx_discard_residual_tail + 1) % self.rx_discard_residuals.len;
-                self.rx_discard_residual_count += 1;
-            } else {
-                discarded += 1;
-            }
-        }
-        return discarded;
-    }
-
-    pub fn popRxDiscardResidual(self: *RuntimeContext) ?rx_envelope.RxEnvelope {
-        if (self.rx_discard_residual_count == 0) return null;
-        const envelope = self.rx_discard_residuals[self.rx_discard_residual_head];
-        self.rx_discard_residual_head = (self.rx_discard_residual_head + 1) % self.rx_discard_residuals.len;
-        self.rx_discard_residual_count -= 1;
-        return envelope;
-    }
-
-    pub fn peekRxDiscardResidual(self: *const RuntimeContext) ?rx_envelope.RxEnvelope {
-        if (self.rx_discard_residual_count == 0) return null;
-        return self.rx_discard_residuals[self.rx_discard_residual_head];
-    }
-
-    pub fn rxDiscardResidualCount(self: *const RuntimeContext) usize {
-        return self.rx_discard_residual_count;
-    }
-
-    pub fn rxConsumerId(self: *const RuntimeContext) u64 {
-        return self.rx_consumer_id.load(.acquire);
-    }
-
-    pub fn queueRxConsumerId(worker_id: u16) u64 {
-        return @as(u64, worker_id) + 1;
     }
 
     pub fn setEngine(self: *RuntimeContext, engine: *zlink.Engine) void {
@@ -760,23 +570,6 @@ pub const RuntimeContext = struct {
     pub fn validateRxEnvelope(self: *const RuntimeContext, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.identity().validate(.app_runtime, self.app_handle.slot, self.app_handle.generation);
         try envelope.validateTypedBoundary(envelope.source_queue_id, self.app_handle, null);
-    }
-
-    /// 面向新类型化调用方的带校验入口 API。`submitRx` 仍是
-    /// 兼容布尔 API，因为现有生产者在迁移测试期间会刻意
-    /// 入队空 PacketBuf。
-    pub fn submitRxValidated(
-        self: *RuntimeContext,
-        source_runtime: *const queue_runtime_mod.AppIoLane,
-        envelope: *const rx_envelope.RxEnvelope,
-    ) !void {
-        try self.enterRxProducer();
-        defer self.leaveRxProducer();
-        // 由源运行时（而非 envelope.ledger_owner_cookie）解析
-        // 存活的 AppRuntimeIo 账本槽位及其绑定的 completion 令牌。
-        source_runtime.validateRxHandoff(envelope, self.app_handle) catch return error.InvalidLease;
-        self.rx_mailbox.tryPush(envelope) catch return error.MailboxFull;
-        self.exec_hot.rx_mailbox_pending.store(true, .release);
     }
 
     /// 在校验目标 RuntimeRx 身份之后，排队一个源 owner 终止动作。
@@ -924,28 +717,6 @@ pub const RuntimeContext = struct {
         return lane.popBatch(consumer_owner_id, out);
     }
 
-    pub fn bindRxMailbox(self: *RuntimeContext, mailbox: *runtime_rx_mailbox.RuntimeRxMailbox) void {
-        // 上下文拥有默认邮箱；保留该钩子供需要绑定
-        // 外部管理通道的适配器使用。
-        _ = self;
-        _ = mailbox;
-    }
-
-    pub fn rxDepth(self: *RuntimeContext) usize {
-        return self.rx_mailbox.len();
-    }
-
-    /// 消费型门控（load-first）：取走 rx_mailbox 待处理标志；
-    /// 排空 budget 截断或出错时调用方须 markRxMailboxWork 恢复。
-    pub fn takeRxMailboxWork(self: *RuntimeContext) bool {
-        if (!self.exec_hot.rx_mailbox_pending.load(.acquire)) return false;
-        return self.exec_hot.rx_mailbox_pending.swap(false, .acq_rel);
-    }
-
-    pub fn markRxMailboxWork(self: *RuntimeContext) void {
-        self.exec_hot.rx_mailbox_pending.store(true, .release);
-    }
-
     /// 消费型门控（load-first）：取走 rx_owner_commands 待处理标志；
     /// drain 出错/中断时调用方须 markRxOwnerCommandWork 恢复。
     pub fn takeRxOwnerCommandWork(self: *RuntimeContext) bool {
@@ -971,13 +742,7 @@ pub const RuntimeContext = struct {
         self.exec_hot.pending_tx_retry.store(true, .release);
     }
 
-    pub fn submitRx(self: *RuntimeContext, envelope: *const rx_envelope.RxEnvelope) bool {
-        self.enterRxProducer() catch return false;
-        defer self.leaveRxProducer();
-        self.rx_mailbox.tryPush(envelope) catch return false;
-        self.exec_hot.rx_mailbox_pending.store(true, .release);
-        return true;
-    }
+
 };
 
 test "runtime_context: runtime context preserves full AppRuntimeHandle identity" {
@@ -1137,20 +902,6 @@ test "runtime_context: nested execution fast path preserves cross-thread busy an
     try std.testing.expectEqual(@as(u32, 0), first.executionDepth());
 }
 
-test "runtime_context: runtime context recovery resets engine while preserving lanes" {
-    var context = try RuntimeContext.init(std.testing.allocator, 6);
-    defer context.deinit();
-    var ingress: queue_runtime_mod.AppIoLane.Lane = .{};
-    context.bindIngressLane(&ingress);
-    const mailbox_slots = context.rx_mailbox.slots.ptr;
-    const generation = context.generation;
-    try context.recover();
-    try std.testing.expect(context.protocolEngine() == null);
-    try std.testing.expect(context.descriptorLane() == &ingress);
-    try std.testing.expectEqual(mailbox_slots, context.rx_mailbox.slots.ptr);
-    try std.testing.expect(context.generation != generation);
-}
-
 test "runtime_context: runtime context recovery preserves state when replacement allocation fails" {
     var context = try RuntimeContext.init(std.testing.allocator, 7);
     defer context.deinit();
@@ -1162,108 +913,6 @@ test "runtime_context: runtime context recovery preserves state when replacement
     context.allocator = std.testing.allocator;
     try std.testing.expectEqual(old_conns, context.sessions.conns.ptr);
     try std.testing.expectEqual(old_generation, context.generation);
-}
-
-test "runtime_context: runtime context recovery discards queued RX envelopes" {
-    var context = try RuntimeContext.init(std.testing.allocator, 8);
-    defer context.deinit();
-    const consumer_id = 801;
-    const envelope: rx_envelope.RxEnvelope = .{
-        .descriptor = .{
-            .queue_id = 1,
-            .buffer_id = 2,
-            .offset = 0,
-            .length = 8,
-            .flow_hash = 3,
-            .timestamp_ns = 4,
-        },
-        .packet = null,
-        .source_queue_id = 1,
-        .target_runtime_id = 8,
-        .target_generation = context.generation,
-    };
-    const consumer_token = try context.claimRxConsumer(consumer_id);
-    try std.testing.expect(context.submitRx(&envelope));
-    try std.testing.expectEqual(@as(usize, 1), try context.discardRxMailbox(consumer_token));
-    try std.testing.expectEqual(@as(usize, 0), context.rxDepth());
-    try std.testing.expectEqual(@as(usize, 0), try context.discardRxMailbox(consumer_token));
-    try context.releaseRxConsumer(consumer_token);
-}
-
-test "runtime_context: runtime context rejects compatibility RX envelopes on validated submission" {
-    var source: queue_runtime_mod.AppIoLane = undefined;
-    try source.initInPlace(3, 33);
-    var context = try RuntimeContext.init(std.testing.allocator, 7);
-    defer context.deinit();
-    const compatibility = rx_envelope.RxEnvelope{
-        .descriptor = .{ .queue_id = 3, .buffer_id = 9, .offset = 0, .length = 8, .flow_hash = 0, .timestamp_ns = 0 },
-        .packet = null,
-        .source_queue_id = 3,
-        .target_runtime_id = 7,
-        .target_generation = context.generation,
-    };
-    try std.testing.expectError(error.InvalidLease, context.submitRxValidated(&source, &compatibility));
-    try std.testing.expectEqual(@as(usize, 0), context.rxDepth());
-}
-
-test "runtime_context: runtime context submits and pops RX mailbox envelopes" {
-    var context = try RuntimeContext.init(std.testing.allocator, 7);
-    defer context.deinit();
-    const consumer_id = 702;
-    const envelope: rx_envelope.RxEnvelope = .{
-        .descriptor = .{
-            .queue_id = 11,
-            .buffer_id = 12,
-            .offset = 0,
-            .length = 16,
-            .flow_hash = 13,
-            .timestamp_ns = 14,
-        },
-        .packet = null,
-        .source_queue_id = 11,
-        .target_runtime_id = 7,
-        .target_generation = context.generation,
-    };
-
-    const consumer_token = try context.claimRxConsumer(consumer_id);
-    try std.testing.expect(context.submitRx(&envelope));
-    try std.testing.expectEqual(@as(usize, 1), context.rxDepth());
-    const popped = (try context.popRxOwned(consumer_token)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u32, 11), popped.descriptor.queue_id);
-    try std.testing.expectEqual(@as(usize, 0), context.rxDepth());
-    try std.testing.expect((try context.popRxOwned(consumer_token)) == null);
-    try context.releaseRxConsumer(consumer_token);
-}
-
-test "runtime_context: runtime RX mailbox has one consumer owner" {
-    var context = try RuntimeContext.init(std.testing.allocator, 91);
-    defer context.deinit();
-
-    const first_token = try context.claimRxConsumer(7001);
-    try std.testing.expectError(error.RxMailboxConsumerBusy, context.claimRxConsumer(7001));
-    try std.testing.expectError(error.RxMailboxConsumerBusy, context.claimRxConsumer(7002));
-    try std.testing.expectError(error.RxMailboxConsumerNotOwner, context.popRxOwned(7002));
-    try context.releaseRxConsumer(first_token);
-    try std.testing.expectError(error.RxMailboxConsumerNotOwner, context.releaseRxConsumer(first_token));
-    const second_token = try context.claimRxConsumer(7002);
-    try std.testing.expect(second_token != first_token);
-    try context.releaseRxConsumer(second_token);
-
-    const stale_token = try context.claimRxConsumer(7003);
-    try context.releaseRxConsumer(stale_token);
-    const replacement_token = try context.claimRxConsumer(7003);
-    try std.testing.expect(replacement_token != stale_token);
-    try std.testing.expectError(error.RxMailboxConsumerNotOwner, context.popRxOwned(stale_token));
-    try std.testing.expectError(error.RxMailboxConsumerNotOwner, context.releaseRxConsumer(stale_token));
-    try context.releaseRxConsumer(replacement_token);
-    context.stopRxProducers();
-    try std.testing.expect(!context.submitRx(&.{
-        .descriptor = .{ .queue_id = 1, .buffer_id = 2, .offset = 0, .length = 1, .flow_hash = 0, .timestamp_ns = 0 },
-        .packet = null,
-        .source_queue_id = 1,
-        .target_runtime_id = 91,
-        .target_generation = context.generation,
-    }));
 }
 
 test "runtime_context: runtime context advance verifies execution owner for worker zero" {

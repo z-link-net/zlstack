@@ -10,7 +10,6 @@ const app_runtime_mod = @import("../runtime/app/app_runtime.zig");
 const app_handle = @import("../runtime/app/app_handle.zig");
 const queue_runtime_mod = @import("../runtime/app/app_io_lane.zig");
 const ingress_router = @import("../runtime/datapath/ingress_router.zig");
-const runtime_context = @import("../runtime/core/runtime_context.zig");
 const execution_paths = @import("../observability/execution_path_counters.zig");
 const rx_owner_command = @import("../runtime/datapath/rx_owner_command.zig");
 const zlink = @import("zlink");
@@ -268,7 +267,7 @@ const LiveFixture = struct {
         port: u16,
         typed_rx_zero_copy: bool,
     ) !LiveFixture {
-        return initWithRxOptions(allocator, app_id, runtime_slot, port, typed_rx_zero_copy, false);
+        return initWithRxOptions(allocator, app_id, runtime_slot, port, typed_rx_zero_copy);
     }
 
     fn initWithRxOptions(
@@ -277,11 +276,9 @@ const LiveFixture = struct {
         runtime_slot: u16,
         port: u16,
         typed_rx_zero_copy: bool,
-        rx_spsc: bool,
     ) !LiveFixture {
         var cfg = config_mod.global;
         cfg.backend = .tap;
-        cfg.rx_spsc = rx_spsc;
         cfg.typed_rx_zero_copy = typed_rx_zero_copy;
         const shard = try allocator.create(worker_mod.AppRuntimeWorker);
         _ = shard.init(allocator, 7, 7, &cfg) catch |err| {
@@ -403,7 +400,7 @@ test "rx_production_path: P3 production RX scratch recvBatch uses QueueOwner sid
     // 生产临时分配路径，而不是其他活动夹具使用的
     // PacketBuf 注入 seam。
     _ = try fixture.shard.driveAt(scratchBackend(), 90);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.physical_rx_refs.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.pending_physical_rx.len());
@@ -443,7 +440,7 @@ test "rx_production_path: P7 typed-RX zero-copy adoption hands the physical buff
     live_rx = .{};
 
     _ = try fixture.shard.driveAt(scratchBackend(), 70);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.physical_rx_refs.load(.acquire));
 
@@ -512,7 +509,7 @@ test "rx_production_path: P7 typed-RX recvBatchPkt restores the direct backend c
     queueLivePacket(&packet);
 
     _ = try fixture.shard.driveAt(liveBackend(), 74);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.physical_rx_refs.load(.acquire));
 
@@ -557,7 +554,7 @@ test "rx_production_path: P3 production RX typed App packet stays out of source 
     try std.testing.expectEqual(@as(u64, 0), path_pc.unaccounted_release);
 
     try std.testing.expectEqual(@as(u64, 0), fixture.shard.shard_stage_stats.zlink_ingest_calls);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.ingress.depth());
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
@@ -565,46 +562,65 @@ test "rx_production_path: P3 production RX typed App packet stays out of source 
 
     try std.testing.expectEqual(@as(usize, 1), try fixture.app_ctx.stack_runtime.drainTypedRx(101, 1));
     _ = try fixture.shard.driveAt(liveBackend(), 102);
-    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
     live_rx = .{};
 }
 
 test "rx_production_path: shard-direct RX defers colocated ingress and returns the physical lease" {
-    for ([_]bool{ false, true }) |rx_spsc| {
-        const port: u16 = 18106;
-        var fixture = try LiveFixture.initWithRxOptions(std.testing.allocator, 996, 0x8016, port, false, rx_spsc);
-        defer fixture.deinit();
-        const source = fixture.shard.queue_runtime.?;
-        try source.bindBackendQueueWithAffinity(fixture.shard.queue_id, fixture.shard.worker_id, .{
-            .owner_cpu = 2,
-            .runtime_cpu = 2,
-            .co_located = true,
-        });
-        try std.testing.expect(source.bindingSnapshot().?.affinity.direct());
+const port: u16 = 18106;
+var fixture = try LiveFixture.initWithRxOptions(std.testing.allocator, 996, 0x8016, port, false);
+    defer fixture.deinit();
+    const source = fixture.shard.queue_runtime.?;
+    try source.bindBackendQueueWithAffinity(fixture.shard.queue_id, fixture.shard.worker_id, .{
+        .owner_cpu = 2,
+        .runtime_cpu = 2,
+        .co_located = true,
+    });
+    try std.testing.expect(source.bindingSnapshot().?.affinity.direct());
+    fixture.app_ctx.activateShardDirect();
+    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
+    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, port);
+    live_rx = .{ .engine = engine };
+    defer live_rx = .{};
+    queueLivePacket(packet);
+
+    _ = try fixture.shard.driveAt(liveBackend(), 100);
+    const runtime = fixture.app_ctx.stack_runtime;
+    try std.testing.expectEqual(@as(usize, 1), runtime.lanes.rxSpscReadyDepthForShard(0));
+    try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
+    try std.testing.expectEqual(@as(usize, 0), live_rx.freed);
+    try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
+
+    try std.testing.expectEqual(@as(usize, 1), try runtime.shardDrainTypedRx(0, 101, 1));
+    _ = try fixture.shard.driveAt(liveBackend(), 102);
+    try std.testing.expectEqual(@as(usize, 0), runtime.shardRxBacklog(0));
+    try std.testing.expectEqual(@as(usize, 0), runtime.lanes.rxSpscReadyDepthForShard(0));
+    try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
+    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
+}
+
+
+test "rx_production_path: pull-only shard-direct RX publishes without worker wake" {
+    var fixture = try LiveFixture.initWithRxOptions(std.testing.allocator, 997, 0x8017, 18107, false);
+    defer fixture.deinit();
         fixture.app_ctx.activateShardDirect();
-        const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-        const packet = try makeTcpPacket(engine, fixture.shard.queue_id, port);
-        live_rx = .{ .engine = engine };
-        defer live_rx = .{};
-        queueLivePacket(packet);
+    const source = fixture.shard.queue_runtime.?;
+    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
+    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, 18107);
+    live_rx = .{ .engine = engine };
+    defer live_rx = .{};
+    queueLivePacket(packet);
 
-        _ = try fixture.shard.driveAt(liveBackend(), 100);
-        const runtime = fixture.app_ctx.stack_runtime;
-        const depth = if (rx_spsc) runtime.lanes.rxSpscReadyDepthForShard(0) else runtime.protocol.context.rxDepth();
-        try std.testing.expectEqual(@as(usize, 1), depth);
-        try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
-        try std.testing.expectEqual(@as(usize, 0), live_rx.freed);
-        try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
-
-        try std.testing.expectEqual(@as(usize, 1), try runtime.shardDrainTypedRx(0, 101, 1));
-        _ = try fixture.shard.driveAt(liveBackend(), 102);
-        try std.testing.expectEqual(@as(usize, 0), runtime.protocol.context.rxDepth());
-        try std.testing.expectEqual(@as(usize, 0), runtime.lanes.rxSpscReadyDepthForShard(0));
-        try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
-        try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    }
+    _ = try fixture.shard.driveAt(liveBackend(), 100);
+    try std.testing.expectEqual(@as(u64, 1), fixture.app_ctx.worker_pull_wake_suppressed.load(.monotonic));
+    try std.testing.expect(fixture.app_ctx.stack_runtime.shardHasTypedRxPending(0));
+    try std.testing.expectEqual(@as(usize, 1), try fixture.app_ctx.stack_runtime.shardDrainTypedRx(0, 101, 1));
+    _ = try fixture.shard.driveAt(liveBackend(), 102);
+    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
+    try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
+    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
 }
 
 test "rx_production_path: P3 production RX mixed local typed and rejected items ingest once" {
@@ -631,7 +647,7 @@ test "rx_production_path: P3 production RX mixed local typed and rejected items 
     _ = try fixture.shard.driveAt(liveBackend(), 200);
 
     try std.testing.expectEqual(@as(u64, 1), fixture.shard.shard_stage_stats.zlink_ingest_calls);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.ingress.depth());
     try std.testing.expectEqual(@as(usize, 2), live_rx.freed);
@@ -640,42 +656,6 @@ test "rx_production_path: P3 production RX mixed local typed and rejected items 
     _ = try fixture.shard.driveAt(liveBackend(), 202);
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 3), live_rx.freed);
-    live_rx = .{};
-}
-
-test "rx_production_path: P3 production RX typed mailbox full requeues without raw fallback" {
-    var fixture = try LiveFixture.init(std.testing.allocator, 972, 0x8002, 18082);
-    defer fixture.deinit();
-    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-    const mailbox_capacity = runtime_context.RuntimeContext.RX_MAILBOX_CAPACITY;
-    const count = mailbox_capacity + 1;
-    const packets = try std.testing.allocator.alloc(*zlink.buffer.PacketBuf, count);
-    defer std.testing.allocator.free(packets);
-    live_rx = .{ .engine = engine };
-    for (packets) |*packet| {
-        packet.* = try makeTcpPacket(engine, fixture.shard.queue_id, 18082);
-        queueLivePacket(packet.*);
-    }
-
-    const drive_iterations = ((count + 511) / 512) + 2;
-    for (0..drive_iterations) |_| _ = try fixture.shard.driveAt(liveBackend(), 300);
-
-    try std.testing.expectEqual(mailbox_capacity, fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
-    try std.testing.expectEqual(mailbox_capacity, fixture.shard.queue_runtime.?.pending_rx_count());
-    try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.ingress.depth());
-    try std.testing.expectEqual(@as(usize, 0), live_rx.freed);
-    try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
-
-    try std.testing.expectEqual(mailbox_capacity, try fixture.app_ctx.stack_runtime.drainTypedRx(301, mailbox_capacity));
-    const rx_owner_budget: usize = @max(1, fixture.shard.cfg_hot.rx_owner_command_budget);
-    const drain_cmd_iterations = ((mailbox_capacity + rx_owner_budget - 1) / rx_owner_budget) + 4;
-    for (0..drain_cmd_iterations) |_| _ = try fixture.shard.driveAt(liveBackend(), 302);
-    try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
-
-    const requeued = (try fixture.shard.queue_runtime.?.pop(fixture.shard.worker_id)) orelse return error.TestUnexpectedResult;
-    try fixture.shard.queue_runtime.?.releaseBuffer(fixture.shard.worker_id, requeued.buffer_id);
-    liveFreePacket(@ptrCast(packets[mailbox_capacity]));
-    try std.testing.expectEqual(count, live_rx.freed);
     live_rx = .{};
 }
 
@@ -693,7 +673,7 @@ test "rx_production_path: P3 production RX ARP removal preserves following typed
 
     _ = try fixture.shard.driveAt(liveBackend(), 400);
 
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(expected_offset, tcp_packet.data_off);
     try std.testing.expectEqual(expected_length, tcp_packet.data_len);
@@ -705,90 +685,6 @@ test "rx_production_path: P3 production RX ARP removal preserves following typed
     live_rx = .{};
 }
 
-test "rx_production_path: P3 production RX nonzero COPY metadata reaches typed envelope" {
-    var fixture = try LiveFixture.init(std.testing.allocator, 974, 0x8004, 18084);
-    defer fixture.deinit();
-    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, 18084);
-    const expected_offset = packet.data_off;
-    const expected_length = packet.data_len;
-    live_rx = .{ .engine = engine };
-    queueLivePacket(packet);
-
-    _ = try fixture.shard.driveAt(liveBackend(), 500);
-    try fixture.app_ctx.stack_runtime.claimTypedRxConsumer();
-    const envelope = (try fixture.app_ctx.stack_runtime.protocol.context.popRxOwned(fixture.app_ctx.stack_runtime.rx_consumer_token)) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(fixture.shard.queue_id, envelope.descriptor.queue_id);
-    try std.testing.expectEqual(packet.lease_queue, envelope.descriptor.queue_id);
-    try std.testing.expectEqual(packet.owner_core, @as(u16, @intCast(fixture.shard.queue_id)));
-    try std.testing.expectEqual(packet.lease_generation, envelope.descriptor.generation);
-    try std.testing.expectEqual(packet.lease_id, envelope.descriptor.lease_id);
-    try std.testing.expectEqual(expected_offset, envelope.descriptor.offset);
-    try std.testing.expectEqual(expected_length, envelope.descriptor.length);
-    try std.testing.expectEqual(packet.data_off, envelope.packet.?.data_off);
-    try std.testing.expectEqual(packet.data_len, envelope.packet.?.data_len);
-    try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(.{ .abort_and_requeue = .{ .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope), .descriptor = envelope.descriptor } });
-    _ = try fixture.shard.driveAt(liveBackend(), 501);
-    try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.ingress.depth());
-    const requeued = (try fixture.shard.queue_runtime.?.pop(fixture.shard.worker_id)) orelse return error.TestUnexpectedResult;
-    try fixture.shard.queue_runtime.?.releaseBuffer(fixture.shard.worker_id, requeued.buffer_id);
-    liveFreePacket(@ptrCast(packet));
-    live_rx = .{};
-}
-
-test "rx_production_path: P3 typed RX owner-command full retains real packet residual" {
-    var fixture = try LiveFixture.init(std.testing.allocator, 975, 0x8005, 18085);
-    defer fixture.deinit();
-    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, 18085);
-    live_rx = .{ .engine = engine };
-    queueLivePacket(packet);
-    _ = try fixture.shard.driveAt(liveBackend(), 600);
-
-    const context = fixture.app_ctx.stack_runtime.protocol.context;
-    const token = try context.claimRxConsumer(9751);
-    const envelope = (try context.popRxOwned(token)) orelse return error.TestUnexpectedResult;
-    try context.releaseRxConsumer(token);
-
-    var stale = envelope;
-    stale.target_generation +%= 1;
-    const stale_command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&stale),
-        .descriptor = stale.descriptor,
-    } };
-    for (0..queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity) |_| {
-        try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(stale_command);
-    }
-    try context.submitRxValidated(fixture.shard.queue_runtime.?, &envelope);
-
-    try std.testing.expectEqual(@as(usize, 0), try fixture.app_ctx.stack_runtime.drainTypedRx(601, 1));
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.rxResidualCount());
-    try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
-    try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
-    try std.testing.expectEqual(@as(usize, 0), live_rx.freed);
-
-    var first_batch = true;
-    while (true) {
-        const queue_runtime = fixture.shard.queue_runtime.?;
-        if (queue_runtime.rxOwnerCommandDepth() == 0 and queue_runtime.pending_reclaims.load(.acquire) == 0) break;
-        const count = try queue_runtime.drainRxOwnerCommands(fixture.shard.worker_id, 64);
-        try std.testing.expect(count <= 64 and count > 0);
-        if (first_batch) {
-            try std.testing.expectEqual(@as(usize, 64), count);
-            try std.testing.expectEqual(@as(usize, 0), queue_runtime.pending_rx_count());
-            try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-        }
-        first_batch = false;
-    }
-    _ = try fixture.app_ctx.stack_runtime.drainTypedRx(602, 1);
-    _ = try fixture.shard.driveAt(liveBackend(), 603);
-    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.rxResidualCount());
-    try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
-    try std.testing.expect((try fixture.shard.queue_runtime.?.pop(fixture.shard.worker_id)) == null);
-    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    live_rx = .{};
-}
-
 test "rx_production_path: P3 typed failure never enters raw compatibility queue" {
     var fixture = try LiveFixture.init(std.testing.allocator, 976, 0x8006, 18086);
     defer fixture.deinit();
@@ -797,7 +693,7 @@ test "rx_production_path: P3 typed failure never enters raw compatibility queue"
     live_rx = .{ .engine = engine };
     queueLivePacket(packet);
     _ = try fixture.shard.driveAt(liveBackend(), 610);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
     try std.testing.expectEqual(@as(u64, 0), fixture.shard.shard_stage_stats.zlink_ingest_calls);
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
@@ -825,42 +721,11 @@ test "rx_production_path: P4 route authority rejects stale target without global
     _ = try fixture.shard.driveAt(liveBackend(), 660);
 
     try std.testing.expectEqual(@as(u64, 0), fixture.shard.shard_stage_stats.zlink_ingest_calls);
-    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 0), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expect(fixture.app_ctx.ingress_queue.pop() == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
     try std.testing.expectEqual(@as(usize, 0), fixture.router.flowCount());
     try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    live_rx = .{};
-}
-
-test "rx_production_path: P3 typed RX requeue-full reclaims source PacketBuf exactly once" {
-    var fixture = try LiveFixture.init(std.testing.allocator, 979, 0x8009, 18089);
-    defer fixture.deinit();
-    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, 18089);
-    live_rx = .{ .engine = engine };
-    queueLivePacket(packet);
-    _ = try fixture.shard.driveAt(liveBackend(), 640);
-
-    const context = fixture.app_ctx.stack_runtime.protocol.context;
-    const token = try context.claimRxConsumer(9791);
-    const envelope = (try context.popRxOwned(token)) orelse return error.TestUnexpectedResult;
-    try context.releaseRxConsumer(token);
-    const command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&envelope),
-        .descriptor = envelope.descriptor,
-    } };
-    const filler = @import("../dispatch/descriptor_dispatch.zig").PacketDescriptor{ .queue_id = fixture.shard.queue_id, .buffer_id = 0xdead, .offset = 0, .length = 1, .flow_hash = 0, .timestamp_ns = 0 };
-    for (0..queue_runtime_mod.AppIoLane.LaneCapacity) |_| try std.testing.expect(fixture.shard.queue_runtime.?.ingress.push(filler));
-    try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(command);
-
-    _ = try fixture.shard.driveAt(liveBackend(), 641);
-    try std.testing.expectEqual(@as(usize, 0), fixture.shard.queue_runtime.?.pending_rx_count());
-    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(command);
-    _ = try fixture.shard.driveAt(liveBackend(), 642);
-    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    while (try fixture.shard.queue_runtime.?.pop(fixture.shard.worker_id)) |_| {}
     live_rx = .{};
 }
 
@@ -872,7 +737,7 @@ test "rx_production_path: P3 AppRuntime teardown owner-reclaims queued typed Pac
     live_rx = .{ .engine = engine };
     queueLivePacket(packet);
     _ = try fixture.shard.driveAt(liveBackend(), 630);
-    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), fixture.app_ctx.stack_runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
 
     // shard 存储一个非拥有的 Router seam。在销毁
@@ -901,58 +766,6 @@ test "rx_production_path: P3 AppRuntime teardown owner-reclaims queued typed Pac
     try std.testing.expect(teardown_ready);
 }
 
-test "rx_production_path: P3 AppRuntimeWorker teardown drains stale RX owner commands after runtime teardown" {
-    var fixture = try LiveFixture.init(std.testing.allocator, 982, 0x800c, 18092);
-    defer fixture.deinit();
-    fixture.shard.cfg.worker_budget = 64;
-
-    const engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;
-    const packet = try makeTcpPacket(engine, fixture.shard.queue_id, 18092);
-    live_rx = .{ .engine = engine };
-    queueLivePacket(packet);
-    _ = try fixture.shard.driveAt(liveBackend(), 670);
-
-    const context = fixture.app_ctx.stack_runtime.protocol.context;
-    const token = try context.claimRxConsumer(9821);
-    const envelope = (try context.popRxOwned(token)) orelse return error.TestUnexpectedResult;
-    try context.releaseRxConsumer(token);
-
-    var stale = envelope;
-    stale.target_generation +%= 1;
-    const stale_command = @import("../runtime/datapath/rx_owner_command.zig").RxOwnerCommand{ .abort_and_requeue = .{
-        .ticket = rx_owner_command.RxHandoffTicket.fromEnvelope(&stale),
-        .descriptor = stale.descriptor,
-    } };
-    for (0..queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity) |_| {
-        try fixture.shard.queue_runtime.?.enqueueRxOwnerCommand(stale_command);
-    }
-    try context.submitRxValidated(fixture.shard.queue_runtime.?, &envelope);
-
-    // 当属主邮箱已满时，AppRuntime teardown 无法入队其回滚，
-    // 因此源账本保留给 QueueOwner 崩溃恢复。
-    fixture.detachRouter();
-    fixture.teardownAppContext();
-    try std.testing.expectEqual(@as(usize, 1), fixture.shard.queue_runtime.?.pending_rx_count());
-    try std.testing.expectEqual(queue_runtime_mod.AppIoLane.RxOwnerCommandCapacity, fixture.shard.queue_runtime.?.rxOwnerCommandDepth());
-
-    // Worker teardown 必须恢复源租约、消费陈旧值
-    // 命令，然后才能通过现有的 fail-closed 销毁守卫。
-    // 在调用 deinit 之前标记手动属主尝试，使延迟的
-    // 夹具清理无法重复一次已失败的 fail-closed teardown。
-    fixture.worker_teardown_attempted = true;
-    const worker_teardown_ok = fixture.shard.deinit();
-    try std.testing.expect(worker_teardown_ok);
-    if (worker_teardown_ok) {
-        fixture.allocator.destroy(fixture.shard);
-        fixture.worker_live = false;
-    }
-    // 保持此特殊测试的顺序：worker 在前，Router 在后。
-    // 夹具标志使延迟清理在断言失败时保持幂等。
-    fixture.teardownRouter();
-    try std.testing.expectEqual(@as(usize, 1), live_rx.freed);
-    live_rx = .{};
-}
-
 test "rx_production_path: RX batch compacts packet and descriptor together for every typed position" {
     for (0..3) |position| {
         try expectTypedItemAt(position);
@@ -971,7 +784,7 @@ const BatchCargoFailure = struct {
 };
 
 fn expectSpscBatchFailureConservation(owner_full: bool, exhaust_pool: bool) !void {
-    var fixture = try LiveFixture.initWithRxOptions(std.testing.allocator, 995, 0x8015, 18105, false, true);
+    var fixture = try LiveFixture.initWithRxOptions(std.testing.allocator, 995, 0x8015, 18105, false);
     defer fixture.deinit();
     const runtime = fixture.app_ctx.stack_runtime;
     const source_engine = fixture.shard.protocolEngine() orelse return error.TestUnexpectedResult;

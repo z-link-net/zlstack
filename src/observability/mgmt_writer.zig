@@ -321,7 +321,6 @@ pub fn writePipelineText(writer: anytype) void {
     writePipelineField(writer, "execution_duplicate_ingest", execution.duplicate_ingest);
     writePipelineField(writer, "execution_unaccounted_release", execution.unaccounted_release);
     writePipelineField(writer, "execution_tx_capability_degraded", execution.tx_capability_degraded);
-    writePipelineField(writer, "config_rx_spsc", if (config_access.get().rx_spsc) 1 else 0);
     writePipelineField(writer, "config_app_shard_protocol_owner", if (config_access.get().app_shard_protocol_owner) 1 else 0);
     writePipelineField(writer, "config_typed_tx_descriptor", if (config_access.get().typed_tx_descriptor) 1 else 0);
     const schedule = rt.queueScheduleAccounting();

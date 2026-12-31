@@ -1084,7 +1084,7 @@ test "shard_direct_consume: prepared lent slices reject truncated chunks and ove
     try std.testing.expect(geometry.slice(&app, &cfg, 0, std.math.maxInt(u32), 0, 1) == null);
 }
 
-test "shard_direct_consume: lanes validate descriptors, reclaim buffers and recover pending" {
+test "shard_direct_consume: pull-only TX lanes validate descriptors, reclaim buffers and recover pending" {
     const testing = std.testing;
     const config_access = @import("../../config_access.zig");
     const app_runtime_mod = @import("app_runtime.zig");

@@ -44,7 +44,6 @@ const object_identity = @import("object_identity.zig");
 const typed_tx_descriptor = @import("../../io/typed_tx_descriptor.zig");
 const ingress_router_mod = @import("../datapath/ingress_router.zig");
 const __shard_lookup = @import("shard_lookup.zig");
-const __rx_handoff = @import("../datapath/rx_handoff.zig");
 const __runtime_recovery = @import("runtime_recovery.zig");
 const __tx_aggregate = @import("../datapath/tx_aggregate.zig");
 const __debug_exports = @import("runtime_debug_exports.zig");
@@ -168,14 +167,6 @@ pub const pressureAwareCapability = __runtime_pressure.pressureAwareCapability;
 
 pub const runtimeForQueue = __shard_lookup.runtimeForQueue;
 
-pub const handoffRx = __rx_handoff.handoffRx;
-
-pub const handoffRxWithMetadata = __rx_handoff.handoffRxWithMetadata;
-
-pub const drainRuntimeRx = __rx_handoff.drainRuntimeRx;
-
-pub const recoverRuntimeRxMailbox = __rx_handoff.recoverRuntimeRxMailbox;
-
 pub const rebindQueue = __runtime_recovery.rebindQueue;
 
 pub const recoverRuntime = __runtime_recovery.recoverRuntime;
@@ -198,13 +189,6 @@ pub fn driveCompletions(self: *StackRuntime, timeout_ms: i32) !usize {
         .many_to_many => self.driveQueueLocal(timeout_ms),
         .adaptive => self.driveQueueLocal(timeout_ms),
     };
-}
-
-noinline fn handleRuntimeRxDrainFailure(shard: *worker_mod.AppRuntimeWorker, err: anyerror) usize {
-    const runtime_context = shard.runtime_context;
-    runtime_context.markRxMailboxWork();
-    std.log.err("runtime RX drain {} failed: {}", .{ runtime_context.runtime_id, err });
-    return 0;
 }
 
 noinline fn handleQueueLocalDriveFailure(
@@ -263,12 +247,6 @@ pub fn driveQueueLocalShard(self: *StackRuntime, worker_id: u16, timeout_ms: i32
         runtime_context.leaveExecution(shard.worker_id) catch |err| logLeaveExecutionFailure(shard, err);
     };
     if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-    // driveEngineInExecution 在同一执行权下按预算处理 RX owner 邮箱。
-    if (runtime_entry.queue_id != null and runtime_context.takeRxMailboxWork()) {
-        const rx_drained = self.drainRuntimeRx(@intCast(runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| return handleRuntimeRxDrainFailure(shard, err);
-        // budget 截断时保守重标，下一轮继续排空（循环到 pop 为空才小于 budget）。
-        if (rx_drained >= self.config.protocol_ingest_budget) runtime_context.markRxMailboxWork();
-    }
     const work = (if (execution_entered)
         shard.driveCompletionsInExecution(&self.backend, timeout_ms)
     else
@@ -347,7 +325,7 @@ pub inline fn runningRuntimeEntry(self: *StackRuntime, ctx: *runtime_context_mod
 fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
     // AppRuntime 在全局数组中预留非 IO 分片槽位，但这些
     // 槽位没有 AF_XDP Queue Owner，并由其 App worker 驱动。
-    // 遗留的一对一循环绝不能对它们调用 drainRuntimeRx。
+    // AppShard RX 由各自 worker 主动拉取 SPSC lane。IO 循环只驱动物理队列。
     const active_shards = if (self.config.backend == .af_xdp)
         @min(self.config.af_xdp_queue_count, @as(u32, @intCast(self.shards.len)))
     else
@@ -367,12 +345,6 @@ fn driveOneToOne(self: *StackRuntime, timeout_ms: i32) !usize {
     for (self.shards[0..active_shards]) |*shard| {
         const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse continue;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-        if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
-            _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
-                std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
-                continue;
-            };
-        }
         total += shard.driveCompletions(&self.backend, if (has_immediate_work) 0 else timeout_ms) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {

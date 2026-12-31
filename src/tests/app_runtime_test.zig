@@ -143,7 +143,6 @@ test "app_runtime: AppRuntime reuses one protocol runtime for multiple ports" {
 test "app_runtime: AppRuntime binds a AppRuntimeIo typed RX lane without taking physical ownership" {
     var cfg = config_mod.global;
     cfg.backend = .tap;
-    cfg.rx_spsc = false;
     const runtime = try AppRuntime.create(std.testing.allocator, 8, 0x8004, cfg);
     defer runtime.deinit();
 
@@ -188,11 +187,9 @@ test "app_runtime: AppRuntime binds a AppRuntimeIo typed RX lane without taking 
         88,
     );
     try runtime.submitRxEnvelope(&source, &envelope);
-    try std.testing.expectEqual(@as(usize, 1), runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 1), runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     try source.commitRxHandoff(510, &envelope);
-    try runtime.claimTypedRxConsumer();
-    _ = try runtime.protocol.context.popRxOwned(runtime.rx_consumer_token);
 }
 
 test "app_runtime: AppRuntime drains typed RX into an App-owned copy and commits source handoff" {
@@ -236,7 +233,7 @@ test "app_runtime: AppRuntime drains typed RX into an App-owned copy and commits
     const envelope = try source.detachRxLeaseWithMetadata(530, packet, runtime.runtime_id, @intCast(runtime.generation), 101, 102);
     try runtime.submitRxEnvelope(&source, &envelope);
     try std.testing.expectEqual(@as(usize, 1), try runtime.drainTypedRx(103, 1));
-    try std.testing.expectEqual(@as(usize, 0), runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 0), runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     _ = try source.drainRxOwnerCommands(530, 1);
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());

@@ -20,7 +20,7 @@
 | 配置 | `config_defaults_test`、`config_tier_test` |
 | core | `core_buffer_test`、`core_completion_test`、`core_scheduler_test` |
 | 守恒/租约 | `lease_state_test`、`lease_accounting_test`、`detached_tx_ledger_test`、`detached_tx_lifecycle_test` |
-| 数据路径 | `ingress_router_test`、`runtime_rx_handoff_test`、`rx_production_path_test`、`output_sink_test` |
+| 数据路径 | `ingress_router_test`、`rx_production_path_test`、`output_sink_test`、`rx_spsc_lane` |
 | SHM / UDS | `shm_pool_test`、`shm_ring_test`、`uds_server_test`、`fd_table_test` |
 | 协议/网络 | `ipv6_dualstack_test`、`rss_toeplitz_test` |
 | 性能/阶段 | `phase1_perf_test`、`phase2_perf_test` |

@@ -46,9 +46,7 @@ APP_IDLE_TIMEOUT_SECS="${ZLSTACK_APP_IDLE_TIMEOUT_SECS:-5}"
 # an AF_XDP result.
 AF_XDP_BACKEND="af_xdp"
 AF_XDP_SIM="false"
-# Multi-App acceptance must exercise the converged gate-on path by default.
-# Keep each switch overridable for explicit compatibility/fallback runs.
-RX_SPSC="${ZLSTACK_RX_SPSC:-true}"
+# Multi-App acceptance always exercises the converged SPSC pull-only path.
 APP_SHARD_PROTOCOL_OWNER="${ZLSTACK_APP_SHARD_PROTOCOL_OWNER:-true}"
 TYPED_TX_DESCRIPTOR="${ZLSTACK_TYPED_TX_DESCRIPTOR:-true}"
 
@@ -168,7 +166,6 @@ EOF
         nohup setsid env ZLSTACK_CONFIG_FILE="${ROOT_DIR}/zlstack.toml" \
         ZLSTACK_BACKEND="${AF_XDP_BACKEND}" \
         ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" \
-        ZLSTACK_RX_SPSC="${RX_SPSC}" \
         ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" \
         ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
         ${ZLSTACK_FORCE_FALLBACK:+ZLSTACK_FORCE_FALLBACK="${ZLSTACK_FORCE_FALLBACK}"} \
@@ -325,7 +322,6 @@ start_all() {
         ZLSTACK_SHARD_CPU_BASE=4 \
         ZLSTACK_BACKEND="${AF_XDP_BACKEND}" \
         ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" \
-        ZLSTACK_RX_SPSC="${RX_SPSC}" \
         ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" \
         ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
         taskset -c "$DAEMON_CPUS" "$ZLSERVER" </dev/null > /tmp/zlstackd.log 2>&1 &

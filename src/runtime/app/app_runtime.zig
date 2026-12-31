@@ -74,13 +74,9 @@ pub const AppRuntime = struct {
     stable_packet_lease_lock: @import("../../ipc/uds/app.zig").Mutex = .{},
     stable_packet_guard_rejects: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     stable_packet_guard_sampled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// App worker 持有、并在其 join 后由 teardown 复用的 claim 能力。
-    /// 仅凭逻辑 runtime id 并不够，因为它会跨 runtime 代际
-    /// 被有意复用。
-    rx_consumer_token: u64 = runtime_context.RuntimeContext.RX_NO_CONSUMER,
     /// 源 owner 的 rollback 命令尚无法入队的 envelope。
     /// 在 owner 返回终态结果之前，它们可在此 App Runtime 上恢复；
-    /// 从 mailbox 出队后绝不丢弃。
+    /// 从 owner 命令队列取出后绝不丢弃。
     rx_residuals: [RX_RESIDUAL_CAPACITY]rx_envelope.RxEnvelope = undefined,
     rx_residual_head: usize = 0,
     rx_residual_tail: usize = 0,
@@ -218,23 +214,6 @@ pub const AppRuntime = struct {
         if (!self.runtimeHandle().same(handle)) return error.StaleGeneration;
     }
 
-    /// App worker 及其 join 后 teardown 路径使用的稳定 token。mailbox
-    /// 是该 RuntimeContext 私有的，因此槽位已足够；代际仍属于
-    /// envelope 校验的一部分，而非所有权。
-    pub fn rxConsumerId(self: *const AppRuntime) u64 {
-        return @as(u64, self.runtime_id) + 1;
-    }
-
-    /// 在启动排空循环前认领 App worker 的 typed RX mailbox。
-    pub fn claimTypedRxConsumer(self: *AppRuntime) !void {
-        if (self.rx_consumer_token == runtime_context.RuntimeContext.RX_NO_CONSUMER) {
-            self.rx_consumer_token = try self.protocol.context.claimRxConsumer(self.rxConsumerId());
-            if (self.app_shards.len > 0) {
-                self.app_shards[0].rx_consumer_token = self.rx_consumer_token;
-            }
-        }
-    }
-
     /// 借用存活物理 AppRuntimeIo 的 typed RX/TX lane。此操作仅
     /// 发布从 App 协议运行时到 owner 的路由；它不会转移
     /// AF_XDP 队列、UMEM、环或 reclaim 所有权。
@@ -287,7 +266,7 @@ pub const AppRuntime = struct {
         source: *queue_runtime.AppIoLane,
         envelope: *const rx_envelope.RxEnvelope,
     ) !void {
-        return self.lanes.submitRxToShard(shard_index, self.rxContextForShard(shard_index), source, envelope);
+        return self.lanes.submitRxToShard(shard_index, source, envelope);
     }
 
     pub const shardForFlowKey = __app_runtime_shard.shardForFlowKey;
@@ -297,12 +276,6 @@ pub const AppRuntime = struct {
     pub fn rxContextForShard(self: *const AppRuntime, shard_index: usize) *runtime_context.RuntimeContext {
         if (shard_index < self.app_shards.len) return self.app_shards[shard_index].protocol.context;
         return self.protocol.context;
-    }
-
-    /// 由瞬时头哈希派生的 RX envelope 目标 RuntimeContext
-    /// （仅兼容路径）。
-    fn rxContextForEnvelope(self: *const AppRuntime, envelope: *const rx_envelope.RxEnvelope) *runtime_context.RuntimeContext {
-        return self.rxContextForShard(self.shardForHeaderHash(envelope.descriptor.flow_hash));
     }
 
     pub const reserveRxEnvelope = __app_runtime_spsc.reserveRxEnvelope;
@@ -393,30 +366,22 @@ pub const AppRuntime = struct {
         return self.rx_residual_overflow;
     }
 
-    /// typed RX mailbox 的当前深度。App worker 循环用它在一波突发
-    /// （例如 1 万连接 churn）仍有积压时保持排空模式，
-    /// 避免不必要的 drive/flush 跳转与 mailbox_full 丢弃。
     pub fn rxBacklog(self: *const AppRuntime) usize {
-        return self.protocol.context.rxDepth();
+        return self.lanes.rxSpscBacklogForShard(0);
     }
 
     pub fn shardRxBacklog(self: *const AppRuntime, shard_index: usize) usize {
-        // 在 SPSC 路径上 RuntimeContext mailbox 保持为空；真实
-        // 积压位于 reserved/committed lane 槽位。
-        if (self.lanes.rxSpscEnabled())
-            return self.lanes.rxSpscReadyDepthForShard(shard_index);
-        return self.app_shards[shard_index].protocol.context.rxDepth();
+        return self.lanes.rxSpscBacklogForShard(shard_index);
     }
 
     // Task 拆分：typed RX drain 移至 app_runtime_rx_drain.zig（纯搬移）。
     pub const drainTypedRx = __app_runtime_rx_drain.drainTypedRx;
     pub const shardDrainTypedRx = __app_runtime_rx_drain.shardDrainTypedRx;
     pub const shardHasTypedRxPending = __app_runtime_rx_drain.shardHasTypedRxPending;
-    const shardDrainTypedRxSpsc = __app_runtime_rx_drain.shardDrainTypedRxSpsc;
 
     /// 同址 owner 循环入口。Router 决策与源绑定
     /// 已由调用方校验，因此此路径绝不把 envelope 入队到
-    /// 目标 RX mailbox，也不重新进入源命令 mailbox。它拷贝进 App Engine
+    /// 目标 RX lane，也不重新进入源 owner 命令队列。它拷贝进 App Engine
     /// pool，在同一 owner context 上提交源 handoff，
     /// 然后接纳克隆。
     pub fn ingestRxDirect(
@@ -465,11 +430,11 @@ pub const AppRuntime = struct {
 
     pub fn rollbackTypedRx(self: *AppRuntime, source: *queue_runtime.AppIoLane, envelope: *const rx_envelope.RxEnvelope) bool {
         self.protocol.context.enqueueRxOwnerCommand(source, envelope, .{ .requeue = envelope.descriptor }) catch |err| {
-            // envelope 已从目标 mailbox 移除。保留一个值持有的
+            // envelope 已从目标 lane 移除。保留一个值持有的
             // 残留，直到源 owner 接受终态 abort/requeue 命令；
             // 仅记录日志会丢失该 lease。
             _ = self.retainRxResidual(envelope);
-            // 若有界命令 mailbox 已满，在源账本中留下 owner 侧
+            // 若有界 owner 命令队列已满，在源账本中留下 owner 侧
             // 终态标记。即使此 AppRuntime 在 mailbox 排空之前被拆除，
             // 后端适配器也能回收它，
             // 而不发布悬空 descriptor。
@@ -729,7 +694,7 @@ pub const AppRuntime = struct {
         const shard = &self.app_shards[shard_index];
         const context = shard.protocol.context;
         const engine = context.protocolEngine() orelse return false;
-        return context.rxDepth() != 0 or
+        return self.shardRxBacklog(shard_index) != 0 or
             context.txDepth() != 0 or
             engine.eventQueueDepth() != 0 or
             engine.txRingDepth() != 0;
@@ -784,7 +749,7 @@ pub const AppRuntime = struct {
     }
 
     /// 通过 AppRuntime 持有的 lane 接纳 AF_XDP descriptor。在任何
-    /// lease 或 mailbox 状态被修改之前校验完整的带代际句柄；
+    /// lease 或 lane 状态被修改之前校验完整的带代际句柄；
     /// 后端队列身份仍属于适配器校验细节。
     pub fn ingestRxBatch(
         self: *AppRuntime,
@@ -798,7 +763,7 @@ pub const AppRuntime = struct {
         return self.io_lane.admitPacket(owner_id, item, packet, worker_count);
     }
 
-    /// 排空有界 typed RX mailbox 后推进 App Engine。
+    /// 排空 typed RX SPSC lane 后推进 App Engine。
     /// 调用方必须出示与注册时相同的 slot/generation。
     pub fn driveEngine(
         self: *AppRuntime,

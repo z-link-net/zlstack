@@ -28,7 +28,6 @@ pub fn rebindQueue(
     // 撤销，生产者会在重绑定判定旧能力已静默期间
     // 重新填满邮箱。
     shard.runtime_context.revokeTxBinding();
-    shard.runtime_context.stopRxProducers();
 
     var round: usize = 0;
     while (round < 16) : (round += 1) {
@@ -84,7 +83,6 @@ pub fn recoverRuntime(self: *StackRuntime, runtime_id: u16) runtime_registry_mod
         // 入队逻辑终止动作。有界的重复遍历会弥合该跨分片间隙；
         // 若仍有残余，下面的就绪门闸仍会失败关闭。
     }
-    _ = self.recoverRuntimeRxMailbox(runtime_id) catch return error.RuntimeRecoveryFailed;
     if (shard.queue_runtime) |queue_runtime| {
         _ = queue_runtime.recoverAfterRuntimeCrash(queue_runtime.ownerId()) catch return error.RuntimeRecoveryFailed;
         if (!queue_runtime.teardownReady()) {

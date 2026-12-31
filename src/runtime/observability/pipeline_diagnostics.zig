@@ -144,7 +144,7 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.rx_ring_age_max_ns / std.time.ns_per_ms,
             info.rx_ring_age_samples,
         });
-        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_pending={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}", .{
+        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_pending={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}|pull_rounds={d}|pull_empty={d}|pull_nonempty={d}|pull_lane_scans={d}|pull_items={d}|pull_wait_ms={d}|pull_wake_suppressed={d}", .{
             info.app_id,
             info.tx_retry_count,
             info.tx_retry_exhausted,
@@ -159,6 +159,13 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.lent_inflight_bytes,
             info.worker_effective_drive_calls,
             info.worker_timer_late_max_ns / std.time.ns_per_ms,
+            info.worker_pull_rounds,
+            info.worker_pull_empty_rounds,
+            info.worker_pull_nonempty_rounds,
+            info.worker_pull_lane_scans,
+            info.worker_pull_items,
+            info.worker_pull_wait_ns / std.time.ns_per_ms,
+            info.worker_pull_wake_suppressed,
         });
         std.log.warn("APP_RX_ADOPTION|app_id={d}|adopted={d}", .{ info.app_id, info.rx_adoptions });
         std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|flow_cross_shard_drops={d}|flow_lookup_null={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{

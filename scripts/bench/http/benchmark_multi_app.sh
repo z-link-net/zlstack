@@ -197,7 +197,6 @@ restart_app1_isolation() {
     nohup setsid env \
         ZLSTACK_CONFIG_FILE="${ROOT_DIR}/zlstack.toml" \
         ZLSTACK_BACKEND=af_xdp ZLSTACK_AF_XDP_SIM=false \
-        ZLSTACK_RX_SPSC=true \
         ZLSTACK_APP_SHARD_PROTOCOL_OWNER=true \
         ZLSTACK_TYPED_TX_DESCRIPTOR=true \
         ZLWEBSERVER_CONFIG="$MULTI_APP_WEB_CONFIG" ZLWEBSERVER_DRIVER=user \

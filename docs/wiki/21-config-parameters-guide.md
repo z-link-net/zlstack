@@ -47,7 +47,6 @@
 
 | TOML 键 | 类型 | 默认 | 说明与调优 |
 |---------|------|------|-----------|
-| `rx_spsc` | bool | `true` | 每源 SPSC lane（两阶段 reserve/commit 准入）。开启时生产者先占目标 lane 槽再 detach 源租约，满则不 detach（源背压）；关闭回退有界 MPSC 邮箱 |
 | `rx_spsc_capacity` | usize | `16384` | 每条 SPSC lane 容量，**必须 2 的幂**。太小高并发溢出，太大驻留内存（每 lane 独立） |
 | `rx_ingress_deferred_capacity` | usize | `8192` | ingress 回退时非头部已准入描述符的最大扫描容量 |
 | `deferred_backlog_capacity` | usize | `16384` | 阶段回退/溢出队列容量，针对 50k+ 瞬发。注意 `[ipc].deferred_backlog_capacity` 会**同时写入**本字段和 `rx_ingress_deferred_capacity`（见 §8） |

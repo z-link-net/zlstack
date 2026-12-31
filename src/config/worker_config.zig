@@ -33,8 +33,6 @@ pub const WorkerConfig = struct {
     worker_mode: WorkerMode = .one_to_one,
     /// 每队列 RX 工作线程数
     rx_workers_per_queue: u16 = 1,
-    /// SPSC 环形队列无锁通道使能
-    rx_spsc: bool = true,
     /// AppShard 协议处理归属使能
     app_shard_protocol_owner: bool = true,
     /// 逻辑 AppShard 数量

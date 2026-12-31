@@ -398,6 +398,12 @@ pub const AppStackManager = struct {
         var local_event_pressure_yields: u64 = 0;
         var local_effective_drive_calls: u64 = 0;
         var local_timer_late_max_ns: u64 = 0;
+        var local_pull_rounds: u64 = 0;
+        var local_pull_empty_rounds: u64 = 0;
+        var local_pull_nonempty_rounds: u64 = 0;
+        var local_pull_lane_scans: u64 = 0;
+        var local_pull_items: u64 = 0;
+        var local_pull_wait_ns: u64 = 0;
         // typed RX 排空让路告警的限流时钟（本 shard 线程私有，不共享）
         var last_drain_busy_warn_ns: u64 = 0;
 
@@ -454,6 +460,9 @@ pub const AppStackManager = struct {
             // 先做廉价待处理探测;空轮下引擎探针(事件深度/workPending/nextDeadline)
             // 降到每 8 轮一次,有任一廉价工作信号时立即做完整探针(与原行为一致)。
             const typed_pending = ctx.stack_runtime.shardHasTypedRxPending(shard_index);
+            local_pull_rounds += 1;
+            local_pull_lane_scans += 1;
+            if (typed_pending) local_pull_nonempty_rounds += 1 else local_pull_empty_rounds += 1;
             const ingress_pending = !ctx.ingress_queue.isEmpty();
             const runtime_rx_pending = ctx.runtimeRxEventDepthForShard(shard_index) != 0;
             const tx_ready_pending = shard.hasTxReadyPending();
@@ -524,6 +533,7 @@ pub const AppStackManager = struct {
                 _ = ctx.worker_rx_ns.fetchAdd(runtime_tx.monotonicNowNs() -| rx_t0, .monotonic);
             }
             local_typed_items += typed_count;
+            if (typed_count != 0) local_pull_items += typed_count;
             if (typed_count >= rx_budget) local_rx_budget_yields += 1;
 
             // 优化项 15：入站队列空检查快路径（99.9% 流量走 Typed RX，直接绕过切片与 popBatch）
@@ -688,6 +698,20 @@ pub const AppStackManager = struct {
                         ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
                         local_timer_late_max_ns = 0;
                     }
+                    if (local_pull_rounds > 0) {
+                        _ = ctx.worker_pull_rounds.fetchAdd(local_pull_rounds, .monotonic);
+                        _ = ctx.worker_pull_empty_rounds.fetchAdd(local_pull_empty_rounds, .monotonic);
+                        _ = ctx.worker_pull_nonempty_rounds.fetchAdd(local_pull_nonempty_rounds, .monotonic);
+                        _ = ctx.worker_pull_lane_scans.fetchAdd(local_pull_lane_scans, .monotonic);
+                        _ = ctx.worker_pull_items.fetchAdd(local_pull_items, .monotonic);
+                        _ = ctx.worker_pull_wait_ns.fetchAdd(local_pull_wait_ns, .monotonic);
+                        local_pull_rounds = 0;
+                        local_pull_empty_rounds = 0;
+                        local_pull_nonempty_rounds = 0;
+                        local_pull_lane_scans = 0;
+                        local_pull_items = 0;
+                        local_pull_wait_ns = 0;
+                    }
                     // 自适应空闲休眠退避（由 zlstack.toml 配置）：
                     // 1. idle_streak < spin_count + 16（短间隙/轻度空闲）：休眠 worker_idle_sleep_min_us，兼顾超低唤醒延迟；
                     // 2. spin_count + 16 <= idle_streak < spin_count + 64（中度空闲/请求稀疏）：休眠 worker_idle_sleep_med_us；
@@ -695,12 +719,15 @@ pub const AppStackManager = struct {
                     // 若休眠时长为 0 则纯忙轮询。当有新报文或命令到达时，生产者均会触发 futex 唤醒，0 延迟恢复。
                     const min_thresh = cfg.worker_idle_spin_count + 16;
                     const med_thresh = cfg.worker_idle_spin_count + 64;
+                    const pull_short_us = @min(cfg.worker_idle_sleep_min_us, cfg.rx_pull_short_idle_us);
+                    const pull_med_us = @min(cfg.worker_idle_sleep_med_us, cfg.rx_pull_short_idle_us);
+                    const pull_deep_ms = @min(cfg.worker_idle_sleep_max_ms, cfg.rx_pull_deep_idle_ms);
                     const backoff_ns: u64 = if (idle_streak < min_thresh)
-                        @as(u64, cfg.worker_idle_sleep_min_us) * std.time.ns_per_us
+                        @as(u64, pull_short_us) * std.time.ns_per_us
                     else if (idle_streak < med_thresh)
-                        @as(u64, cfg.worker_idle_sleep_med_us) * std.time.ns_per_us
+                        @as(u64, pull_med_us) * std.time.ns_per_us
                     else
-                        @as(u64, cfg.worker_idle_sleep_max_ms) * std.time.ns_per_ms;
+                        @as(u64, pull_deep_ms) * std.time.ns_per_ms;
                     // B4：用协议引擎下一到期时间截断退避睡眠（精确触发 RTO/TLP/persist，
                     // 不睡过 deadline）；无定时器时保持 backoff。睡前重查队列的 lost-wakeup
                     // guard 不变（下方 work_after_register），本截断只缩短 futex 超时。
@@ -718,6 +745,7 @@ pub const AppStackManager = struct {
                         next_deadline,
                         runtime_tx.monotonicNowNs(),
                     );
+                    if (sleep_ns != 0) local_pull_wait_ns +%= sleep_ns;
 
                     if (sleep_ns > 0) {
                         const direct_wake_word = ctx.directWakeSeq(shard_index);
@@ -821,6 +849,20 @@ pub const AppStackManager = struct {
                     ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
                     local_timer_late_max_ns = 0;
                 }
+                if (local_pull_rounds > 0) {
+                    _ = ctx.worker_pull_rounds.fetchAdd(local_pull_rounds, .monotonic);
+                    _ = ctx.worker_pull_empty_rounds.fetchAdd(local_pull_empty_rounds, .monotonic);
+                    _ = ctx.worker_pull_nonempty_rounds.fetchAdd(local_pull_nonempty_rounds, .monotonic);
+                    _ = ctx.worker_pull_lane_scans.fetchAdd(local_pull_lane_scans, .monotonic);
+                    _ = ctx.worker_pull_items.fetchAdd(local_pull_items, .monotonic);
+                    _ = ctx.worker_pull_wait_ns.fetchAdd(local_pull_wait_ns, .monotonic);
+                    local_pull_rounds = 0;
+                    local_pull_empty_rounds = 0;
+                    local_pull_nonempty_rounds = 0;
+                    local_pull_lane_scans = 0;
+                    local_pull_items = 0;
+                    local_pull_wait_ns = 0;
+                }
             }
         }
         if (local_timer_late_max_ns > 0) ctx.noteWorkerTimerLateMax(local_timer_late_max_ns);
@@ -836,6 +878,12 @@ pub const AppStackManager = struct {
         if (local_rx_budget_yields > 0) _ = ctx.worker_rx_budget_yields.fetchAdd(local_rx_budget_yields, .monotonic);
         if (local_route_budget_yields > 0) _ = ctx.worker_route_budget_yields.fetchAdd(local_route_budget_yields, .monotonic);
         if (local_event_pressure_yields > 0) _ = ctx.worker_event_pressure_yields.fetchAdd(local_event_pressure_yields, .monotonic);
+        if (local_pull_rounds > 0) _ = ctx.worker_pull_rounds.fetchAdd(local_pull_rounds, .monotonic);
+        if (local_pull_empty_rounds > 0) _ = ctx.worker_pull_empty_rounds.fetchAdd(local_pull_empty_rounds, .monotonic);
+        if (local_pull_nonempty_rounds > 0) _ = ctx.worker_pull_nonempty_rounds.fetchAdd(local_pull_nonempty_rounds, .monotonic);
+        if (local_pull_lane_scans > 0) _ = ctx.worker_pull_lane_scans.fetchAdd(local_pull_lane_scans, .monotonic);
+        if (local_pull_items > 0) _ = ctx.worker_pull_items.fetchAdd(local_pull_items, .monotonic);
+        if (local_pull_wait_ns > 0) _ = ctx.worker_pull_wait_ns.fetchAdd(local_pull_wait_ns, .monotonic);
         std.log.info("App Worker {} stopped for app {} shard {}", .{ shard_id, ctx.app_id, shard_index });
     }
 
@@ -1160,6 +1208,13 @@ pub const AppStackManager = struct {
             info.worker_drive_ns = ctx.worker_drive_ns.load(.monotonic);
             info.worker_reclaim_ns = ctx.worker_reclaim_ns.load(.monotonic);
             info.worker_tx_ns = ctx.worker_tx_ns.load(.monotonic);
+            info.worker_pull_rounds = ctx.worker_pull_rounds.load(.monotonic);
+            info.worker_pull_empty_rounds = ctx.worker_pull_empty_rounds.load(.monotonic);
+            info.worker_pull_nonempty_rounds = ctx.worker_pull_nonempty_rounds.load(.monotonic);
+            info.worker_pull_lane_scans = ctx.worker_pull_lane_scans.load(.monotonic);
+            info.worker_pull_items = ctx.worker_pull_items.load(.monotonic);
+            info.worker_pull_wait_ns = ctx.worker_pull_wait_ns.load(.monotonic);
+            info.worker_pull_wake_suppressed = ctx.worker_pull_wake_suppressed.load(.monotonic);
             info.direct_tx_consumed = ctx.direct_tx_consumed.load(.monotonic);
             info.direct_tx_bytes = ctx.direct_tx_bytes.load(.monotonic);
             info.direct_tx_dropped = ctx.direct_tx_dropped.load(.monotonic);
