@@ -7,16 +7,33 @@ const output_sink = @import("output_sink.zig");
 
 pub const DefaultContext = struct {
     backend: *const anyopaque,
+    cfg: *const config_mod.Config,
 };
 
 pub const CompletionSink = struct {
-    pub fn default() output_sink.CompletionSink {
-        return .{ .ctx = null, .flushShardFn = defaultFlushShard };
+    pub fn default(ctx: ?*DefaultContext) output_sink.CompletionSink {
+        return .{ .ctx = if (ctx) |c| @ptrCast(c) else null, .flushShardFn = defaultFlushShard };
     }
 };
 
-fn defaultFlushShard(_: ?*anyopaque, shard_idx: u16) void {
-    _ = shm_forward.forwardShmTraffic(shard_idx, &config_mod.global);
+fn defaultFlushShard(raw_ctx: ?*anyopaque, shard_idx: u16) void {
+    const ctx_ptr = raw_ctx orelse return;
+    const ctx: *const DefaultContext = @ptrCast(@alignCast(ctx_ptr));
+    _ = shm_forward.forwardShmTraffic(shard_idx, ctx.cfg);
+}
+
+/// §12.78: 默认 CompletionSink 直调快路径——每轮经 flushShardFn 间接调用
+/// defaultFlushShard 再转 forwardShmTraffic，间接调用返回 skid 占
+/// driveQueueLocalShard 显著自采样；默认函数指针相等时直接内联转发，
+/// 自定义 sink（测试/观测注入）仍走原间接路径。
+pub inline fn flushShardFast(sink: output_sink.CompletionSink, shard_idx: u16) void {
+    if (sink.flushShardFn == defaultFlushShard) {
+        const ctx_ptr = sink.ctx orelse return;
+        const ctx: *const DefaultContext = @ptrCast(@alignCast(ctx_ptr));
+        _ = shm_forward.forwardShmTraffic(shard_idx, ctx.cfg);
+        return;
+    }
+    sink.flushShard(shard_idx);
 }
 
 pub const TxOutputSink = struct {

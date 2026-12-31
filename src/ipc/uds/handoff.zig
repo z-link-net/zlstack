@@ -17,7 +17,7 @@ pub fn handleHandoffTakeover(worker_id: u16, fd: i32, req: zabi.ipc.HandoffTakeo
 
     const new_app_opt = state.findAppByFdOnWorker(worker_id, fd);
     if (new_app_opt) |new_app| {
-        app_registry.global_apps_lock.lock();
+        app_registry.registry.global_apps_lock.lock();
         const old_app_opt = util.findAppByPidLocked(req.old_pid);
         if (old_app_opt) |old_app| {
             // 迁移存量连接
@@ -27,9 +27,9 @@ pub fn handleHandoffTakeover(worker_id: u16, fd: i32, req: zabi.ipc.HandoffTakeo
                 const shard = Handle.decodeShard(conn_id);
                 const local_id = Handle.decodeLocalId(conn_id);
                 if (shard < state.MAX_SHARDS and local_id < state.MAX_CONNS_PER_SHARD) {
-                    conn_state.conn_apps_locks[shard].lock();
-                    conn_state.conn_apps[shard][local_id] = new_app;
-                    conn_state.conn_apps_locks[shard].unlock();
+                    conn_state.tables.conn_apps_locks[shard].lock();
+                    conn_state.tables.conn_apps[shard][local_id] = new_app;
+                    conn_state.tables.conn_apps_locks[shard].unlock();
                 }
                 new_app.conns.append(std.heap.c_allocator, conn_id) catch {
                     swallowed.note(.ipc_best_effort);
@@ -45,7 +45,7 @@ pub fn handleHandoffTakeover(worker_id: u16, fd: i32, req: zabi.ipc.HandoffTakeo
             var it = old_app.listeners.iterator();
             while (it.next()) |entry| {
                 const listener_id = entry.key_ptr.*;
-                app_registry.global_listeners.put(listener_id, new_app) catch {
+                app_registry.registry.global_listeners.put(listener_id, new_app) catch {
                     swallowed.note(.ipc_best_effort);
                 };
                 new_app.listeners.put(listener_id, entry.value_ptr.*) catch {
@@ -61,7 +61,7 @@ pub fn handleHandoffTakeover(worker_id: u16, fd: i32, req: zabi.ipc.HandoffTakeo
         } else {
             resp.status = @intFromEnum(zabi.Error.INVALID);
         }
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.unlock();
     } else {
         resp.status = @intFromEnum(zabi.Error.INVALID);
     }

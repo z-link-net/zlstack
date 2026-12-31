@@ -2,6 +2,7 @@
 //! 该迁移边界目前不拥有 Engine 或 AF_XDP 环。
 const std = @import("std");
 const object_identity = @import("object_identity.zig");
+const cache_line = @import("../../shared/cache_line.zig");
 
 pub const RuntimeError = error{
     InvalidCapacity,
@@ -55,6 +56,8 @@ pub const RuntimeEntry = struct {
     descriptor_lease_ready: bool = false,
     completion_reclaim_ready: bool = false,
     crash_recovery_ready: bool = false,
+    /// 当 RuntimeContext 链接后，状态迁移同步写入其 ExecHot 热行镜像。
+    state_mirror: ?*std.atomic.Value(u8) = null,
 
     pub fn identity(self: *const RuntimeEntry) object_identity.ObjectIdentity {
         return .{
@@ -65,17 +68,29 @@ pub const RuntimeEntry = struct {
     }
 };
 
+inline fn publishState(entry: *RuntimeEntry, new_state: RuntimeState) void {
+    entry.state = new_state;
+    if (entry.state_mirror) |mirror| mirror.store(@intFromEnum(new_state), .release);
+}
+
 pub const RuntimeRegistry = struct {
     const max_flow_entries = 4096;
     const FlowEntry = struct { hash: u64 = 0, runtime_id: u16 = 0, generation: u32 = 0, used: bool = false };
+    /// 每个条目独占 cache line：Queue Owner 每轮写 heartbeat/progress，
+    /// 相邻条目共享缓存行会造成跨核 false sharing（profile 中
+    /// runningRuntimeEntry 的 entry.state 读取占 waitOn ~8% 采样）。
+    const EntrySlot = struct {
+        entry: RuntimeEntry align(cache_line.CACHE_LINE_SIZE),
+        _pad: [cache_line.CACHE_LINE_SIZE]u8 = undefined,
+    };
     allocator: std.mem.Allocator,
-    entries: []RuntimeEntry,
+    entries: []EntrySlot,
     count: usize = 0,
     flows: [max_flow_entries]FlowEntry = [_]FlowEntry{.{}} ** max_flow_entries,
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) RuntimeError!RuntimeRegistry {
         if (capacity == 0) return error.InvalidCapacity;
-        const entries = allocator.alloc(RuntimeEntry, capacity) catch return error.InvalidCapacity;
+        const entries = allocator.alloc(EntrySlot, capacity) catch return error.InvalidCapacity;
         return .{ .allocator = allocator, .entries = entries };
     }
 
@@ -88,20 +103,20 @@ pub const RuntimeRegistry = struct {
         if (self.get(runtime_id) != null) return error.InvalidRuntime;
         if (self.count == self.entries.len) return error.RuntimeTableFull;
         const now_ns = monotonicNowNs();
-        self.entries[self.count] = .{
+        self.entries[self.count].entry = .{
             .runtime_id = runtime_id,
             .last_heartbeat_ns = now_ns,
             .last_progress_ns = now_ns,
         };
         self.count += 1;
-        return &self.entries[self.count - 1];
+        return &self.entries[self.count - 1].entry;
     }
 
     pub fn start(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state == .running) return error.RuntimeAlreadyRunning;
         if (entry.state == .stopping or entry.state == .stopped) return error.RuntimeNotReady;
-        entry.state = .running;
+        publishState(entry, .running);
         entry.generation = nextGeneration(entry.generation);
         const now_ns = monotonicNowNs();
         entry.last_heartbeat_ns = now_ns;
@@ -115,13 +130,13 @@ pub const RuntimeRegistry = struct {
     pub fn crash(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .running) return error.RuntimeNotReady;
-        entry.state = .stopping;
+        publishState(entry, .stopping);
         entry.active_flows = 0;
         entry.generation = nextGeneration(entry.generation);
         for (&self.flows) |*flow| {
             if (flow.used and flow.runtime_id == runtime_id) flow.used = false;
         }
-        entry.state = .stopped;
+        publishState(entry, .stopped);
     }
 
     /// 重启是显式的恢复边界。新代次会在 Runtime
@@ -129,7 +144,7 @@ pub const RuntimeRegistry = struct {
     pub fn restart(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .stopped) return error.RuntimeNotReady;
-        entry.state = .registered;
+        publishState(entry, .registered);
         entry.pressure = 0;
         entry.active_flows = 0;
         entry.generation = nextGeneration(entry.generation);
@@ -137,15 +152,15 @@ pub const RuntimeRegistry = struct {
         entry.last_heartbeat_ns = now_ns;
         entry.last_progress_ns = now_ns;
         entry.healthy_since_ns = now_ns;
-        entry.state = .running;
+        publishState(entry, .running);
     }
 
     pub fn stop(self: *RuntimeRegistry, runtime_id: u16) RuntimeError!void {
         const entry = self.get(runtime_id) orelse return error.InvalidRuntime;
         if (entry.state != .running) return error.RuntimeNotReady;
-        entry.state = .stopping;
+        publishState(entry, .stopping);
         entry.active_flows = 0;
-        entry.state = .stopped;
+        publishState(entry, .stopped);
         entry.generation = nextGeneration(entry.generation);
     }
 
@@ -194,7 +209,8 @@ pub const RuntimeRegistry = struct {
     pub fn pressureAwareHealth(self: *const RuntimeRegistry) PressureAwareHealth {
         if (self.count == 0) return .{ .healthy = false, .reason = .no_queue_bound_runtime };
         var queue_runtime_count: usize = 0;
-        for (self.entries[0..self.count]) |entry| {
+        for (self.entries[0..self.count]) |slot| {
+            const entry = slot.entry;
             if (entry.queue_id == null) continue;
             queue_runtime_count += 1;
             if (entry.state != .running) return .{ .healthy = false, .reason = .runtime_not_running };
@@ -223,7 +239,8 @@ pub const RuntimeRegistry = struct {
         if (window_ns == 0) return .{ .healthy = false, .reason = .health_window_disabled };
         const capability = self.pressureAwareHealth();
         if (!capability.healthy) return capability;
-        for (self.entries[0..self.count]) |entry| {
+        for (self.entries[0..self.count]) |slot| {
+            const entry = slot.entry;
             if (entry.queue_id == null) continue;
             if (entry.healthy_since_ns == 0 or now_ns < entry.healthy_since_ns or
                 now_ns - entry.healthy_since_ns < window_ns)
@@ -247,7 +264,8 @@ pub const RuntimeRegistry = struct {
     /// 这是只读扫描；恢复仍是显式操作。
     pub fn collectStale(self: *RuntimeRegistry, now_ns: u64, timeout_ns: u64, out: []u16) usize {
         var collected: usize = 0;
-        for (self.entries[0..self.count]) |entry| {
+        for (self.entries[0..self.count]) |slot| {
+            const entry = slot.entry;
             if (collected == out.len) break;
             if (entry.state != .running) continue;
             const last_seen_ns = @max(entry.last_heartbeat_ns, entry.last_progress_ns);
@@ -316,7 +334,8 @@ pub const RuntimeRegistry = struct {
     fn chooseLowestPressure(self: *RuntimeRegistry, require_queue: bool) RuntimeError!u16 {
         if (self.count == 0) return error.NoRuntimes;
         var selected: ?*RuntimeEntry = null;
-        for (self.entries[0..self.count]) |*entry| {
+        for (self.entries[0..self.count]) |*slot| {
+            const entry = &slot.entry;
             if (entry.state != .running) continue;
             if (require_queue and entry.queue_id == null) continue;
             if (selected == null or entry.pressure < selected.?.pressure or
@@ -337,8 +356,8 @@ pub const RuntimeRegistry = struct {
     }
 
     pub fn get(self: *RuntimeRegistry, runtime_id: u16) ?*RuntimeEntry {
-        for (self.entries[0..self.count]) |*entry| {
-            if (entry.runtime_id == runtime_id) return entry;
+        for (self.entries[0..self.count]) |*slot| {
+            if (slot.entry.runtime_id == runtime_id) return &slot.entry;
         }
         return null;
     }

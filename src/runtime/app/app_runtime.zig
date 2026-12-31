@@ -17,6 +17,7 @@ const tx_envelope = @import("../../io/tx_envelope.zig");
 const descriptor = @import("../../dispatch/descriptor_dispatch.zig");
 const zlink = @import("zlink");
 const execution_paths = @import("../../observability/execution_path_counters.zig");
+const uds_obs = @import("../../ipc/uds/state_observability.zig");
 const app_shard_mod = @import("app_shard.zig");
 const __app_runtime_shard = @import("app_runtime_shard.zig");
 const __app_runtime_spsc = @import("app_runtime_spsc.zig");
@@ -73,13 +74,9 @@ pub const AppRuntime = struct {
     stable_packet_lease_lock: @import("../../ipc/uds/app.zig").Mutex = .{},
     stable_packet_guard_rejects: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     stable_packet_guard_sampled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// App worker 持有、并在其 join 后由 teardown 复用的 claim 能力。
-    /// 仅凭逻辑 runtime id 并不够，因为它会跨 runtime 代际
-    /// 被有意复用。
-    rx_consumer_token: u64 = runtime_context.RuntimeContext.RX_NO_CONSUMER,
     /// 源 owner 的 rollback 命令尚无法入队的 envelope。
     /// 在 owner 返回终态结果之前，它们可在此 App Runtime 上恢复；
-    /// 从 mailbox 出队后绝不丢弃。
+    /// 从 owner 命令队列取出后绝不丢弃。
     rx_residuals: [RX_RESIDUAL_CAPACITY]rx_envelope.RxEnvelope = undefined,
     rx_residual_head: usize = 0,
     rx_residual_tail: usize = 0,
@@ -88,6 +85,10 @@ pub const AppRuntime = struct {
     rx_spsc_cursors: []usize = &.{},
     rx_clone_fail_count: u32 = 0,
     rx_ingest_diag_count: u32 = 0,
+    /// P0 观测：以 envelope 既有 timestamp 采样 RX 交接驻留最大年龄，只在
+    /// 每次非空 drain 首个有效包计算，不增加逐包时钟读取。
+    rx_ring_age_max_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    rx_ring_age_samples: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// 创建该运行时的配置快照；热路径从此处读取 per-runtime 开关
     /// （如 typed_rx_zero_copy），而非进程全局配置，
     /// 以便测试夹具和不同 App 各自不同。
@@ -101,6 +102,16 @@ pub const AppRuntime = struct {
     /// 直接交给 App Engine 的物理缓冲区数量。
     pub fn rxAdoptions(self: *const AppRuntime) u64 {
         return self.rx_adoptions.load(.monotonic);
+    }
+
+    pub fn noteRxRingAge(self: *AppRuntime, rx_timestamp_ns: u64, now_ns: u64) void {
+        if (rx_timestamp_ns == 0 or now_ns <= rx_timestamp_ns) return;
+        const age_ns = now_ns - rx_timestamp_ns;
+        _ = self.rx_ring_age_samples.fetchAdd(1, .monotonic);
+        var current = self.rx_ring_age_max_ns.load(.monotonic);
+        while (age_ns > current) {
+            current = self.rx_ring_age_max_ns.cmpxchgStrong(current, age_ns, .monotonic, .monotonic) orelse break;
+        }
     }
 
     /// 为一次 typed handoff 物化 RX cargo。启用 mem 零拷贝且源缓冲区上存在
@@ -122,8 +133,10 @@ pub const AppRuntime = struct {
             packet.completion_cb == queue_runtime.physicalRxCallbackRegistrationMarker)
         {
             _ = self.rx_adoptions.fetchAdd(1, .monotonic);
+            _ = uds_obs.counters.rx_adopted_total.fetchAdd(1, .monotonic);
             return .{ .cargo = packet, .adopted = true };
         }
+        _ = uds_obs.counters.rx_clone_total.fetchAdd(1, .monotonic);
         const copy_len = packet.data_len;
         if (packet.data_off > packet.buf_len or copy_len > packet.buf_len - packet.data_off)
             return error.InvalidLease;
@@ -201,23 +214,6 @@ pub const AppRuntime = struct {
         if (!self.runtimeHandle().same(handle)) return error.StaleGeneration;
     }
 
-    /// App worker 及其 join 后 teardown 路径使用的稳定 token。mailbox
-    /// 是该 RuntimeContext 私有的，因此槽位已足够；代际仍属于
-    /// envelope 校验的一部分，而非所有权。
-    pub fn rxConsumerId(self: *const AppRuntime) u64 {
-        return @as(u64, self.runtime_id) + 1;
-    }
-
-    /// 在启动排空循环前认领 App worker 的 typed RX mailbox。
-    pub fn claimTypedRxConsumer(self: *AppRuntime) !void {
-        if (self.rx_consumer_token == runtime_context.RuntimeContext.RX_NO_CONSUMER) {
-            self.rx_consumer_token = try self.protocol.context.claimRxConsumer(self.rxConsumerId());
-            if (self.app_shards.len > 0) {
-                self.app_shards[0].rx_consumer_token = self.rx_consumer_token;
-            }
-        }
-    }
-
     /// 借用存活物理 AppRuntimeIo 的 typed RX/TX lane。此操作仅
     /// 发布从 App 协议运行时到 owner 的路由；它不会转移
     /// AF_XDP 队列、UMEM、环或 reclaim 所有权。
@@ -255,7 +251,7 @@ pub const AppRuntime = struct {
     pub fn submitRxEnvelope(
         self: *AppRuntime,
         source: *queue_runtime.AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
     ) !void {
         return self.submitRxEnvelopeToShard(self.shardForHeaderHash(envelope.descriptor.flow_hash), source, envelope);
     }
@@ -268,9 +264,9 @@ pub const AppRuntime = struct {
         self: *AppRuntime,
         shard_index: usize,
         source: *queue_runtime.AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
     ) !void {
-        return self.lanes.submitRxToShard(shard_index, self.rxContextForShard(shard_index), source, envelope);
+        return self.lanes.submitRxToShard(shard_index, source, envelope);
     }
 
     pub const shardForFlowKey = __app_runtime_shard.shardForFlowKey;
@@ -280,12 +276,6 @@ pub const AppRuntime = struct {
     pub fn rxContextForShard(self: *const AppRuntime, shard_index: usize) *runtime_context.RuntimeContext {
         if (shard_index < self.app_shards.len) return self.app_shards[shard_index].protocol.context;
         return self.protocol.context;
-    }
-
-    /// 由瞬时头哈希派生的 RX envelope 目标 RuntimeContext
-    /// （仅兼容路径）。
-    fn rxContextForEnvelope(self: *const AppRuntime, envelope: rx_envelope.RxEnvelope) *runtime_context.RuntimeContext {
-        return self.rxContextForShard(self.shardForHeaderHash(envelope.descriptor.flow_hash));
     }
 
     pub const reserveRxEnvelope = __app_runtime_spsc.reserveRxEnvelope;
@@ -320,12 +310,12 @@ pub const AppRuntime = struct {
         self: *AppRuntime,
         target_queue_id: u32,
         producer_owner_id: u64,
-        envelope: tx_envelope.TxEnvelope,
+        envelope: *const tx_envelope.TxEnvelope,
     ) !void {
         return self.lanes.submitTx(target_queue_id, producer_owner_id, envelope);
     }
 
-    pub fn retainRxResidual(self: *AppRuntime, envelope: rx_envelope.RxEnvelope) bool {
+    pub fn retainRxResidual(self: *AppRuntime, envelope: *const rx_envelope.RxEnvelope) bool {
         if (self.rx_residual_count == self.rx_residuals.len) {
             self.rx_residual_overflow += 1;
             // 源 pending 账本仍持有该 lease。显式上报溢出，
@@ -336,7 +326,7 @@ pub const AppRuntime = struct {
             }
             return false;
         }
-        self.rx_residuals[self.rx_residual_tail] = envelope;
+        self.rx_residuals[self.rx_residual_tail] = envelope.*;
         self.rx_residual_tail = (self.rx_residual_tail + 1) % self.rx_residuals.len;
         self.rx_residual_count += 1;
         if (shouldReportPressure(self.rx_residual_count)) {
@@ -349,15 +339,12 @@ pub const AppRuntime = struct {
         while (self.rx_residual_count != 0) {
             const envelope = self.rx_residuals[self.rx_residual_head];
             const source = self.lanes.sourceForBackendQueueAny(envelope.source_queue_id) orelse break;
-            self.protocol.context.enqueueRxOwnerCommand(source, .{ .abort_and_requeue = .{
-                .envelope = envelope,
-                .descriptor = envelope.descriptor,
-            } }) catch {
+            self.protocol.context.enqueueRxOwnerCommand(source, &envelope, .{ .requeue = envelope.descriptor }) catch {
                 // 没有 pending 账本的存活源已通过其 owner 侧 reclaim
                 // 请求消费了残留。该终态动作之后不要重放
                 // 陈旧的值。
                 if (source.isLive()) {
-                    source.validateRxHandoff(envelope, self.protocol.context.handle()) catch |validation_err| {
+                    source.validateRxHandoff(&envelope, self.protocol.context.handle()) catch |validation_err| {
                         if (validation_err != error.StaleLease) break;
                         self.rx_residual_head = (self.rx_residual_head + 1) % self.rx_residuals.len;
                         self.rx_residual_count -= 1;
@@ -379,29 +366,22 @@ pub const AppRuntime = struct {
         return self.rx_residual_overflow;
     }
 
-    /// typed RX mailbox 的当前深度。App worker 循环用它在一波突发
-    /// （例如 1 万连接 churn）仍有积压时保持排空模式，
-    /// 避免不必要的 drive/flush 跳转与 mailbox_full 丢弃。
     pub fn rxBacklog(self: *const AppRuntime) usize {
-        return self.protocol.context.rxDepth();
+        return self.lanes.rxSpscBacklogForShard(0);
     }
 
     pub fn shardRxBacklog(self: *const AppRuntime, shard_index: usize) usize {
-        // 在 SPSC 路径上 RuntimeContext mailbox 保持为空；真实
-        // 积压位于 reserved/committed lane 槽位。
-        if (self.lanes.rxSpscEnabled())
-            return self.lanes.rxSpscReadyDepthForShard(shard_index);
-        return self.app_shards[shard_index].protocol.context.rxDepth();
+        return self.lanes.rxSpscBacklogForShard(shard_index);
     }
 
     // Task 拆分：typed RX drain 移至 app_runtime_rx_drain.zig（纯搬移）。
     pub const drainTypedRx = __app_runtime_rx_drain.drainTypedRx;
     pub const shardDrainTypedRx = __app_runtime_rx_drain.shardDrainTypedRx;
-    const shardDrainTypedRxSpsc = __app_runtime_rx_drain.shardDrainTypedRxSpsc;
+    pub const shardHasTypedRxPending = __app_runtime_rx_drain.shardHasTypedRxPending;
 
     /// 同址 owner 循环入口。Router 决策与源绑定
     /// 已由调用方校验，因此此路径绝不把 envelope 入队到
-    /// 目标 RX mailbox，也不重新进入源命令 mailbox。它拷贝进 App Engine
+    /// 目标 RX lane，也不重新进入源 owner 命令队列。它拷贝进 App Engine
     /// pool，在同一 owner context 上提交源 handoff，
     /// 然后接纳克隆。
     pub fn ingestRxDirect(
@@ -410,7 +390,7 @@ pub const AppRuntime = struct {
         shard_index: usize,
         source: *queue_runtime.AppIoLane,
         owner_id: u64,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         now_ns: u64,
     ) !void {
         try self.assertHandle(handle);
@@ -439,7 +419,7 @@ pub const AppRuntime = struct {
             return error.InvalidLease;
         }
 
-        _ = source.executeRxOwnerCommand(owner_id, .{ .commit = .{ .envelope = envelope } }) catch |err| {
+        _ = source.executeRxOwnerCommand(owner_id, rx_owner_command.RxOwnerCommand.commitEnvelope(envelope, false)) catch |err| {
             source.requestRxReclaim(envelope) catch {
                 swallowed.note(.runtime_best_effort);
             };
@@ -448,16 +428,13 @@ pub const AppRuntime = struct {
         engine.ingestBatch(&[_]*zlink.buffer.PacketBuf{clone}, now_ns);
     }
 
-    pub fn rollbackTypedRx(self: *AppRuntime, source: *queue_runtime.AppIoLane, envelope: rx_envelope.RxEnvelope) bool {
-        self.protocol.context.enqueueRxOwnerCommand(source, .{ .abort_and_requeue = .{
-            .envelope = envelope,
-            .descriptor = envelope.descriptor,
-        } }) catch |err| {
-            // envelope 已从目标 mailbox 移除。保留一个值持有的
+    pub fn rollbackTypedRx(self: *AppRuntime, source: *queue_runtime.AppIoLane, envelope: *const rx_envelope.RxEnvelope) bool {
+        self.protocol.context.enqueueRxOwnerCommand(source, envelope, .{ .requeue = envelope.descriptor }) catch |err| {
+            // envelope 已从目标 lane 移除。保留一个值持有的
             // 残留，直到源 owner 接受终态 abort/requeue 命令；
             // 仅记录日志会丢失该 lease。
             _ = self.retainRxResidual(envelope);
-            // 若有界命令 mailbox 已满，在源账本中留下 owner 侧
+            // 若有界 owner 命令队列已满，在源账本中留下 owner 侧
             // 终态标记。即使此 AppRuntime 在 mailbox 排空之前被拆除，
             // 后端适配器也能回收它，
             // 而不发布悬空 descriptor。
@@ -687,9 +664,15 @@ pub const AppRuntime = struct {
         return self.shardProtocolEventPressure(0, high_watermark);
     }
 
+    /// 分片 Engine 事件队列深度(单次读取,供调用方一次比较多个水位)。
+    pub inline fn shardProtocolEventDepth(self: *const AppRuntime, shard_index: usize) usize {
+        if (shard_index >= self.app_shards.len) return 0;
+        const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return 0;
+        return engine.eventQueueDepth();
+    }
+
     pub fn shardProtocolEventPressure(self: *const AppRuntime, shard_index: usize, high_watermark: usize) bool {
-        const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return false;
-        return engine.eventQueueDepth() >= high_watermark;
+        return self.shardProtocolEventDepth(shard_index) >= high_watermark;
     }
 
     pub fn shardHasPendingAccept(self: *const AppRuntime, shard_index: usize) bool {
@@ -706,12 +689,12 @@ pub const AppRuntime = struct {
     /// App worker 调度器使用的 O(1) 协议工作探测。它有意排除
     /// 仅定时器的工作；那种情况调用方用 shardHasConnections()
     /// 配合自身的定时器节奏。
-    pub fn shardProtocolWorkPending(self: *const AppRuntime, shard_index: usize) bool {
+    pub inline fn shardProtocolWorkPending(self: *const AppRuntime, shard_index: usize) bool {
         if (shard_index >= self.app_shards.len) return false;
         const shard = &self.app_shards[shard_index];
         const context = shard.protocol.context;
         const engine = context.protocolEngine() orelse return false;
-        return context.rxDepth() != 0 or
+        return self.shardRxBacklog(shard_index) != 0 or
             context.txDepth() != 0 or
             engine.eventQueueDepth() != 0 or
             engine.txRingDepth() != 0;
@@ -729,7 +712,7 @@ pub const AppRuntime = struct {
     /// 更新。App worker 睡前据此截断退避睡眠，精确触发 RTO/TLP/persist，不睡过
     /// deadline。良性竞态：生产者新定时器经命令通道 bump wake_seq 提前唤醒，
     /// 下轮 drive 刷新；lost-wakeup guard 仍由调用方睡前重查队列负责。
-    pub fn shardNextDeadline(self: *const AppRuntime, shard_index: usize) ?u64 {
+    pub inline fn shardNextDeadline(self: *const AppRuntime, shard_index: usize) ?u64 {
         if (shard_index >= self.app_shards.len) return null;
         const engine = self.app_shards[shard_index].protocol.context.protocolEngine() orelse return null;
         return engine.nextDeadline();
@@ -766,7 +749,7 @@ pub const AppRuntime = struct {
     }
 
     /// 通过 AppRuntime 持有的 lane 接纳 AF_XDP descriptor。在任何
-    /// lease 或 mailbox 状态被修改之前校验完整的带代际句柄；
+    /// lease 或 lane 状态被修改之前校验完整的带代际句柄；
     /// 后端队列身份仍属于适配器校验细节。
     pub fn ingestRxBatch(
         self: *AppRuntime,
@@ -780,7 +763,7 @@ pub const AppRuntime = struct {
         return self.io_lane.admitPacket(owner_id, item, packet, worker_count);
     }
 
-    /// 排空有界 typed RX mailbox 后推进 App Engine。
+    /// 排空 typed RX SPSC lane 后推进 App Engine。
     /// 调用方必须出示与注册时相同的 slot/generation。
     pub fn driveEngine(
         self: *AppRuntime,
@@ -845,30 +828,75 @@ pub const AppRuntime = struct {
         const global_runtime = runtime_api.getOrNull();
         var packets: [config_mod.GLOBAL_BATCH_SIZE]*zlink.buffer.PacketBuf = undefined;
         var total: usize = 0;
+        var wake_mask: u64 = 0;
+        defer {
+            if (wake_mask != 0) {
+                @import("../../ipc/uds/tx_schedule.zig").wakeShards(wake_mask);
+            }
+        }
+        // 每次 flush 调用只解析一次 AppRuntime context；本批中的
+        // 所有 TX 帧都属于该 App。
+        const manager = @import("app_context.zig").getAppStackManager();
+        const ctx_opt = manager.getAppContextForRuntimeHandleRetained(self.runtimeHandle());
+        defer if (ctx_opt) |c| c.releaseIngress();
+
+        if (global_runtime == null or ctx_opt == null) {
+            while (shard.tx_ready_pending.pop()) |packet| controlPacketFreeCallback(packet);
+            const batch_limit = @min(packets.len, budget);
+            const count = shard.protocol.flushTx(packets[0..batch_limit]) catch 0;
+            for (packets[0..count]) |packet| engine.pool.free(packet);
+            std.log.warn("AppRuntime TX fallback has no global IO runtime app_id={}", .{self.app_id});
+            return 0;
+        }
+        const runtime = global_runtime.?;
+        const app_ctx = ctx_opt.?;
+
+        // D3.4: 优先重试 TX-ready 背压暂存，保持 FIFO；mailbox 仍满则停止本轮。
         while (total < budget) {
-            const batch_limit = @min(packets.len, budget - total);
+            const pending_packet = shard.tx_ready_pending.peek() orelse break;
+            const target_shard = runtime.enqueueAppTxDescriptorForOwnerNoWake(app_ctx, self.runtimeHandle(), pending_packet) catch |err| {
+                if (err == error.AppTxDescriptorMailboxFull) {
+                    _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                    break;
+                }
+                _ = shard.tx_ready_pending.pop();
+                controlPacketFreeCallback(pending_packet);
+                std.log.warn("AppRuntime TX-ready pending dropped app_id={} err={}", .{ self.app_id, err });
+                continue;
+            };
+            _ = shard.tx_ready_pending.pop();
+            wake_mask |= (@as(u64, 1) << @intCast(target_shard));
+            total += 1;
+        }
+
+        // D3.4: 仅按暂存环剩余空间 flush 新 Engine TX（包含 ACK/重传输出）；
+        // 暂存环满即停止 flush，把背压交回协议引擎，而不是静默丢帧。
+        while (total < budget) {
+            const free_slots = shard.tx_ready_pending.freeSlots();
+            if (free_slots == 0) {
+                _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                break;
+            }
+            const batch_limit = @min(packets.len, budget - total, free_slots);
             const count = shard.protocol.flushTx(packets[0..batch_limit]) catch break;
             if (count == 0) break;
-            // 每次 flush 调用只解析一次 AppRuntime context；本批中的
-            // 所有 TX 帧都属于该 App，因此 owner 快路径跳过逐帧的
-            // 全局 retain 查找及其 ingress 引用。
-            const manager = @import("app_context.zig").getAppStackManager();
-            const ctx = manager.getAppContextForRuntimeHandleRetained(self.runtimeHandle());
-            defer if (ctx) |c| c.releaseIngress();
             for (packets[0..count]) |packet| {
-                if (global_runtime == null or ctx == null) {
-                    engine.pool.free(packet);
-                    std.log.warn("AppRuntime TX fallback has no global IO runtime app_id={}", .{self.app_id});
-                    continue;
-                }
                 packet.free_cb = controlPacketFreeCallback;
                 packet.free_ctx = @ptrCast(&engine.pool);
-                const enqueue_result = global_runtime.?.enqueueAppTxDescriptorForOwner(ctx.?, self.runtimeHandle(), packet);
-                enqueue_result catch |err| {
+                const target_shard = runtime.enqueueAppTxDescriptorForOwnerNoWake(app_ctx, self.runtimeHandle(), packet) catch |err| {
+                    if (err == error.AppTxDescriptorMailboxFull) {
+                        _ = shard.tx_ready_backpressure_events.fetchAdd(1, .monotonic);
+                        if (!shard.tx_ready_pending.push(packet)) {
+                            controlPacketFreeCallback(packet);
+                            std.log.err("AppRuntime TX-ready pending overflow app_id={} shard={}", .{ self.app_id, shard_index });
+                        }
+                        continue;
+                    }
                     controlPacketFreeCallback(packet);
                     std.log.warn("AppRuntime TX zero-copy enqueue dropped app_id={} err={}", .{ self.app_id, err });
                     continue;
                 };
+                wake_mask |= (@as(u64, 1) << @intCast(target_shard));
                 total += 1;
             }
         }
@@ -897,7 +925,7 @@ pub const AppRuntime = struct {
     pub fn sendLentBatch(self: *AppRuntime, app: *@import("../../ipc/uds/app.zig").App, items: []app_protocol.SendLentBatchItem) !void {
         return __app_runtime_send.sendLentBatchForDispatch(self, app, items);
     }
-    const protocolForHandle = __app_runtime_send.protocolForHandle;
+    pub const protocolForHandle = __app_runtime_send.protocolForHandle;
     const resolveUdpProtocolForFlow = __app_runtime_send.resolveUdpProtocolForFlow;
 
     pub fn recv(self: *AppRuntime, conn_handle: u64, out: []u8) !usize {
@@ -1102,6 +1130,7 @@ pub const AppRuntime = struct {
     pub const udpPortForShard = __app_runtime_query.udpPortForShard;
     pub const shardMayHaveUdpConns = __app_runtime_query.shardMayHaveUdpConns;
     pub const shardHasPendingRecv = __app_runtime_query.shardHasPendingRecv;
+    pub const connPeerInfo = __app_runtime_query.connPeerInfo;
     pub const connConnectedAt = __app_runtime_query.connConnectedAt;
     pub const connIsClosed = __app_runtime_query.connIsClosed;
 
@@ -1215,3 +1244,16 @@ pub const AppRuntime = struct {
         }
     }
 };
+
+test "app_runtime: rx ring age sampler keeps max and skips invalid timestamps" {
+    var rt: AppRuntime = undefined;
+    rt.rx_ring_age_max_ns = std.atomic.Value(u64).init(0);
+    rt.rx_ring_age_samples = std.atomic.Value(u64).init(0);
+    rt.noteRxRingAge(0, 1000);
+    rt.noteRxRingAge(1200, 1000);
+    try std.testing.expectEqual(@as(u64, 0), rt.rx_ring_age_samples.load(.monotonic));
+    rt.noteRxRingAge(900, 1000);
+    rt.noteRxRingAge(700, 1000);
+    try std.testing.expectEqual(@as(u64, 2), rt.rx_ring_age_samples.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 300), rt.rx_ring_age_max_ns.load(.monotonic));
+}

@@ -40,6 +40,7 @@ const receiveAcceptBatchResponse = uds_fixtures.receiveAcceptBatchResponse;
 const deliverPendingAcceptReady = uds_fixtures.deliverPendingAcceptReady;
 const acceptOneViaDaemon = uds_fixtures.acceptOneViaDaemon;
 const runR04DaemonAcceptBatchRearmFixture = uds_fixtures.runR04DaemonAcceptBatchRearmFixture;
+const runAcceptPeerV2NegotiationFixture = uds_fixtures.runAcceptPeerV2NegotiationFixture;
 extern "c" fn unlink(pathname: [*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -149,6 +150,10 @@ test "integration: R04 daemon accept batch rearm drains pending and wakes late a
     try runR04DaemonAcceptBatchRearmFixture(false);
 }
 
+test "integration: accept batch v2 negotiation carries generation" {
+    try runAcceptPeerV2NegotiationFixture();
+}
+
 test "integration: R04 daemon accept shared response failure closes undelivered connections and preserves shared fds" {
     if (std.c.getenv("ZLSTACK_TEST_ACCEPT_FAILURE_CHILD") != null) {
         runR04DaemonAcceptBatchRearmFixture(true) catch |err| {
@@ -228,7 +233,7 @@ test "integration: TX eventfd schedules target dispatch without polling fallback
     try std.testing.expect(uds_state.targetTxReady(1));
     const entry = uds_state.dequeueTx(1) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u64, desc.conn_id), entry.desc.conn_id);
-    try std.testing.expectEqual(@as(u64, 0), state_obs.tx_fallback_poll_drains.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), state_obs.counters.tx_fallback_poll_drains.load(.acquire));
 }
 
 test "integration: raw SHM compatibility commits before eventfd and retains dead-fd delivery" {

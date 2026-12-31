@@ -7,6 +7,7 @@ const sched = @import("../worker/worker_sched.zig");
 const zlink = @import("zlink");
 
 const arp_preload = @import("arp_preload.zig");
+const dos_mapping = @import("dos_mapping.zig");
 
 pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtime_context.RuntimeContext) !*zlink.Engine {
     var zcfg = zlink.defaultConfig();
@@ -73,6 +74,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtim
     }
     zcfg.tcp.enable_nagle = cfg.tcp_enable_nagle;
     zcfg.tcp.enable_delayed_ack = cfg.tcp_enable_delayed_ack;
+    zcfg.tcp.defer_pure_ack = cfg.tcp_defer_pure_ack;
     zcfg.tcp.max_retrans = cfg.tcp_max_retrans;
     zcfg.tcp.default_ctrl_window = cfg.tcp_default_ctrl_window;
     zcfg.tcp.max_rx_window_bytes = cfg.tcp_max_rx_window_bytes;
@@ -82,6 +84,7 @@ pub fn create(allocator: std.mem.Allocator, cfg: config.Config, context: *runtim
     zcfg.tcp.icmp_rate_budget_frames = cfg.tcp_icmp_rate_budget_frames;
     zcfg.single_threaded = true;
     zcfg.zero_copy = cfg.zero_copy;
+    dos_mapping.apply(&zcfg, cfg);
 
     const engine = try allocator.create(zlink.Engine);
     errdefer allocator.destroy(engine);

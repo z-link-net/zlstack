@@ -54,13 +54,14 @@ pub const RxEnvelope = struct {
     /// 面向账本之前类型化投影的显式兼容/测试适配器。
     /// 生产交接必须使用 AppIoLane.detachRxLease，它会将该信封
     /// 记录到来源 owner 的实时 pending 账本中。
-    pub fn fromPacketCompatibility(
+    pub fn fromPacketCompatibilityInto(
+        out: *RxEnvelope,
         source_queue_id: u32,
         target: typed_identity.AppRuntimeHandle,
         packet: *zlink.buffer.PacketBuf,
         metadata: RxMetadata,
         source_lease: *const typed_lease.BufferLease,
-    ) RxEnvelopeError!RxEnvelope {
+    ) RxEnvelopeError!void {
         if (target.generation == 0) return error.StaleGeneration;
         if (packet.lease_generation == 0) return error.StaleGeneration;
         if (packet.lease_id == 0) return error.StaleLease;
@@ -107,7 +108,7 @@ pub const RxEnvelope = struct {
             typed_projection.completion_claim = null;
         }
 
-        return .{
+        out.* = .{
             .descriptor = .{
                 .queue_id = source_queue_id,
                 .buffer_id = buffer_id,
@@ -130,9 +131,46 @@ pub const RxEnvelope = struct {
         };
     }
 
+
+    /// 兼容包装：按值返回原地构造结果（测试/旧调用方使用）。
+    pub fn fromPacketCompatibility(
+        source_queue_id: u32,
+        target: typed_identity.AppRuntimeHandle,
+        packet: *zlink.buffer.PacketBuf,
+        metadata: RxMetadata,
+        source_lease: *const typed_lease.BufferLease,
+    ) RxEnvelopeError!RxEnvelope {
+        var result: RxEnvelope = undefined;
+        try fromPacketCompatibilityInto(&result, source_queue_id, target, packet, metadata, source_lease);
+        return result;
+    }
+
     /// 生产交接使用的、由 AppRuntimeIo 支持的构造函数。调用方
     /// 必须出示为来源账本槽位签发的 token；被复制的遗留租约或
     /// 来自其他队列的 token 都会被拒绝。
+    pub fn fromAppRuntimeInto(
+        out: *RxEnvelope,
+        source_authority: *const typed_lease.OwnerAuthority,
+        owner_cookie: *const anyopaque,
+        source_queue_id: u32,
+        completion_token: *typed_lease.CompletionToken,
+        target: typed_identity.AppRuntimeHandle,
+        packet: *zlink.buffer.PacketBuf,
+        metadata: RxMetadata,
+        source_lease: *const typed_lease.BufferLease,
+    ) RxEnvelopeError!void {
+        if (source_lease.completion_token != completion_token) return error.InvalidLease;
+        completion_token.validateBinding(
+            source_authority,
+            owner_cookie,
+            source_queue_id,
+            @as(u32, @truncate(@intFromPtr(packet))),
+            @as(u32, @intCast(source_lease.identity.generation)),
+        ) catch return error.InvalidLease;
+        try fromPacketCompatibilityInto(out, source_queue_id, target, packet, metadata, source_lease);
+        out.ledger_owner_cookie = owner_cookie;
+    }
+
     pub fn fromAppRuntime(
         source_authority: *const typed_lease.OwnerAuthority,
         owner_cookie: *const anyopaque,
@@ -143,16 +181,8 @@ pub const RxEnvelope = struct {
         metadata: RxMetadata,
         source_lease: *const typed_lease.BufferLease,
     ) RxEnvelopeError!RxEnvelope {
-        if (source_lease.completion_token != completion_token) return error.InvalidLease;
-        completion_token.validateBinding(
-            source_authority,
-            owner_cookie,
-            source_queue_id,
-            @as(u32, @truncate(@intFromPtr(packet))),
-            @as(u32, @intCast(source_lease.identity.generation)),
-        ) catch return error.InvalidLease;
-        var result = try fromPacketCompatibility(source_queue_id, target, packet, metadata, source_lease);
-        result.ledger_owner_cookie = owner_cookie;
+        var result: RxEnvelope = undefined;
+        try fromAppRuntimeInto(&result, source_authority, owner_cookie, source_queue_id, completion_token, target, packet, metadata, source_lease);
         return result;
     }
 
@@ -194,7 +224,7 @@ pub const RxEnvelope = struct {
 
     /// 有意不查询狭窄的遗留目标投影。
     pub fn validateTypedBoundary(
-        self: RxEnvelope,
+        self: *const RxEnvelope,
         expected_source_queue_id: u32,
         expected_target: typed_identity.AppRuntimeHandle,
         buffer_bytes: ?u32,
@@ -210,7 +240,7 @@ pub const RxEnvelope = struct {
     /// 参数是来源运行时独立获取的 owner 身份；`ledger_owner_cookie`
     /// 绝不会被用作 authority。
     pub fn validateAppRuntimeBoundary(
-        self: RxEnvelope,
+        self: *const RxEnvelope,
         expected_source_queue_id: u32,
         expected_target: typed_identity.AppRuntimeHandle,
         source_authority: *const typed_lease.OwnerAuthority,
@@ -238,7 +268,7 @@ pub const RxEnvelope = struct {
 
     /// 遗留目标参数。需要完整句柄的调用方请使用上方的边界。
     pub fn validate(
-        self: RxEnvelope,
+        self: *const RxEnvelope,
         expected_source_queue_id: u32,
         expected_target_runtime_id: u16,
         expected_target_generation: u32,
@@ -249,7 +279,7 @@ pub const RxEnvelope = struct {
     }
 
     pub fn valid(
-        self: RxEnvelope,
+        self: *const RxEnvelope,
         expected_source_queue_id: u32,
         expected_target_runtime_id: u16,
         expected_target_generation: u32,
@@ -259,7 +289,7 @@ pub const RxEnvelope = struct {
     }
 
     pub fn validTyped(
-        self: RxEnvelope,
+        self: *const RxEnvelope,
         expected_source_queue_id: u32,
         expected_target: typed_identity.AppRuntimeHandle,
     ) bool {
@@ -269,12 +299,12 @@ pub const RxEnvelope = struct {
 
     /// 校验该信封仍然指向路由器所选定的精确运行时代际。
     /// 完整类型化身份才是权威。
-    pub fn validateRuntimeTarget(self: RxEnvelope, expected: typed_identity.AppRuntimeHandle) RxEnvelopeError!void {
+    pub fn validateRuntimeTarget(self: *const RxEnvelope, expected: typed_identity.AppRuntimeHandle) RxEnvelopeError!void {
         const target = self.target_identity orelse return error.OwnerMismatch;
         target.validate(.app_runtime, expected.slot, expected.generation) catch |err| return mapIdentityError(err);
     }
 
-    fn validatePacketPayload(self: RxEnvelope, expected_source_queue_id: u32, buffer_bytes: ?u32) RxEnvelopeError!void {
+    fn validatePacketPayload(self: *const RxEnvelope, expected_source_queue_id: u32, buffer_bytes: ?u32) RxEnvelopeError!void {
         const packet = self.packet orelse return error.NullPacket;
         const packet_id = @as(u32, @truncate(@intFromPtr(packet)));
         if (self.source_queue_id != expected_source_queue_id or
@@ -301,7 +331,7 @@ pub const RxEnvelope = struct {
         }
     }
 
-    fn validateTypedFields(self: RxEnvelope, packet_id: u32, buffer_bytes: ?u32) RxEnvelopeError!void {
+    fn validateTypedFields(self: *const RxEnvelope, packet_id: u32, buffer_bytes: ?u32) RxEnvelopeError!void {
         const buffer = self.buffer_identity orelse return error.InvalidLease;
         const queue = self.physical_queue_identity orelse return error.InvalidLease;
         const lease = self.typed_lease orelse return error.InvalidLease;

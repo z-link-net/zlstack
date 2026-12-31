@@ -5,6 +5,7 @@
 // 上层应用和 SDK 通过此模块与 zlstack 进行交互。
 
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const runtime = @import("../runtime/core/init.zig");
 const runtime_init = @import("../runtime/core/runtime_init.zig");
 const completion = @import("../core/completion.zig");
@@ -237,19 +238,19 @@ pub fn listenOnAllShards(port: u16) !void {
     // 而非 IO worker 线程的 XSK 状态。
     // 超时预算：zlwebserver 侧 IPC 等待为 30s（epoll_wait 30000ms），
     // 这里等待 5s 覆盖 8 队列并发 bind + 注册的冷启动时间，不会触发 IPC 超时。
-    if (config_mod.global.backend == .af_xdp) {
-        if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_timeout_ms)) {
+    if (config_access.get().backend == .af_xdp) {
+        if (!af_xdp.waitForDataPlaneReady(config_access.get().data_plane_ready_timeout_ms)) {
             for (rt.shards, 0..) |*shard, shard_idx| {
                 if (listener_ids[shard_idx]) |listener_id| shard.sessionTable().destroyListener(listener_id);
             }
             return error.BackendUnavailable;
         }
-        std.log.info("listenOnAllShards: XSK data plane ready (all {d} queues bound+registered)", .{config_mod.global.af_xdp_queue_count});
+        std.log.info("listenOnAllShards: XSK data plane ready (all {d} queues bound+registered)", .{config_access.get().af_xdp_queue_count});
     }
 
     // 在所有监听器就绪且 XSK 数据面启动之后再注册 BPF map。
-    if (config_mod.global.backend == .af_xdp) {
-        if (!af_xdp.updateXdpConfig(port, config_mod.global.af_xdp_queue_count, config_mod.global.af_xdp_queue)) {
+    if (config_access.get().backend == .af_xdp) {
+        if (!af_xdp.updateXdpConfig(port, config_access.get().af_xdp_queue_count, config_access.get().af_xdp_queue)) {
             for (rt.shards, 0..) |*shard, shard_idx| {
                 if (listener_ids[shard_idx]) |listener_id| shard.sessionTable().destroyListener(listener_id);
             }
@@ -360,7 +361,7 @@ pub fn listen(port: u16) !ListenerHandle {
             _ = shard.sessionTable().markListenerIngressReady(id) catch {
                 swallowed.note(.abi_best_effort);
             };
-            if (config_mod.global.backend == .af_xdp and af_xdp.debugMapRegistered()) {
+            if (config_access.get().backend == .af_xdp and af_xdp.debugMapRegistered()) {
                 _ = shard.sessionTable().markListenerXskmapRegistered(id) catch {
                     swallowed.note(.abi_best_effort);
                 };
@@ -385,8 +386,8 @@ pub fn listen(port: u16) !ListenerHandle {
 
     // 在监听器就绪后注册 BPF map，避免 XDP 重定向在
     // 引擎能处理传入 SYN 之前就开始。
-    if (config_mod.global.backend == .af_xdp) {
-        if (!af_xdp.updateXdpConfig(port, config_mod.global.af_xdp_queue_count, config_mod.global.af_xdp_queue)) {
+    if (config_access.get().backend == .af_xdp) {
+        if (!af_xdp.updateXdpConfig(port, config_access.get().af_xdp_queue_count, config_access.get().af_xdp_queue)) {
             shard.sessionTable().markListenerRuntimeError(id, .engine_listen_failed) catch {
                 swallowed.note(.abi_best_effort);
             };
@@ -407,7 +408,7 @@ pub fn listen(port: u16) !ListenerHandle {
             shard.sessionTable().destroyListener(id);
             return err;
         };
-        if (!af_xdp.waitForDataPlaneReady(config_mod.global.data_plane_ready_short_timeout_ms)) {
+        if (!af_xdp.waitForDataPlaneReady(config_access.get().data_plane_ready_short_timeout_ms)) {
             af_xdp.unregisterPort(port) catch {
                 swallowed.note(.abi_best_effort);
             };
@@ -464,7 +465,7 @@ pub fn connect(remote_ip: u32, remote_port: u16) !ConnHandle {
     };
 
     var expected_port: u16 = 0;
-    if (config_mod.global.backend == .af_xdp) {
+    if (config_access.get().backend == .af_xdp) {
         expected_port = engine.sessions.next_ephemeral_port;
         if (expected_port == 0) expected_port = 49152;
         af_xdp.registerExplicitPort(expected_port) catch |err| {
@@ -475,7 +476,7 @@ pub fn connect(remote_ip: u32, remote_port: u16) !ConnHandle {
     }
 
     const zconn = engine.connect(remote_ip, remote_port) catch {
-        if (config_mod.global.backend == .af_xdp and expected_port != 0) {
+        if (config_access.get().backend == .af_xdp and expected_port != 0) {
             af_xdp.unregisterExplicitPort(expected_port) catch {
                 swallowed.note(.abi_best_effort);
             };
@@ -487,7 +488,7 @@ pub fn connect(remote_ip: u32, remote_port: u16) !ConnHandle {
 
     const local_info = engine.getSockName(zconn) catch |err| {
         std.log.err("connect: failed to get local port: {any}", .{err});
-        if (config_mod.global.backend == .af_xdp and expected_port != 0) {
+        if (config_access.get().backend == .af_xdp and expected_port != 0) {
             af_xdp.unregisterExplicitPort(expected_port) catch {
                 swallowed.note(.abi_best_effort);
             };
@@ -501,7 +502,7 @@ pub fn connect(remote_ip: u32, remote_port: u16) !ConnHandle {
     if (shard.sessionTable().getConn(id)) |conn| {
         conn.local_port = local_info.port;
     }
-    if (config_mod.global.backend == .af_xdp and local_info.port != expected_port) {
+    if (config_access.get().backend == .af_xdp and local_info.port != expected_port) {
         if (expected_port != 0) {
             af_xdp.unregisterExplicitPort(expected_port) catch {
                 swallowed.note(.abi_best_effort);
@@ -723,6 +724,8 @@ pub const sendToBatchMultiForApp = zig_api_io.sendToBatchMultiForApp;
 pub const sendLentForAppWithGen = zig_api_io.sendLentForAppWithGen;
 pub const sendLentForApp = zig_api_io.sendLentForApp;
 pub const sendLentBatchMultiForApp = zig_api_io.sendLentBatchMultiForApp;
+// Stage1 LENT 异步提交(SHM Ring Dataplane V2 方案)。
+pub const LentAsyncSubmitResult = zig_api_io.LentAsyncSubmitResult;
 pub const flushAllTx = zig_api_io.flushAllTx;
 pub const recv = zig_api_io.recv;
 pub const recvZc = zig_api_io.recvZc;
@@ -734,6 +737,7 @@ pub const releaseZcBuffer = zig_api_io.releaseZcBuffer;
 const zig_api_drive = @import("zig_api_drive.zig");
 pub const wait = zig_api_drive.wait;
 pub const waitOn = zig_api_drive.waitOn;
+pub const waitOnNoCompletionDepth = zig_api_drive.waitOnNoCompletionDepth;
 
 pub fn close(handle: u64) !void {
     if (try getAppContextForHandle(handle)) |ctx| {
@@ -748,7 +752,7 @@ pub fn close(handle: u64) !void {
         if (shard.sessionTable().containsListener(index)) {
             const listener = shard.sessionTable().getListener(index) orelse return error.BadFd;
             const port = listener.port;
-            if (config_mod.global.backend == .af_xdp) {
+            if (config_access.get().backend == .af_xdp) {
                 af_xdp.unregisterPort(port) catch |err| {
                     std.log.err("Failed to unregister port {} from XDP map: {any}", .{ port, err });
                 };
@@ -780,9 +784,9 @@ pub fn close(handle: u64) !void {
                 if (index < uds_state.MAX_CONNS_PER_SHARD and
                     shard.shard_idx < uds_state.MAX_SHARDS)
                 {
-                    conn_state.conn_apps_locks[shard.shard_idx].lock();
-                    const app_null = conn_state.conn_apps[shard.shard_idx][index] == null;
-                    conn_state.conn_apps_locks[shard.shard_idx].unlock();
+                    conn_state.tables.conn_apps_locks[shard.shard_idx].lock();
+                    const app_null = conn_state.tables.conn_apps[shard.shard_idx][index] == null;
+                    conn_state.tables.conn_apps_locks[shard.shard_idx].unlock();
                     if (app_null) {
                         c.terminal_delivery = .idle;
                     }
@@ -809,7 +813,7 @@ pub fn close(handle: u64) !void {
             } else if (is_client) {
                 if (port_opt) |port| {
                     conn.local_port = null;
-                    if (config_mod.global.backend == .af_xdp) {
+                    if (config_access.get().backend == .af_xdp) {
                         af_xdp.unregisterExplicitPort(port) catch |err| {
                             if (err != error.UnknownPort) {
                                 std.log.err("Failed to unregister client port {} from XDP map: {any}", .{ port, err });
@@ -855,9 +859,9 @@ pub fn abort(handle: u64) !void {
                 if (index < uds_state.MAX_CONNS_PER_SHARD and
                     shard.shard_idx < uds_state.MAX_SHARDS)
                 {
-                    conn_state.conn_apps_locks[shard.shard_idx].lock();
-                    const app_null = conn_state.conn_apps[shard.shard_idx][index] == null;
-                    conn_state.conn_apps_locks[shard.shard_idx].unlock();
+                    conn_state.tables.conn_apps_locks[shard.shard_idx].lock();
+                    const app_null = conn_state.tables.conn_apps[shard.shard_idx][index] == null;
+                    conn_state.tables.conn_apps_locks[shard.shard_idx].unlock();
                     if (app_null) {
                         c.terminal_delivery = .idle;
                     }
@@ -880,7 +884,7 @@ pub fn abort(handle: u64) !void {
             } else if (is_client) {
                 if (port_opt) |port| {
                     conn.local_port = null;
-                    if (config_mod.global.backend == .af_xdp) {
+                    if (config_access.get().backend == .af_xdp) {
                         af_xdp.unregisterExplicitPort(port) catch |err| {
                             if (err != error.UnknownPort) {
                                 std.log.err("Failed to unregister client port {} from XDP map: {any}", .{ port, err });

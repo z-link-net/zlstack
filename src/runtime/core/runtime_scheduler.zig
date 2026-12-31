@@ -27,7 +27,7 @@ pub fn queueScheduleAccounting(self: *const StackRuntime) QueueScheduleAccountin
 }
 
 pub fn queueOwnerBacklog(shard: *const worker_mod.AppRuntimeWorker) usize {
-    var depth = shard.runtime_context.rxDepth();
+    var depth: usize = 0;
     if (shard.queue_runtime) |queue_runtime| depth += queue_runtime.rxOwnerCommandDepth();
     depth += @constCast(&shard.app_tx_descriptor_mailbox).depth();
     if (@constCast(shard).protocolEngine()) |engine| depth += engine.tx.tx_ring.depth();
@@ -70,34 +70,21 @@ pub fn driveQueueLocal(self: *StackRuntime, timeout_ms: i32) !usize {
         ready[index] = false;
         selected[index] = true;
         const shard = &self.shards[index];
-        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context.runtime_id) orelse continue;
+        const runtime_entry = self.runningRuntimeEntry(shard.runtime_context) orelse continue;
 
         const shard_timeout = if (index == 0) timeout_ms else 0;
         if (self.backend.selectQueue) |select_queue| select_queue(shard.queue_id);
-        if (shard.queue_runtime) |queue_runtime| {
-            if (queue_runtime.rxOwnerCommandDepth() != 0) {
-                _ = queue_runtime.drainRxOwnerCommands(shard.worker_id, self.config.rx_route_budget) catch |err| {
-                    std.log.err("RX owner command drain queue={} failed: {}", .{ shard.queue_id, err });
-                    continue;
-                };
-            }
-        }
 
-        if (shard.runtime_context.rxDepth() > 0 and runtime_entry.queue_id != null) {
-            _ = self.drainRuntimeRx(@intCast(shard.runtime_context.runtime_id), self.config.protocol_ingest_budget) catch |err| {
-                std.log.err("runtime RX drain {} failed: {}", .{ shard.runtime_context.runtime_id, err });
-                continue;
-            };
-        }
-        total += shard.driveCompletions(self.backend, shard_timeout) catch |err| {
+        total += shard.driveCompletions(&self.backend, shard_timeout) catch |err| {
             std.log.err("queue-local Runtime {} failed: {}; entering crash recovery", .{ shard.queue_id, err });
             self.recoverRuntime(shard.runtime_context.runtime_id) catch |recovery_err| {
                 std.log.err("queue-local Runtime {} recovery failed: {}; Runtime remains stopped", .{ shard.queue_id, recovery_err });
             };
             continue;
         };
-        runtime_entry.last_heartbeat_ns = tx_helpers.monotonicNowNs();
-        runtime_entry.last_progress_ns = tx_helpers.monotonicNowNs();
+        const progress_now_ns = tx_helpers.monotonicNowNs();
+        runtime_entry.last_heartbeat_ns = progress_now_ns;
+        runtime_entry.last_progress_ns = progress_now_ns;
         self.completion_sink.flushShard(@intCast(shard.shard_idx));
         if (shard.protocolEngine() != null and
             (shard.runtime_context.txDepth() != 0 or shard.pendingTxEnvelopeHint() != 0))

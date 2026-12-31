@@ -28,7 +28,7 @@ fi
 BPF_SCRIPT="${ROOT_DIR}/bpf/build_bpf.sh"
 ZLSERVER="${ROOT_DIR}/zig-out/bin/zlstackd"
 ZLWEB="${ROOT_DIR}/../zlwebserver/zig-out/bin/zlwebserver"
-ZLWEB_CONF="${ROOT_DIR}/../zlwebserver/zlwebserver.toml"
+ZLWEB_CONF="${ZLWEBSERVER_CONFIG:-${ROOT_DIR}/../zlwebserver/zlwebserver.toml}"
 IFACE="${SUT_IFACE:-ens16f1}"
 MGMT_IFACE="${MGMT_IFACE:-ens18}"
 MGMT_IP="${SSH_BIND_IP:-192.168.2.149}"
@@ -48,7 +48,6 @@ fi
 BUILD_OPTIMIZE="$(resolve_optimize_mode "${ROOT_DIR}")"
 AF_XDP_BACKEND="af_xdp"
 AF_XDP_SIM="false"
-RX_SPSC="${ZLSTACK_RX_SPSC:-true}"
 APP_SHARD_PROTOCOL_OWNER="${ZLSTACK_APP_SHARD_PROTOCOL_OWNER:-true}"
 TYPED_TX_DESCRIPTOR="${ZLSTACK_TYPED_TX_DESCRIPTOR:-true}"
 DAEMON_CPUS="${ZLSTACK_DAEMON_CPUS:-${CFG_DAEMON_CPUS:-1-7}}"
@@ -79,6 +78,7 @@ start_all() {
         echo "[!] app_count must be an integer in 1..16" >&2
         return 2
     fi
+    require_min_stack_kb 8192 || return 1
     # Refuse before touching routes, interfaces, BPF, or hugepages.
     if pgrep -x zlstackd >/dev/null 2>&1; then
         echo "[!] zlstackd already running; refusing to change network state" >&2
@@ -195,8 +195,25 @@ PYQ
     if [[ "$rss_mode" == "off" && "$dpdk_q" != "$q_count" ]]; then
         echo "[!] [dpdk].queue_count=${dpdk_q} differs from [af_xdp].queue_count=${q_count}; AF_XDP runtime uses [af_xdp]" >&2
     fi
+    # 默认按 App 数分配协议分片：app_shard_count = queue_count / app_count
+    # （上限 16，对应 contract max_shm_shards；池按需分配动态子环表）。
+    # 单 App/4 队列默认 4 shards，可由 ZLSTACK_APP_SHARD_COUNT 显式覆盖到 8+
+    # 以支持 8 个 zlwebserver worker 各自拥有独立 RX/UDP 子环。
+    if [[ -z "${ZLSTACK_APP_SHARD_COUNT:-}" ]]; then
+        local default_shards=$(( q_count / app_count ))
+        (( default_shards < 1 )) && default_shards=1
+        (( default_shards > 16 )) && default_shards=16
+        export ZLSTACK_APP_SHARD_COUNT=$default_shards
+    fi
     # Keep the original channel capacity available for RSS rollback.
     if [[ "$rss_mode" != udp4 ]]; then
+        # ixgbe 拒绝将 combined 降到小于 indirection table 已引用队列数的值
+        # （例如重启后默认 16 队列时降到 4 会报 "channel counts are too low"）。
+        # 先收敛 indirection table，再调整 combined 队列数。
+        if ! ethtool -X "${IFACE}" equal "${q_count}" >/dev/null 2>&1; then
+            echo "[!] failed to pre-shrink NIC RSS indirection table to ${q_count} on ${IFACE}" >&2
+            return 1
+        fi
         echo "[*] Configuring NIC queues combined to ${q_count} on ${IFACE}..."
         if ! ethtool -L "${IFACE}" combined "${q_count}"; then
             echo "[!] failed to set NIC combined queues to ${q_count} on ${IFACE}" >&2
@@ -331,16 +348,23 @@ PYQ
         return 1
     fi
 
-    echo "[*] Starting zlstackd (control plane, CPU ${DAEMON_CPUS})..."
+    # user-direct 双进程部署：协议栈与应用跨进程，ACK 决策点上 TX 环必然为空，
+# zlink 的"环空即立即发纯 ACK"启发式会退化成每请求一个独立纯 ACK
+# （实测 H1 为 0.573 个/请求、TX 包数 +57%）。打开强化捎带确认后降为 0.000，
+# H1 QPS +16.5%、H2 +4.4%、H3 无影响（QUIC 走 UDP）。
+# 推迟的确认由 zlink 的 delayed_ack_timeout_ms 上限定时器兜底（默认 40ms，
+# 满足 RFC 1122 §4.2.3.2 的 ≤500ms 上限），不再依赖对端重传兜底；
+# 可用 ZLSTACK_TCP_DEFER_PURE_ACK=0 关闭以恢复旧行为。
+echo "[*] Starting zlstackd (control plane, CPU ${DAEMON_CPUS})..."
     if [[ -n "$DAEMON_CPUS" ]]; then
         nohup setsid env MALLOC_ARENA_MAX=4 ZLSTACK_CONFIG_FILE="${ROOT_DIR}/zlstack.toml" \
-            ZLSTACK_DAEMON=1 ZLSTACK_BACKEND="${AF_XDP_BACKEND}" ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" ZLSTACK_RX_SPSC="${RX_SPSC}" ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
-            ZLSTACK_TCP_ENABLE_DELAYED_ACK="${ZLSTACK_TCP_ENABLE_DELAYED_ACK:-1}" ZLSTACK_ADAPTIVE_POLL_WAKE="${ZLSTACK_ADAPTIVE_POLL_WAKE:-1}" \
+            ZLSTACK_DAEMON=1 ZLSTACK_BACKEND="${AF_XDP_BACKEND}" ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
+            ZLSTACK_TCP_ENABLE_DELAYED_ACK="${ZLSTACK_TCP_ENABLE_DELAYED_ACK:-1}" ZLSTACK_TCP_DEFER_PURE_ACK="${ZLSTACK_TCP_DEFER_PURE_ACK:-1}" ZLSTACK_ADAPTIVE_POLL_WAKE="${ZLSTACK_ADAPTIVE_POLL_WAKE:-1}" \
             taskset -c "$DAEMON_CPUS" "$ZLSERVER" </dev/null > /tmp/zlstackd.log 2>&1 &
     else
         nohup setsid env MALLOC_ARENA_MAX=4 ZLSTACK_CONFIG_FILE="${ROOT_DIR}/zlstack.toml" \
-            ZLSTACK_DAEMON=1 ZLSTACK_BACKEND="${AF_XDP_BACKEND}" ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" ZLSTACK_RX_SPSC="${RX_SPSC}" ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
-            ZLSTACK_TCP_ENABLE_DELAYED_ACK="${ZLSTACK_TCP_ENABLE_DELAYED_ACK:-1}" ZLSTACK_ADAPTIVE_POLL_WAKE="${ZLSTACK_ADAPTIVE_POLL_WAKE:-1}" \
+            ZLSTACK_DAEMON=1 ZLSTACK_BACKEND="${AF_XDP_BACKEND}" ZLSTACK_AF_XDP_SIM="${AF_XDP_SIM}" ZLSTACK_APP_SHARD_PROTOCOL_OWNER="${APP_SHARD_PROTOCOL_OWNER}" ZLSTACK_TYPED_TX_DESCRIPTOR="${TYPED_TX_DESCRIPTOR}" \
+            ZLSTACK_TCP_ENABLE_DELAYED_ACK="${ZLSTACK_TCP_ENABLE_DELAYED_ACK:-1}" ZLSTACK_TCP_DEFER_PURE_ACK="${ZLSTACK_TCP_DEFER_PURE_ACK:-1}" ZLSTACK_ADAPTIVE_POLL_WAKE="${ZLSTACK_ADAPTIVE_POLL_WAKE:-1}" \
             "$ZLSERVER" </dev/null > /tmp/zlstackd.log 2>&1 &
     fi
     ZLS_PID=$!
@@ -383,15 +407,13 @@ PYQ
         app_pid="/tmp/zlwebserver_${app_idx}.pid"
 
         # 方案 1: 在多 App 模式下，按分配核心数动态对齐 Worker 线程数，消除同核自旋争抢
-        app_workers="${ZLWEBSERVER_WORKERS:-}"
+        # 默认 worker 数与 App shard/subring 数对齐（单 App 4、双 App 2、四 App 1）；
+        # 动态子环表下可显式设置 ZLSTACK_APP_SHARD_COUNT=8 与 ZLWEBSERVER_WORKERS=8。
+        app_workers="${ZLWEBSERVER_WORKERS:-${ZLSTACK_APP_SHARD_COUNT:-}}"
         if [[ -z "$app_workers" ]]; then
-            if (( app_count == 4 )); then
-                app_workers=2
-            elif (( app_count == 2 )); then
-                app_workers=4
-            elif (( app_count == 1 )); then
-                app_workers=8
-            fi
+            app_workers=$(( q_count / app_count ))
+            (( app_workers < 1 )) && app_workers=1
+            (( app_workers > 16 )) && app_workers=16
         fi
 
         app_env=(
@@ -399,7 +421,6 @@ PYQ
             "ZLSTACK_CONFIG_FILE=${ROOT_DIR}/zlstack.toml"
             "ZLSTACK_BACKEND=${AF_XDP_BACKEND}"
             "ZLSTACK_AF_XDP_SIM=${AF_XDP_SIM}"
-            "ZLSTACK_RX_SPSC=${RX_SPSC}"
             "ZLSTACK_APP_SHARD_PROTOCOL_OWNER=${APP_SHARD_PROTOCOL_OWNER}"
             "ZLSTACK_TYPED_TX_DESCRIPTOR=${TYPED_TX_DESCRIPTOR}"
             "ZLWEBSERVER_CONFIG=${ZLWEB_CONF}"
@@ -407,7 +428,7 @@ PYQ
             "ZLWEBSERVER_PORT=${app_port}"
             "ZLWEBSERVER_TLS_PORT=${app_tls_port}"
             "ZLWEBSERVER_QUIC_PORT=${app_quic_port}"
-            "ZLWEBSERVER_ENABLE_HTTP3=true"
+            "ZLWEBSERVER_ENABLE_HTTP3=${ZLWEBSERVER_ENABLE_HTTP3:-true}"
             "ZLWEBSERVER_IDLE_TIMEOUT_SECS=${ZLWEBSERVER_IDLE_TIMEOUT_SECS:-10}"
             "ZLWEBSERVER_MAX_CONNS_PER_WORKER=${ZLWEBSERVER_MAX_CONNS_PER_WORKER:-65536}"
             "ZLWEBSERVER_WORKERS=${app_workers:-4}"

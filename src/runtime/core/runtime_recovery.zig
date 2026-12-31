@@ -28,17 +28,16 @@ pub fn rebindQueue(
     // 撤销，生产者会在重绑定判定旧能力已静默期间
     // 重新填满邮箱。
     shard.runtime_context.revokeTxBinding();
-    shard.runtime_context.stopRxProducers();
 
     var round: usize = 0;
     while (round < 16) : (round += 1) {
-        _ = shard.drainTxOwnerCommands(config_mod.global.worker_budget) catch return error.RebindBusy;
-        while (shard.popPendingTxEnvelope()) |envelope| self.purgePendingTxEnvelope(envelope);
+        _ = shard.drainTxOwnerCommands(self.config.worker_budget) catch return error.RebindBusy;
+        while (shard.popPendingTxEnvelope()) |envelope| self.purgePendingTxEnvelope(&envelope);
         var batch: [config_mod.GLOBAL_BATCH_SIZE]tx_envelope.TxEnvelope = undefined;
         while (true) {
             const count = shard.runtime_context.popTxBatch(shard.worker_id, &batch) catch break;
             if (count == 0) break;
-            for (batch[0..count]) |envelope| self.purgePendingTxEnvelope(envelope);
+            for (batch[0..count]) |*envelope| self.purgePendingTxEnvelope(envelope);
         }
         _ = shard.purgePendingEngineTx();
         _ = self.claimDetachedFallbacks(queue_id);
@@ -65,26 +64,25 @@ pub fn recoverRuntime(self: *StackRuntime, runtime_id: u16) runtime_registry_mod
     // detached 账本仍存活时回收。
     _ = shard.purgePendingEngineTx();
     while (shard.popPendingTxEnvelope()) |envelope| {
-        self.purgePendingTxEnvelope(envelope);
+        self.purgePendingTxEnvelope(&envelope);
     }
     var tx_batch: [config_mod.GLOBAL_BATCH_SIZE]tx_envelope.TxEnvelope = undefined;
     while (true) {
         const count = shard.runtime_context.popTxBatch(shard.worker_id, &tx_batch) catch break;
         if (count == 0) break;
-        for (tx_batch[0..count]) |envelope| self.purgePendingTxEnvelope(envelope);
+        for (tx_batch[0..count]) |*envelope| self.purgePendingTxEnvelope(envelope);
     }
     _ = self.claimDetachedFallbacks(queue_id);
     var recovery_round: usize = 0;
     while (recovery_round < 16) : (recovery_round += 1) {
         for (self.shards) |*owner| {
             owner.processPendingFreePackets();
-            _ = owner.drainTxOwnerCommands(config_mod.global.worker_budget) catch return error.RuntimeRecoveryFailed;
+            _ = owner.drainTxOwnerCommands(self.config.worker_budget) catch return error.RuntimeRecoveryFailed;
         }
         // 在一个 QueueOwner 上处理的回调可能向另一个 QueueOwner
         // 入队逻辑终止动作。有界的重复遍历会弥合该跨分片间隙；
         // 若仍有残余，下面的就绪门闸仍会失败关闭。
     }
-    _ = self.recoverRuntimeRxMailbox(runtime_id) catch return error.RuntimeRecoveryFailed;
     if (shard.queue_runtime) |queue_runtime| {
         _ = queue_runtime.recoverAfterRuntimeCrash(queue_runtime.ownerId()) catch return error.RuntimeRecoveryFailed;
         if (!queue_runtime.teardownReady()) {
@@ -137,7 +135,6 @@ pub fn runtimeIsRunning(self: *StackRuntime, runtime_id: u16) bool {
 
 /// 定期清理已关闭连接：回收 conn slot 并关闭已泄漏的 eventfd。
 pub fn cleanupClosedConns(self: *StackRuntime, shard: *worker_mod.AppRuntimeWorker) void {
-    _ = self;
     const session = shard.sessionTable();
     const max = session.max_conns;
     if (max == 0 or session.free_conn_top >= max) return;
@@ -148,8 +145,8 @@ pub fn cleanupClosedConns(self: *StackRuntime, shard: *worker_mod.AppRuntimeWork
     // P0-CPU-OPT 2026-08-01: budget 从 256 增至 512，scan_limit 从 2048 增至 4096。
     // 1000 rps 压测显示 stale_conn=18%（80510/441512），256 budget 不足以在 1s 窗口内
     // 清理所有 closed+terminal_pending 连接。512 budget 使每轮清理能力翻倍。
-    const budget: usize = config_mod.global.reclaim_gc_budget;
-    const scan_limit: usize = config_mod.global.reclaim_gc_scan_limit;
+    const budget: usize = config_mod.rtReclaimGcBudget();
+    const scan_limit: usize = config_mod.rtReclaimGcScanLimit();
     // P2-fix: Terminal 超时兜底。app 停止或 delivery_queue 持续满时 terminal 事件
     // 无法投递，terminalIsPending() 永远为 true，连接 slot 永久泄漏。
     // P4-opt: 从 5s 降到 1s。5000 rps 压测显示 stale_conn=18%（235K/1.3M），
@@ -161,15 +158,15 @@ pub fn cleanupClosedConns(self: *StackRuntime, shard: *worker_mod.AppRuntimeWork
     // （连接被清理后数据包仍在到达），5s 窗口给足 terminal 投递时间，避免 session
     // 被过早回收。stale_conn 增长可通过 abandonStaleConnDelivery 的 connected 清理
     // 控制，不再依赖 1s 超时来减少 stale_conn。
-    const TERMINAL_TIMEOUT_NS: u64 = @as(u64, config_mod.global.reclaim_terminal_timeout_ms) * std.time.ns_per_ms;
+    const TERMINAL_TIMEOUT_NS: u64 = @as(u64, config_mod.rtReclaimTerminalTimeoutMs()) * std.time.ns_per_ms;
     // close_conn/peer teardown 可能在未创建终止投递记录的情况下
     // 把物理连接标记为关闭。此时 terminal_noted_at_ns
     // 保持为零，terminalIsTimedOut() 便永远不会为真。在投递宽限期之后
     // 使用关闭时间戳作为有界兜底。
-    const CLOSED_FORCE_TIMEOUT_NS: u64 = @as(u64, config_mod.global.reclaim_closed_force_timeout_ms) * std.time.ns_per_ms;
+    const CLOSED_FORCE_TIMEOUT_NS: u64 = @as(u64, config_mod.rtReclaimClosedForceTimeoutMs()) * std.time.ns_per_ms;
     // P3-fix: 连接泄漏兜底。当引擎未生成 close 事件（如 FIN/RST 包被 AF_XDP RX 环丢弃），
     // 连接在 connected 状态永久停留。2 秒超时后强制关闭，防止连接表耗尽。
-    const STALE_CONN_TIMEOUT_NS: u64 = @as(u64, config_mod.global.reclaim_stale_conn_timeout_ms) * std.time.ns_per_ms;
+    const STALE_CONN_TIMEOUT_NS: u64 = @as(u64, self.config.reclaim_stale_conn_timeout_ms) * std.time.ns_per_ms;
     const now_ns = monotonicNowNs();
     var cleaned: usize = 0;
     var scanned: usize = 0;
@@ -246,16 +243,16 @@ pub fn cleanupClosedConns(self: *StackRuntime, shard: *worker_mod.AppRuntimeWork
                 const si = shard.shard_idx;
                 if (si < uds_state.MAX_SHARDS and idx < uds_state.MAX_CONNS_PER_SHARD) {
                     // P0-fix: 使用 per-shard 锁替代 global_apps_lock，消除跨 shard 争用。
-                    conn_state.conn_apps_locks[si].lock();
-                    conn_state.conn_apps[si][idx] = null;
-                    const rx_efd = conn_state.conn_rx_eventfds[si][idx];
-                    const tx_efd = conn_state.conn_tx_eventfds[si][idx];
+                    conn_state.tables.conn_apps_locks[si].lock();
+                    conn_state.tables.conn_apps[si][idx] = null;
+                    const rx_efd = conn_state.tables.conn_rx_eventfds[si][idx];
+                    const tx_efd = conn_state.tables.conn_tx_eventfds[si][idx];
                     if (rx_efd != -1) _ = std.os.linux.close(rx_efd);
                     if (tx_efd != -1) _ = std.os.linux.close(tx_efd);
-                    conn_state.conn_rx_eventfds[si][idx] = -1;
-                    conn_state.conn_tx_eventfds[si][idx] = -1;
+                    conn_state.tables.conn_rx_eventfds[si][idx] = -1;
+                    conn_state.tables.conn_tx_eventfds[si][idx] = -1;
                     uds_state.markTxEpollRegistryDirty();
-                    conn_state.conn_apps_locks[si].unlock();
+                    conn_state.tables.conn_apps_locks[si].unlock();
                 }
                 session.destroyConn(idx);
                 cleaned += 1;

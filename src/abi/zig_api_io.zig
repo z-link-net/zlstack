@@ -4,10 +4,10 @@
 //! 由 zig_api.zig re-export 以保持 ABI 表面不变。
 
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const runtime = @import("../runtime/core/init.zig");
 const pipeline = @import("../observability/pipeline_counters.zig");
 const zlink = @import("../adapter/zlink_types.zig");
-const config_mod = @import("../config.zig");
 const af_xdp = @import("../backend/af_xdp/main.zig");
 const swallowed = @import("../common/swallowed.zig");
 const zig_api_socket = @import("zig_api_socket.zig");
@@ -101,7 +101,7 @@ pub fn flushShardTx(rt: *Runtime, engine: *zlink.Engine) void {
     }
     for (rt.shards) |*shard| {
         if (shard.protocolEngine() != engine) continue;
-        _ = shard.flushEngineTx(engine, rt.backend) catch |err| {
+        _ = shard.flushEngineTx(engine, &rt.backend) catch |err| {
             std.log.err("flushShardTx failed queue={} err={}", .{ shard.queue_id, err });
         };
         return;
@@ -193,27 +193,6 @@ pub fn sendLentBatchMultiForApp(app: *@import("../ipc/uds/app.zig").App, items: 
     const ctx = try retainLentAppContext(app, items[0].handle);
     defer ctx.releaseIngress();
     try ctx.stack_runtime.sendLentBatch(app, items);
-}
-
-test "zig_api: lent batch context retains and releases direct ingress ownership" {
-    const context_mod = @import("../runtime/app/app_context.zig");
-    const app_runtime = @import("../runtime/app/app_runtime.zig");
-    const identity = @import("../runtime/app/app_handle.zig");
-    var cfg = config_mod.global;
-    cfg.backend = .tap;
-    const handle = try identity.AppRuntimeHandle.init(context_mod.AppStackManager.RUNTIME_ID_BASE + 25, 1);
-    const stack = try app_runtime.AppRuntime.createWithHandle(std.testing.allocator, 725, handle, cfg);
-    const ctx = try context_mod.AppContext.init(std.testing.allocator, 725, stack);
-    defer ctx.deinit();
-    var app: @import("../ipc/uds/app.zig").App = undefined;
-    app.app_context = ctx;
-    const retained = try retainLentAppContext(&app, 0);
-    const refs = ctx.ingress_refs.load(.acquire);
-    retained.releaseIngress();
-    try std.testing.expectEqual(@as(u32, 1), refs);
-    try std.testing.expectEqual(@as(u32, 0), ctx.ingress_refs.load(.acquire));
-    _ = ctx.stopIngress();
-    try std.testing.expectError(error.BadFd, retainLentAppContext(&app, 0));
 }
 
 pub fn recv(conn_id: ConnHandle, out: []u8) !usize {

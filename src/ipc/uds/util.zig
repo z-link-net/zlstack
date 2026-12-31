@@ -13,6 +13,14 @@ pub var g_efd_exhausted_count: std.atomic.Value(u64) = .init(0);
 
 pub fn signalAppRuntimeWork(user_data: *anyopaque) void {
     const app: *App = @ptrCast(@alignCast(user_data));
+    // delivery 与 retry 同属一个 UDS worker（注册时保证
+    // uds_worker_id == client_worker_id）。retry 唤醒分支会同时执行
+    // retryPendingAccepts + flushAppDeliveries，因此只需一次 eventfd
+    // 写入即可覆盖两类工作，避免每次 completion 批量双写 eventfd。
+    if (app.uds_worker_id == app.client_worker_id) {
+        state.signalRetryWorkForApp(app);
+        return;
+    }
     state.signalDeliveryWorkForApp(app);
     state.signalRetryWorkForApp(app);
 }
@@ -46,14 +54,14 @@ pub fn routerForApp(app: *App) ?*ingress_router_mod.IngressRouter {
 }
 
 pub fn findAppByPidLocked(pid: i32) ?*App {
-    for (app_registry.global_apps.items) |app| {
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.pid == pid) return app;
     }
     return null;
 }
 
 pub fn findAppByFd(fd: i32) ?*App {
-    for (app_registry.global_apps.items) |app| {
+    for (app_registry.registry.global_apps.items) |app| {
         if (app.socket_fd == fd) return app;
     }
     return null;

@@ -32,7 +32,7 @@ const abandonStaleConnDelivery = shm_forward_mod.abandonStaleConnDelivery;
 fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
     const local_id: u64 = Handle.decodeLocalId(conn_id);
     if (shard_idx >= state.MAX_SHARDS or local_id >= state.MAX_CONNS_PER_SHARD) {
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
         return false;
     }
 
@@ -42,7 +42,7 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
     // false，导致 terminal 事件永远无法送达 zlwebserver。zlwebserver 不知道连接已关闭，
     // 402 个孤儿连接堆积 + stale_conn=63% CPU 浪费在反复重试已关闭连接。
     if (conn.state == .closed and !conn.terminalIsPending() and conn.recv_delivery != .pending) {
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
         // FIX: 返回 true 停止重试。返回 false 会导致 retry loop 空转。
         return true;
     }
@@ -54,11 +54,11 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
     // 加锁后的检查（line 140）是权威的：若 conn_apps 仍为 null 才是真正 stale。
 
     // P0-fix: 使用 per-shard 锁替代 global_apps_lock，消除 4-worker 跨 shard 争用。
-    conn_state.conn_apps_locks[shard_idx].lock();
-    const app = conn_state.conn_apps[shard_idx][local_id] orelse {
-        conn_state.conn_apps_locks[shard_idx].unlock();
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
-        _ = state_obs.retry_delivery_stale_no_app.fetchAdd(1, .monotonic);
+    conn_state.tables.conn_apps_locks[shard_idx].lock();
+    const app = conn_state.tables.conn_apps[shard_idx][local_id] orelse {
+        conn_state.tables.conn_apps_locks[shard_idx].unlock();
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_no_app.fetchAdd(1, .monotonic);
 
         // P0-CRITICAL-FIX：切勿在此调用 abandonStaleConnDelivery！
         // 在 TCP accept（数据到达时会生成 recv_ready）
@@ -70,28 +70,31 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
         return true;
     };
     if (app.stopping.load(.acquire)) {
-        conn_state.conn_apps_locks[shard_idx].unlock();
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
-        _ = state_obs.retry_delivery_stale_stopping.fetchAdd(1, .monotonic);
+        conn_state.tables.conn_apps_locks[shard_idx].unlock();
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_stopping.fetchAdd(1, .monotonic);
         abandonStaleConnDelivery(conn);
         return false;
     }
     if (!app.retainProducer()) {
-        conn_state.conn_apps_locks[shard_idx].unlock();
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
-        _ = state_obs.retry_delivery_stale_retain.fetchAdd(1, .monotonic);
+        conn_state.tables.conn_apps_locks[shard_idx].unlock();
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_retain.fetchAdd(1, .monotonic);
         abandonStaleConnDelivery(conn);
         return false;
     }
-    const rx_efd = conn_state.conn_rx_eventfds[shard_idx][local_id];
-    conn_state.conn_apps_locks[shard_idx].unlock();
+    const conn_rx_efd = conn_state.tables.conn_rx_eventfds[shard_idx][local_id];
+    conn_state.tables.conn_apps_locks[shard_idx].unlock();
     defer app.releaseProducer();
-    if (rx_efd == -1 or app.stopping.load(.acquire)) {
-        _ = state_obs.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
-        _ = state_obs.retry_delivery_stale_efd.fetchAdd(1, .monotonic);
+    if (conn_rx_efd == -1 or app.stopping.load(.acquire)) {
+        _ = state_obs.counters.retry_delivery_stale_conn.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_stale_efd.fetchAdd(1, .monotonic);
         abandonStaleConnDelivery(conn);
         return false;
     }
+    // Stage3-①: 表内共享通道 fd 归一化为该 shard 归属 worker 的 per-worker
+    // RX eventfd（表存储保持共享 fd 语义，private_rx_conns_count 统计不受影响）。
+    const rx_efd: i32 = if (conn_rx_efd == app.rx_efd) app.rxEfdForShard(shard_idx) else conn_rx_efd;
 
     // 已入队条目由 App 交付消费者拥有。已物化
     // 描述符仍属于该 shard，必须在不再从 engine
@@ -108,14 +111,14 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
     }
     if (conn.hasStagedDescriptor()) {
         if (!conn.hasMaterializedDescriptor()) {
-            _ = state_obs.retry_delivery_no_pending.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.retry_delivery_no_pending.fetchAdd(1, .monotonic);
             return false;
         }
         const desc = conn.staged_desc.?;
         const safe_shard_for_route = shard_idx % route_mod.MAX_ROUTE_SHARDS;
         const route = conn.stagedDeliveryRoute() orelse
             (route_mod.DeliveryRouteSidecarV1.legacy(safe_shard_for_route) catch {
-                _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
                 return false;
             });
         const item_kind: app_mod.DeliveryKind = if (conn.stagedDeliveryKind()) |kind| switch (kind) {
@@ -133,7 +136,7 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
             pipeline.monotonicNowNs(),
             state.MAX_SHARDS,
         ) catch {
-            _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
             return false;
         };
         // P0-DIRECT-DELIVERY 2026-08-02: 优先尝试直接 SHM 交付，绕过 MPSC 队列和 UDS worker。
@@ -142,16 +145,16 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
         if (!tryDirectDelivery(app, conn, item)) {
             if (!app.delivery_queue.push(item)) {
                 pipeline.incShmPushFail();
-                _ = state_obs.retry_delivery_queue_full.fetchAdd(1, .monotonic);
+                _ = state_obs.counters.retry_delivery_queue_full.fetchAdd(1, .monotonic);
                 // P4-opt: closed 连接的 terminal 投递失败时返回 false，打破 tight retry loop。
                 if (conn.state == .closed and item.kind == .terminal) return false;
                 return true;
             }
             pipeline.incShmPushOk();
             // ── 控制面投递计数 ──
-            if (item.kind == .connected) _ = state_obs.control_delivery_connected.fetchAdd(1, .monotonic);
-            if (item.kind == .send_ready) _ = state_obs.control_delivery_send_ready.fetchAdd(1, .monotonic);
-            if (item.kind == .terminal) _ = state_obs.control_delivery_terminal.fetchAdd(1, .monotonic);
+            if (item.kind == .connected) _ = state_obs.counters.control_delivery_connected.fetchAdd(1, .monotonic);
+            if (item.kind == .send_ready) _ = state_obs.counters.control_delivery_send_ready.fetchAdd(1, .monotonic);
+            if (item.kind == .terminal) _ = state_obs.counters.control_delivery_terminal.fetchAdd(1, .monotonic);
             if (item.kind == .terminal) {
                 conn.markTerminalDescriptorQueuedWithRoute(desc, item.route);
             } else {
@@ -164,10 +167,10 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
             }
             state.signalDeliveryWorkForApp(app);
         }
-        _ = state_obs.retry_delivery_ok.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.retry_delivery_ok.fetchAdd(1, .monotonic);
         // P0-fix: 成功投递后恢复 cooldown，允许正常频率重试后续条目。
         if (shard_idx < state.MAX_SHARDS) {
-            retry_wake.retry_timers[shard_idx].cooldown_ms.store(2, .release);
+            retry_wake.shared.retry_timers[shard_idx].cooldown_ms.store(2, .release);
         }
         return false;
     }
@@ -178,7 +181,7 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
             if (conn.terminalIsPending()) {
                 break :blk makeTerminalItem(shard_idx, conn, rx_efd, conn_id);
             }
-            _ = state_obs.retry_delivery_no_pending.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.retry_delivery_no_pending.fetchAdd(1, .monotonic);
             return false;
         };
         switch (kind) {
@@ -192,15 +195,15 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
                         if (conn.terminalIsPending()) {
                             break :blk makeTerminalItem(shard_idx, conn, rx_efd, conn_id);
                         }
-                        _ = state_obs.retry_delivery_no_pending.fetchAdd(1, .monotonic);
+                        _ = state_obs.counters.retry_delivery_no_pending.fetchAdd(1, .monotonic);
                         return false;
                     },
                     .alloc_fail, .recv_error => {
-                        _ = state_obs.retry_delivery_alloc_fail.fetchAdd(1, .monotonic);
+                        _ = state_obs.counters.retry_delivery_alloc_fail.fetchAdd(1, .monotonic);
                         // SHM pool 耗尽：使用更长冷却（100ms）让
                         // app 排空 buffer，避免 2ms 重试风暴。
                         if (shard_idx < state.MAX_SHARDS) {
-                            retry_wake.retry_timers[shard_idx].cooldown_ms.store(100, .release);
+                            retry_wake.shared.retry_timers[shard_idx].cooldown_ms.store(100, .release);
                         }
                         return true;
                     },
@@ -222,16 +225,16 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
     if (!tryDirectDelivery(app, conn, item)) {
         if (!app.delivery_queue.push(item)) {
             pipeline.incShmPushFail();
-            _ = state_obs.retry_delivery_queue_full.fetchAdd(1, .monotonic);
+            _ = state_obs.counters.retry_delivery_queue_full.fetchAdd(1, .monotonic);
             // P4-opt: 同上 — closed 连接的 terminal 投递失败时打破 retry loop。
             if (conn.state == .closed and item.kind == .terminal) return false;
             return true;
         }
         pipeline.incShmPushOk();
         // ── 控制面投递计数 ──
-        if (item.kind == .connected) _ = state_obs.control_delivery_connected.fetchAdd(1, .monotonic);
-        if (item.kind == .send_ready) _ = state_obs.control_delivery_send_ready.fetchAdd(1, .monotonic);
-        if (item.kind == .terminal) _ = state_obs.control_delivery_terminal.fetchAdd(1, .monotonic);
+        if (item.kind == .connected) _ = state_obs.counters.control_delivery_connected.fetchAdd(1, .monotonic);
+        if (item.kind == .send_ready) _ = state_obs.counters.control_delivery_send_ready.fetchAdd(1, .monotonic);
+        if (item.kind == .terminal) _ = state_obs.counters.control_delivery_terminal.fetchAdd(1, .monotonic);
         if (item.kind == .terminal) {
             conn.markTerminalDescriptorQueuedWithRoute(item.desc, item.route);
         } else {
@@ -244,10 +247,10 @@ fn retryConnDelivery(shard_idx: u16, conn_id: u64, conn: *conn_mod.Conn) bool {
         }
         state.signalDeliveryWorkForApp(app);
     }
-    _ = state_obs.retry_delivery_ok.fetchAdd(1, .monotonic);
+    _ = state_obs.counters.retry_delivery_ok.fetchAdd(1, .monotonic);
     // P0-fix: 成功投递后恢复 cooldown，允许正常频率重试后续条目。
     if (shard_idx < state.MAX_SHARDS) {
-        retry_wake.retry_timers[shard_idx].cooldown_ms.store(2, .release);
+        retry_wake.shared.retry_timers[shard_idx].cooldown_ms.store(2, .release);
     }
     return false;
 }
@@ -323,14 +326,15 @@ fn replayRetryPass(shard_idx: u16, budget: usize) bool {
     return ctx.retryable;
 }
 
-pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) void {
-    if (shard_idx >= state.MAX_SHARDS) return;
+/// 返回 true 表示 budget 耗尽、可能仍有未排空的 ack（调用方须重新置位）。
+pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) bool {
+    if (shard_idx >= state.MAX_SHARDS) return false;
     const rt = zig_api.runtimeHandle();
-    if (shard_idx >= rt.shards.len) return;
+    if (shard_idx >= rt.shards.len) return false;
     const session = rt.shards[shard_idx].sessionTable();
     var b: usize = budget;
     while (b > 0) : (b -= 1) {
-        const ack = state.dequeueDeliveryAck(shard_idx) orelse break;
+        const ack = state.dequeueDeliveryAck(shard_idx) orelse return false;
         ack.item.validate(state.MAX_SHARDS) catch continue;
         route_mod.validateLegacyAckRoute(ack.item.route, shard_idx, state.MAX_SHARDS) catch continue;
         const conn = session.getConnByHandle(ack.item.conn_id) orelse continue;
@@ -355,15 +359,15 @@ pub fn drainDeliveryAcks(shard_idx: u16, budget: usize) void {
         // 而积压的 item（否则 retry 队列卡死，DELIVERY_AGE 秒级积压）。
         const ack_local = Handle.decodeLocalId(ack.item.conn_id);
         if (shard_idx < state.MAX_SHARDS and ack_local < state.MAX_CONNS_PER_SHARD) {
-            conn_state.conn_apps_locks[shard_idx].lock();
-            const ack_app = conn_state.conn_apps[shard_idx][ack_local];
+            conn_state.tables.conn_apps_locks[shard_idx].lock();
+            const ack_app = conn_state.tables.conn_apps[shard_idx][ack_local];
             const ack_worker = if (ack_app) |a| a.uds_worker_id else null;
-            conn_state.conn_apps_locks[shard_idx].unlock();
+            conn_state.tables.conn_apps_locks[shard_idx].unlock();
             if (ack_worker) |w| state.signalDeliveryWorkForWorker(w);
         }
     }
+    return true;
 }
-
 pub fn retryPendingForShard(shard_idx: u16, budget: usize) bool {
     return replayRetryPass(shard_idx, budget);
 }

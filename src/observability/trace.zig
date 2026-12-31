@@ -632,7 +632,7 @@ fn renderAndPrintTimeline(timeline: *ConnectionTimeline) void {
     const event_count = @min(timeline.event_count, timeline.events.len);
     if (event_count == 0) return;
 
-    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_timeline_log, .{ .write = true, .create = true }) catch return;
+    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_timeline_log, .{ .write = true, .create = true, .nofollow = true, .nonblock = true }) catch return;
     defer os_compat.fs.close(fd);
 
     _ = std.os.linux.syscall3(std.os.linux.SYS.lseek, @intCast(fd), 0, 2);
@@ -693,7 +693,7 @@ fn renderAndPrintTimeline(timeline: *ConnectionTimeline) void {
 }
 
 fn writePrometheusMetrics(m: TraceMetrics, r: TraceRates) !void {
-    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_metrics_prom, .{ .write = true, .create = true, .truncate = true }) catch return;
+    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_metrics_prom, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch return;
     defer os_compat.fs.close(fd);
 
     var buf: [8192]u8 = undefined;
@@ -769,7 +769,7 @@ fn writePrometheusMetrics(m: TraceMetrics, r: TraceRates) !void {
 }
 
 fn writeJsonMetrics(m: TraceMetrics, r: TraceRates) !void {
-    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_metrics_json, .{ .write = true, .create = true, .truncate = true }) catch return;
+    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_metrics_json, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch return;
     defer os_compat.fs.close(fd);
 
     var buf: [8192]u8 = undefined;
@@ -1265,7 +1265,7 @@ pub fn writeLatencyJson() void {
         f(&aggregated);
         return;
     }
-    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_latency_json, .{ .write = true, .create = true, .truncate = true }) catch return;
+    const fd = os_compat.fs.openFileAbsolute(os_paths.tmp_latency_json, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch return;
     defer os_compat.fs.close(fd);
 
     os_compat.fs.writeAll(fd, "{\n  \"latency_us\": {\n") catch {

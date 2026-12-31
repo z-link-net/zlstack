@@ -103,8 +103,71 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.protocol_stage_rx_tcp_syn,      info.protocol_stage_rx_tcp_payload,  info.protocol_rx_dropped_checksum_fail, info.protocol_rx_dropped_unsupported_proto, info.protocol_rx_dropped_invalid_frame,
             info.protocol_rx_dropped_batch_fail, info.protocol_rx_dropped_frame_fail,
         });
+        var exec_busy_buf: [runtime.APP_SHARD_DIAG_BUCKETS * 24]u8 = undefined;
+        var drain_busy_buf: [runtime.APP_SHARD_DIAG_BUCKETS * 24]u8 = undefined;
+        var lock_role_buf: [runtime.LOCK_CALLER_ROLES * 24]u8 = undefined;
+        var exec_busy_len: usize = 0;
+        var drain_busy_len: usize = 0;
+        var lock_role_len: usize = 0;
+        for (info.lock_without_owner_by_role) |role_count| {
+            const seg_role = std.fmt.bufPrint(lock_role_buf[lock_role_len..], "{d},", .{role_count}) catch break;
+            lock_role_len += seg_role.len;
+        }
+        for (0..runtime.APP_SHARD_DIAG_BUCKETS) |shard_i| {
+            const seg_busy = std.fmt.bufPrint(exec_busy_buf[exec_busy_len..], "{d},", .{info.exec_owner_busy_shards[shard_i]}) catch break;
+            exec_busy_len += seg_busy.len;
+            const seg_drain = std.fmt.bufPrint(drain_busy_buf[drain_busy_len..], "{d},", .{info.drain_busy_shards[shard_i]}) catch break;
+            drain_busy_len += seg_drain.len;
+        }
+        std.log.warn("APP_OWNERSHIP|app_id={d}|exec_busy={d}|exec_busy_shards=[{s}]|owner_mismatch={d}|mode_mismatch={d}|last_busy[callsite=0x{x},entry={d},this={d},other={d}]|lock_no_owner={d}|last_lock_no_owner_callsite=0x{x}|last_lock_no_owner_role={d}|lock_no_owner_by_role=[{s}]|drain_busy={d}|drain_busy_shards=[{s}]|rx_backlog={d}|rx_backlog_max={d}|rx_event_depth={d}|rx_lane_depth={d}|rx_lane_max_depth={d}|rx_ready_wait_rounds_max={d}|rx_ring_age_ms_max={d}|rx_ring_age_samples={d}", .{
+            info.app_id,
+            info.exec_owner_busy_total,
+            exec_busy_buf[0..exec_busy_len],
+            info.exec_owner_mismatch_total,
+            info.exec_mode_mismatch_total,
+            info.exec_last_busy_callsite,
+            info.exec_last_busy_entry,
+            info.exec_last_busy_this_thread,
+            info.exec_last_busy_other_thread,
+            info.lock_without_owner_total,
+            info.last_lock_without_owner_callsite,
+            info.last_lock_without_owner_role,
+            lock_role_buf[0..lock_role_len],
+            info.drain_busy_total,
+            drain_busy_buf[0..drain_busy_len],
+            info.rx_backlog_total,
+            info.rx_backlog_max_shard,
+            info.runtime_rx_event_depth,
+            info.rx_spsc_total_depth,
+            info.rx_spsc_max_depth,
+            info.rx_spsc_max_ready_wait_rounds,
+            info.rx_ring_age_max_ns / std.time.ns_per_ms,
+            info.rx_ring_age_samples,
+        });
+        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}|pull_rounds={d}|pull_empty={d}|pull_nonempty={d}|pull_lane_scans={d}|pull_items={d}|pull_wait_ms={d}|pull_wake_suppressed={d}", .{
+            info.app_id,
+            info.tx_retry_count,
+            info.tx_retry_exhausted,
+            info.tx_retry_stall_rounds,
+            info.tx_retry_oldest_age_ns / std.time.ns_per_ms,
+            info.lent_gate_backpressure,
+            info.lent_slot_backpressure,
+            info.lent_submitted_batches,
+            info.lent_reaped_batches,
+            info.lent_oldest_inflight_ns / std.time.ns_per_ms,
+            info.lent_inflight_bytes,
+            info.worker_effective_drive_calls,
+            info.worker_timer_late_max_ns / std.time.ns_per_ms,
+            info.worker_pull_rounds,
+            info.worker_pull_empty_rounds,
+            info.worker_pull_nonempty_rounds,
+            info.worker_pull_lane_scans,
+            info.worker_pull_items,
+            info.worker_pull_wait_ns / std.time.ns_per_ms,
+            info.worker_pull_wake_suppressed,
+        });
         std.log.warn("APP_RX_ADOPTION|app_id={d}|adopted={d}", .{ info.app_id, info.rx_adoptions });
-        std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{
+        std.log.warn("APP_WORKER_LOOKUP|app_id={d}|sess_hit={d}|sess_miss={d}|listen_hit={d}|listen_miss={d}|flow_cache_hit={d}|flow_cache_miss={d}|flow_cross_shard_drops={d}|flow_lookup_null={d}|tcp_last_flow_hit={d}|tx_push_ok={d}|tx_push_fail={d}", .{
             info.app_id,
             info.protocol_session_lookup_hits,
             info.protocol_session_lookup_misses,
@@ -112,6 +175,8 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.protocol_listener_lookup_misses,
             info.protocol_tcp_flow_cache_hits,
             info.protocol_tcp_flow_cache_misses,
+            info.protocol_tcp_flow_cache_cross_shard_drops,
+            info.protocol_tcp_rx_unknown_data_drops,
             info.protocol_tcp_last_flow_hits,
             info.protocol_stage_tx_push_ok,
             info.protocol_stage_tx_push_fail,
@@ -261,10 +326,32 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
 /// 依 rt（debugAfXdp/config/afXdpQueueSnapshot）与 pipeline 全局，无累加器依赖。
 fn emitAfXdpPipelineDiagnostics(rt: *runtime.StackRuntime) void {
     if (rt.debugAfXdp()) |af| {
-        std.log.warn("PIPELINE_AF_XDP: fill_level={} comp_level={} rx_entries={} tx_entries={} rx_seen={} rx_dropped={} tx_ring_full={} free_ring_full={} free_ring_deferred_overflow={} free_reclaim_retry={} free_reclaim_terminal_fail={} rx_chunk_claim_fail={} rx_chunk_duplicate={} rx_chunk_fill_return={} umem_bytes={}", .{
-            af.fill_level,     af.comp_level,                  af.rx_entries,                af.tx_entries,                      af.rx_seen_packets,     af.rx_dropped,         af.tx_ring_full,
+        std.log.warn("PIPELINE_AF_XDP: fill_level={} comp_level={} rx_entries={} tx_entries={} rx_seen={} rx_dropped={} rx_dropped_sys={} tx_ring_full={} free_ring_full={} free_ring_deferred_overflow={} free_reclaim_retry={} free_reclaim_terminal_fail={} rx_chunk_claim_fail={} rx_chunk_duplicate={} rx_chunk_fill_return={} umem_bytes={}", .{
+            af.fill_level,     af.comp_level,                  af.rx_entries,                af.tx_entries,                      af.rx_seen_packets,     af.rx_dropped,         af.rx_dropped_sys, af.tx_ring_full,
             af.free_ring_full, af.free_ring_deferred_overflow, af.free_ring_reclaim_retries, af.free_ring_reclaim_terminal_fail, af.rx_chunk_claim_fail, af.rx_chunk_duplicate, af.rx_chunk_fill_return,
             af.umem_bytes,
+        });
+        const backend_snap = af_xdp_backend.debugBackendSnapshot();
+        const recv_avg_batch: u64 = if (backend_snap.recv_batch_calls > 0) backend_snap.recv_batch_pkts / backend_snap.recv_batch_calls else 0;
+        const send_avg_batch: u64 = if (backend_snap.send_batch_calls > 0) backend_snap.send_batch_pkts / backend_snap.send_batch_calls else 0;
+        std.log.warn("AF_XDP_BACKEND|recv_empty_polls={d}|recv_calls={d}|recv_pkts={d}|recv_avg={d}|send_calls={d}|send_pkts={d}|send_avg={d}|fill_starve={d}|poll_need_wakeup={d}|tx_wakeup_sendto={d}|poll_sys_calls={d}|poll_sys_total_us={d}|poll_sys_max_us={d}|drop={d}|free_flush={d}|free_kick={d}|comp_reclaimed={d}", .{
+            backend_snap.recv_empty_polls,
+            backend_snap.recv_batch_calls,
+            backend_snap.recv_batch_pkts,
+            recv_avg_batch,
+            backend_snap.send_batch_calls,
+            backend_snap.send_batch_pkts,
+            send_avg_batch,
+            backend_snap.fill_ring_starve,
+            backend_snap.poll_need_wakeup_calls,
+            backend_snap.tx_wakeup_sendto_calls,
+            backend_snap.poll_sys_calls,
+            backend_snap.poll_sys_time_total_ns / std.time.ns_per_us,
+            backend_snap.poll_sys_time_max_ns / std.time.ns_per_us,
+            backend_snap.drop_count,
+            backend_snap.free_ring_flush_calls,
+            backend_snap.free_ring_kick_calls,
+            backend_snap.completion_reclaimed,
         });
 
         // TX_COMPLETION_PIPELINE：每队列 completion + FreeRing + TX 环诊断
@@ -319,9 +406,9 @@ fn emitAfXdpPipelineDiagnostics(rt: *runtime.StackRuntime) void {
 /// 从 statsCallback 抽取：TX_DISPATCH_COUNTERS + TX_DISPATCH_SUB。
 /// 仅读 uds_state 全局原子（此处用文件级 uds_state_mod）与 pipeline 全局，无 rt。
 pub fn emitTxDispatchCounters() void {
-    const desc = state_obs.tx_dispatch_descriptors.load(.monotonic);
-    const efd = state_obs.eventfd_write_count.load(.monotonic);
-    const qfull = state_obs.queue_full_count.load(.monotonic);
+    const desc = state_obs.counters.tx_dispatch_descriptors.load(.monotonic);
+    const efd = state_obs.counters.eventfd_write_count.load(.monotonic);
+    const qfull = state_obs.counters.queue_full_count.load(.monotonic);
     const ratio: u64 = if (desc > 0) (efd * 100) / desc else 0;
 
     var shard_buf: [512]u8 = undefined;
@@ -331,7 +418,7 @@ pub fn emitTxDispatchCounters() void {
         swallowed.note(.observability_best_effort);
     };
     var first = true;
-    for (&state_obs.tx_dispatch_per_shard, 0..) |*c, i| {
+    for (&state_obs.counters.tx_dispatch_per_shard, 0..) |*c, i| {
         const cnt = c.load(.monotonic);
         if (cnt > 0) {
             if (!first) shard_writer.print(",", .{}) catch {
@@ -354,7 +441,7 @@ pub fn emitTxDispatchCounters() void {
         swallowed.note(.observability_best_effort);
     };
     var wake_first = true;
-    for (&state_obs.wake_per_shard, 0..) |*c, i| {
+    for (&state_obs.counters.wake_per_shard, 0..) |*c, i| {
         const cnt = c.load(.monotonic);
         if (cnt > 0) {
             if (!wake_first) wake_writer.print(",", .{}) catch {
@@ -371,8 +458,8 @@ pub fn emitTxDispatchCounters() void {
     };
 
     std.log.warn("TX_DISPATCH_COUNTERS: descriptors={d} eventfd_write={d} ratio={d}% queue_full={d} flush_calls={d} flush_dispatched={d} avg_batch={d} {s} {s}", .{
-        desc,                                      efd,                                            ratio,                                                                                                                qfull,
-        state_obs.tx_flush_calls.load(.monotonic), state_obs.tx_flush_dispatched.load(.monotonic), if (state_obs.tx_flush_dispatched.load(.monotonic) > 0) desc / state_obs.tx_flush_dispatched.load(.monotonic) else 0, shard_fbs.getWritten(),
+        desc,                                               efd,                                                     ratio,                                                                                                                                  qfull,
+        state_obs.counters.tx_flush_calls.load(.monotonic), state_obs.counters.tx_flush_dispatched.load(.monotonic), if (state_obs.counters.tx_flush_dispatched.load(.monotonic) > 0) desc / state_obs.counters.tx_flush_dispatched.load(.monotonic) else 0, shard_fbs.getWritten(),
         wake_fbs.getWritten(),
     });
 
@@ -566,7 +653,7 @@ pub fn emitPipelineRateAndWatchdog(rt: *runtime.StackRuntime, shard_stats: *cons
                 si, shard.worker_id, shard.queue_id, shard.is_io_worker, sd, sc, s_conn, s_init, s_closing, s_closed, lc,
             });
         }
-        const tx_dispatch_wouldblock = state_obs.tx_dispatch_wouldblock.load(.monotonic);
+        const tx_dispatch_wouldblock = state_obs.counters.tx_dispatch_wouldblock.load(.monotonic);
         std.log.warn("PIPELINE_GAUGE: completion_depth={} sockets={} connected={} listeners={} tx_dispatch_depth={} send_wouldblock={}", .{
             total_comp_depth, total_sock_count, total_connected, total_listener_count, total_tx_dispatch_depth, tx_dispatch_wouldblock,
         });

@@ -10,7 +10,7 @@ const AppRuntimeWorker = @import("../app/app_runtime_worker.zig").AppRuntimeWork
 const idle_streak_threshold: u32 = 256;
 
 pub fn sampleWorkerTelemetry(self: *AppRuntimeWorker, engine: *zlink.Engine) void {
-    if (self.probe_update_tick & 1023 == 0 and self.idle_streak < idle_streak_threshold) {
+    if (self.probe_update_tick & 1023 == 0 and self.drain_hot.idle_streak < idle_streak_threshold) {
         const probe = engine.getPerfProbe();
         self.shard_zlink_probe.process_frame_batch_ns = probe.process_frame_batch_ns;
         self.shard_zlink_probe.process_frame_ns = probe.process_frame_ns;

@@ -13,10 +13,12 @@ pub fn MpscQueue(comptime T: type) type {
         buffer: []T,
         // 容量掩码，用于快速取模
         mask: usize,
-        // 写指针，生产者写入位置
-        head: std.atomic.Value(usize),
-        // 读指针，消费者读取位置
-        tail: std.atomic.Value(usize),
+        // 写指针，生产者写入位置。与 tail/lock 隔离到独立 cache line：
+        // 属主消费者每轮写 tail，生产者每轮写 head + CAS lock，若同处
+        // 一行会形成跨核 false sharing（driveEngine/len 每轮命中该行）。
+        head: std.atomic.Value(usize) align(64),
+        // 读指针，消费者读取位置（独立 cache line）
+        tail: std.atomic.Value(usize) align(64),
         // 并发自旋锁
         lock: std.atomic.Value(bool),
 
@@ -51,6 +53,11 @@ pub fn MpscQueue(comptime T: type) type {
         // 生产者：多个线程并发写入，带自旋锁保证多生产者线程安全
         // 区分成功、队列满与高竞争超时，消除 nanosleep 系统调用
         pub fn pushDetailed(self: *Self, item: T) PushResult {
+            return self.pushDetailedRef(&item);
+        }
+
+        /// 引用版本：直接把 item.* 写入环槽，避免大元素按值形参二次拷贝。
+        pub fn pushDetailedRef(self: *Self, item: *const T) PushResult {
             var retries: usize = 0;
             while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
                 if (retries < 32) {
@@ -71,13 +78,17 @@ pub fn MpscQueue(comptime T: type) type {
                 return .full;
             }
 
-            self.buffer[head & self.mask] = item;
+            self.buffer[head & self.mask] = item.*;
             self.head.store(head + 1, .release);
             return .ok;
         }
 
         pub fn push(self: *Self, item: T) bool {
-            return self.pushDetailed(item) == .ok;
+            return self.pushDetailedRef(&item) == .ok;
+        }
+
+        pub fn pushRef(self: *Self, item: *const T) bool {
+            return self.pushDetailedRef(item) == .ok;
         }
 
         // 消费者：单个线程读取
@@ -96,6 +107,17 @@ pub fn MpscQueue(comptime T: type) type {
             const item = self.buffer[tail & self.mask];
             self.tail.store(tail + 1, .release);
             return item;
+        }
+
+        /// 窥视未消费的第 offset 个已发布条目（仅单消费者调用）。
+        /// 不推进 tail；调用方可在 barrier 判定中只消费其之前的条目。
+        pub fn peekAt(self: *const Self, offset: usize) ?T {
+            const tail = self.tail.load(.acquire);
+            const head = self.head.load(.acquire);
+            if (tail >= head) return null;
+            const available = head - tail;
+            if (offset >= available) return null;
+            return self.buffer[(tail + offset) & self.mask];
         }
 
         // 批量弹出多个元素到 out 切片中
@@ -136,6 +158,14 @@ pub fn MpscQueue(comptime T: type) type {
         // 返回队列总容量
         pub fn capacity(self: *const Self) usize {
             return self.buffer.len;
+        }
+
+        comptime {
+            // 保护跨核布局：head（生产者写）与 tail（消费者写）必须分处不同
+            // 64B cache line，否则属主每轮 drain 会与生产者互相失效同一行。
+            if (@offsetOf(Self, "head") / 64 == @offsetOf(Self, "tail") / 64) {
+                @compileError("MpscQueue head/tail must occupy distinct cache lines");
+            }
         }
     };
 }
@@ -250,4 +280,18 @@ test "mpsc_queue: MpscQueue - FIFO order preserved" {
     }
 
     try std.testing.expect(queue.pop() == null);
+}
+
+test "mpsc_queue: peekAt exposes published entries without consuming" {
+    const allocator = std.testing.allocator;
+    var queue = try MpscQueue(u32).init(allocator, 4);
+    defer queue.deinit(allocator);
+    try std.testing.expect(queue.peekAt(0) == null);
+    try std.testing.expect(queue.push(10));
+    try std.testing.expect(queue.push(20));
+    try std.testing.expectEqual(@as(?u32, 10), queue.peekAt(0));
+    try std.testing.expectEqual(@as(?u32, 20), queue.peekAt(1));
+    try std.testing.expect(queue.peekAt(2) == null);
+    try std.testing.expectEqual(@as(?u32, 10), queue.pop());
+    try std.testing.expectEqual(@as(?u32, 20), queue.peekAt(0));
 }

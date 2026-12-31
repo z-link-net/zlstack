@@ -28,8 +28,9 @@ workers = 8
 # 都会初始化独立的 RuntimeContext，无多 App 需求时保持默认 4。
 # max_apps = 4
 processing_workers = 4
-# 每个 App 的协议分片数。必须与 App worker 数一致（本 bench 为 2），不要盲目匹配 queue_count：
-# 4 shards + 2 App workers 会让 4 个协议分片争抢 2 个 App worker，h1/h2 吞吐减半、p99 翻倍。
+# 每个 App 的协议分片数。start_af_xdp/start_dpdk 会按 clamp(queue_count/app_count, 1, 16)
+# 自动通过 ZLSTACK_APP_SHARD_COUNT 覆盖（契约 max_shm_shards=16，池按 shard 数动态分配子环表）；
+# 直接运行二进制时保留此默认值。
 app_shard_count = 2
 # QUIC 1-RTT 短头包的 DCID 定长（CID 路由表的键长）。短头不带长度字段，
 # 必须与 App 侧 SCID 生成长度严格一致（zlquic native = 8）。
@@ -57,6 +58,9 @@ tx_flush_poll_interval = 2
 batch_size = 1024
 # TX 描述符单轮派发预算（默认 256，高吞吐扩至 1024）
 tx_submit_budget = 1024
+# Shard-Direct pending 重试退避（微秒；0 按 1us 处理）。无 credit/部分发送连接在该退避后重试，
+# 协议/IO 有进展时可由 kickPendingRetries 提前唤醒。
+shard_direct_pending_retry_us = 50
 # CPU 亲和性模式: "none", "flow_hash", "core_local"
 affinity = "core_local"
 # 管理面 UDS Socket 路径
@@ -91,13 +95,18 @@ adaptive_ewma_alpha = 0.2
 # 空闲自适应休眠与功耗配置 (Worker Idle Sleep Tuning)
 # ============================================================================
 # 进入休眠前的自旋空转轮数 (0=无工作立即休眠, 16~32=平滑防抖自旋, >1000=偏向忙轮询)
-worker_idle_spin_count = 128
+worker_idle_spin_count = 4
 # 一级空闲 (短间隙/轻突发) 微休眠时长 (微秒, 默认 100µs, 0=纯忙轮询)
 worker_idle_sleep_min_us = 100
 # 二级空闲 (请求稀疏) 中度休眠时长 (微秒, 默认 1000µs 即 1ms)
 worker_idle_sleep_med_us = 1000
 # 三级空闲 (完全无流量) 深度休眠时长 (毫秒, 默认 10ms, 彻底降低空闲 CPU 与功耗)
 worker_idle_sleep_max_ms = 10
+# AppShard 完整 engine 探针的空轮间隔。廉价工作信号出现时仍立即探针。
+app_shard_engine_probe_interval_rounds = 8
+# 自旋轮数之后进入中度/深度空闲退避的额外空轮数。
+worker_idle_medium_rounds = 16
+worker_idle_deep_rounds = 64
 # IO Worker 空闲阻塞检测阈值 (微秒, 默认 1000µs, 0=纯忙轮询)
 io_idle_block_us = 1000
 
@@ -164,9 +173,13 @@ io_idle_block_us = 1000
 # --- IO / processing 循环与休眠 ---
 # IO worker 深空闲判定阈值（毫秒）
 # io_idle_deep_block_ms = 5000
-# IO worker 常规 / 深空闲阻塞 poll 超时（秒）
+# IO worker 常规 / 深空闲阻塞 poll 超时（历史命名 _s，实际毫秒）
 # io_idle_poll_timeout_s = 1
 # io_idle_deep_poll_timeout_s = 5
+# AF_XDP 睡眠态 ppoll µs 超时（内核 zero-copy 下 poll(xsk_fd) 不按包唤醒，
+# 唤醒延迟实际=超时；µs 档压首包延迟。0=禁用回退毫秒档）
+# io_idle_poll_timeout_us = 250
+# io_idle_deep_poll_timeout_us = 0
 # IO worker 已关闭连接清理间隔（毫秒）
 # io_cleanup_interval_ms = 100
 # processing worker 清理间隔（毫秒）/ 空闲休眠（微秒）
@@ -329,6 +342,15 @@ use_need_wakeup = false
 # 减少 need_wakeup 模式下的系统调用次数，提升小包发送性能
 # TX kick 批量阈值（黄金值 16，自适应机制兼顾小包即时与大并发系统调用聚合）
 tx_kick_threshold = 16
+# NAPI/softirq 协作让出策略。默认值保持当前稳定策略，可用环境变量覆盖。
+sched_yield_enabled = true
+sched_yield_quiet_streak = 64
+sched_yield_quiet_interval = 256
+sched_yield_active_interval = 1024
+# NAPI kick 候选周期和时间下限。0 可关闭对应安全网，需配合停滞回归验证。
+napi_kick_interval_rounds = 32
+napi_kick_min_interval_us = 1000
+idle_wakeup_interval_us = 100000
 # 空闲时的休眠间隔 (微秒)：10 = 无包时短暂让出 CPU，彻底消除无谓忙轮询
 wakeup_us = 10
 # XSKMAP 固定路径 (必须与外部 XDP 程序加载器一致)
@@ -341,6 +363,10 @@ mode = "plugin"
 
 
 [zlink]
+# Ring 水位采样间隔（毫秒），0 表示禁用全局流控 (默认 10)
+# flow_ctrl_sample_interval_ms = 10
+# 是否启用全局 Ring 水位感知流控 (默认 true)
+# flow_ctrl_enabled = true
 # 每分片支持的最大 TCP 连接数（4 分片 × 16384 = 单实例 65536 连接，完美覆盖 50k 压测并节省 4GB 内存）
 max_tcp_conn = 16384
 # 最大等待连接队列
@@ -349,6 +375,23 @@ max_pending_accepts = 16384
 max_udp_sessions = 4096
 # 每分片支持的最大监听器数量（默认 2048）
 max_listeners = 4096
+# --- DoS 防护（映射到 zlink Config.dos）---
+# 每秒最大 SYN 数（默认 200000）
+# dos_max_syn_per_sec = 200000
+# 每秒最大 UDP 包数（默认 100000）
+# dos_max_udp_per_sec = 100000
+# 每秒最大 ICMP 包数（默认 10000）
+# dos_max_icmp_per_sec = 10000
+# 最大半开连接数（默认 1024）
+# dos_max_half_open_connections = 1024
+# 每源 IP 最大活跃 TCP 连接数（默认 100；0 表示不限制）
+# dos_max_connections_per_ip = 100
+# 是否启用 SYN Cookie（默认 true；关闭后监听器拒绝新 SYN，仅用于故障排查）
+# dos_enable_syn_cookie = true
+# 是否启用 UDP 速率限制（默认 true）
+# dos_enable_udp_limit = true
+# 是否启用 ICMP 速率限制（默认 true）
+# dos_enable_icmp_limit = true
 # 定时器容量（单分片 16384，4 分片合计 65536）
 timer_capacity = 16384
 # 最大事件队列长度（必须是 2 的幂）
@@ -422,6 +465,16 @@ tcp_enable_sack = true
 # tcp_enable_nagle = false
 # 是否开启 TCP 延迟/聚合 ACK (设为 true 开启自适应延迟与响应捎带 ACK，消除 50% 纯 ACK 报文)
 tcp_enable_delayed_ack = false
+# 强化捎带确认：抑制"TX 环为空即立即发独立纯 ACK"的自适应启发式。
+# 该启发式假设协议栈与应用同进程；在 user-direct（zlstackd + zlwebserver 跨进程）下，
+# ACK 决策点上响应仍在 SHM 管道内、TX 环必然为空，于是每请求都多发一个纯 ACK
+# （实测 0.573 个/请求、TX 包数 +57%）。开启后降为 0.000（与内核栈一致），
+# H1 QPS +16.5%、H2 +4.9%、H3 无影响。仍保留 RFC 1122 的"每 2 个满段必须 ACK"
+# 与零窗口探测立即 ACK；推迟的确认由 zlink 的 delayed_ack_timeout_ms 上限定时器
+# 兜底（默认 40ms，≤500ms，满足 RFC 1122 §4.2.3.2）。
+# 代码默认仍为 false 以限定行为变更范围；启动脚本已默认置 1，
+# 可用 ZLSTACK_TCP_DEFER_PURE_ACK=0 关闭。
+# tcp_defer_pure_ack = false
 # TCP 最大重传次数 (提升至 8 次，给予极端并发高排队充分重传容限)
 tcp_max_retrans = 8
 # TCP 控制报文默认窗口大小 (默认 65535)
@@ -436,12 +489,6 @@ tcp_max_retrans = 8
 # tcp_icmp_rate_budget_frames = 512
 # 是否在单线程模式下运行引擎 (默认 true，移除 SpscRing 中的原子操作以获得更高单线程性能)
 # single_threaded = true
-
-# --- 流控配置 (Flow Control) ---
-# Ring 水位采样间隔（毫秒），0 表示禁用全局流控 (默认 10)
-# flow_ctrl_sample_interval_ms = 10
-# 是否启用全局 Ring 水位感知流控 (默认 true)
-# flow_ctrl_enabled = true
 
 # --- 内存管理配置 (Memory Config) ---
 # Slab 内存池中 2048 字节数据包缓冲区数量（科学配置：AF_XDP 零拷贝走 UMEM，Slab 作为 per-engine 兜底缓冲，8192 × 4 shards = 32768/app，全量 20 engines 节省 3.2GB 内存）

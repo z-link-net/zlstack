@@ -25,7 +25,7 @@
 | `bind.zig` / `connect.zig` / `accept.zig` / `close_conn.zig` | 端口绑定、连接建立/接受/关闭 |
 | `app.zig` / `state.zig` | App 对象与全局状态（`global_apps`、`global_listeners`、`app_id_bitmap`） |
 | `shm_forward.zig` | SHM 流量转发（`forwardShmTraffic`/`forwardShmTrafficBudgeted`） |
-| `delivery_route.zig` / `delivery_flush.zig` / `tx_drain.zig` | 投递路由、flush、TX 排空 |
+| `delivery_route.zig` / `delivery_flush.zig` | 投递路由、交付 flush；TX 统一走 Shard-Direct lane |
 | `completion_scan.zig` / `reaped_traffic.zig` | 完成扫描、已回收流量 |
 | `conn_install.zig` / `epoll_register.zig` / `eventfd_pool.zig` | 连接安装、epoll 注册、eventfd 池 |
 | `handoff.zig` | 零停机连接迁移/热接管（`handoff_takeover`） |

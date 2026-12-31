@@ -6,8 +6,8 @@ const c = @import("c.zig");
 const mempool = @import("mempool.zig");
 const counters = @import("counters.zig");
 
-// 单次 burst 发送的最大数据包数
-pub const MAX_TX_BURST: usize = 32;
+// 单次 burst 发送的最大数据包数（增大 TX burst 摊薄 PMD 调用开销；RX burst 保持 32 控制队列上下文大小）
+pub const MAX_TX_BURST: usize = 64;
 
 // 将数据拷贝到 mbuf 中并设置长度，返回是否成功
 pub fn prepareMbuf(mbuf: *c.rte_mbuf, data: []const u8) bool {

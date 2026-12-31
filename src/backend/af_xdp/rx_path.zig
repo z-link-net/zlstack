@@ -1,6 +1,7 @@
 //! AF_XDP 接收路径实现
 //! 提供 recv、recvBatch、flushFreeRing 和 doRecvBatchPkt 等接收功能
 const std = @import("std");
+const config_access = @import("../../config_access.zig");
 const trait = @import("../trait.zig");
 const zlink = @import("zlink");
 const ring_mod = @import("../../common/ring.zig");
@@ -10,7 +11,6 @@ const sim = @import("sim.zig");
 const debug = @import("debug.zig");
 const umem = @import("umem.zig");
 const types_mod = @import("types.zig");
-const config_mod = @import("../../config.zig");
 const tap_mirror = @import("../../observability/tap_mirror.zig");
 const free_ring_manager = @import("free_ring_manager.zig");
 const main = @import("main.zig");
@@ -211,7 +211,7 @@ pub inline fn flushFreeRing(ctx: *RealCtx) void {
     if (written >= ring.FREE_RING_KICK_THRESHOLD) {
         // 性能调优（2026-06-15）：busy-poll 模式下跳过 sendto 唤醒 syscall
         // busy-poll 模式下内核侧不会设置 XDP_WAKEUP_RX 标志，sendto 不会触发唤醒
-        if (config_mod.global.af_xdp_use_need_wakeup) {
+        if (config_access.get().af_xdp_use_need_wakeup) {
             const flags = fill.flags.*;
             if ((flags & 1) != 0) {
                 counters.incPollNeedWakeup();
@@ -223,6 +223,23 @@ pub inline fn flushFreeRing(ctx: *RealCtx) void {
 
 // 批量接收数据包并返回 PacketBuf 指针数组 (核心实现)
 // flush_fn: 回调函数，用于在接收前刷新本地 free ring 缓存
+fn dropFrameInfo(frame: []const u8) struct { sport: u16, seq: u32, flags: u8 } {
+    if (frame.len < 54 or frame[12] != 0x08 or frame[13] != 0x00 or frame[23] != 6) return .{ .sport = 0, .seq = 0, .flags = 0 };
+    const ihl: usize = @as(usize, frame[14] & 0x0f) * 4;
+    if (ihl < 20 or frame.len < 14 + ihl + 20) return .{ .sport = 0, .seq = 0, .flags = 0 };
+    const off = 14 + ihl;
+    return .{
+        .sport = (@as(u16, frame[off]) << 8) | frame[off + 1],
+        .seq = std.mem.readInt(u32, frame[off + 4 ..][0..4], .big),
+        .flags = frame[off + 13],
+    };
+}
+
+var rx_drop_diag_oob = std.atomic.Value(u32).init(0);
+var rx_drop_diag_bounds = std.atomic.Value(u32).init(0);
+var rx_drop_diag_dup = std.atomic.Value(u32).init(0);
+var rx_drop_diag_claim = std.atomic.Value(u32).init(0);
+
 pub fn doRecvBatchPkt(
     out: []*anyopaque,
     current_ctx: *?*RealCtx,
@@ -338,6 +355,8 @@ pub fn doRecvBatchPkt(
         // 边界检查: 防止 pb_idx 越界 packet_bufs 数组
         if (pb_idx >= packet_bufs.len) {
             counters.incDropCount();
+            const diag_n = rx_drop_diag_oob.fetchAdd(1, .monotonic);
+            if (diag_n < 16) std.log.warn("AFXDP_RX_DROP|reason=oob|q={d}|pb_idx={d}|addr=0x{x}|len={d}", .{ ctx.queue, pb_idx, desc.addr, desc.len });
             const oob_tick = rx_descriptor_oob_sample_count.fetchAdd(1, .monotonic);
             if (oob_tick % 1024 == 0) {
                 std.log.err("AF_XDP RX descriptor address out of UMEM bounds (sampled 1/1024, oob_total={}) addr=0x{x} pb_idx={} max={}", .{ oob_tick + 1, desc.addr, pb_idx, packet_bufs.len });
@@ -351,6 +370,8 @@ pub fn doRecvBatchPkt(
         // 边界检查: 防止 desc.addr + desc.len 越界 UMEM 映射区
         if (desc.addr + desc.len > ctx.umem_map_size) {
             counters.incDropCount();
+            const diag_n = rx_drop_diag_bounds.fetchAdd(1, .monotonic);
+            if (diag_n < 16) std.log.warn("AFXDP_RX_DROP|reason=bounds|q={d}|pb_idx={d}|addr=0x{x}|len={d}", .{ ctx.queue, pb_idx, desc.addr, desc.len });
             // 修复 B5: 将有效的 UMEM chunk 基地址安全归还至 FreeRing，避免 Fill Ring 枯竭
             const chunk_base_addr = (@as(u64, pb_idx) << umem.UMEM_CHUNK_SHIFT) + umem.getUmemHeadroom();
             free_ring_manager.returnUmemAddr(ctx.queue, chunk_base_addr, main.real_contexts);
@@ -376,6 +397,12 @@ pub fn doRecvBatchPkt(
             // 此地址会发布重复的 FillRing 条目。
             counters.incRxChunkDuplicate();
             counters.incDropCount();
+            const diag_n = rx_drop_diag_dup.fetchAdd(1, .monotonic);
+            if (diag_n < 16) {
+                const frame = ctx.umem_map_ptr.?[desc.addr .. desc.addr + desc.len];
+                const fi = dropFrameInfo(frame);
+                std.log.warn("AFXDP_RX_DROP|reason=duplicate|q={d}|pb_idx={d}|addr=0x{x}|len={d}|port={d}|seq={d}|flags=0x{x}", .{ ctx.queue, pb_idx, desc.addr, desc.len, fi.sport, fi.seq, fi.flags });
+            }
             continue;
         }
         if (seen_count < seen_pb_idxs.len) {
@@ -388,6 +415,12 @@ pub fn doRecvBatchPkt(
             // 旧租约保留唯一的回收能力；再次发布
             // 此地址会产生重复的 FillRing 条目。
             counters.incRxChunkClaimFail();
+            const diag_n = rx_drop_diag_claim.fetchAdd(1, .monotonic);
+            if (diag_n < 16) {
+                const frame = ctx.umem_map_ptr.?[desc.addr .. desc.addr + desc.len];
+                const fi = dropFrameInfo(frame);
+                std.log.warn("AFXDP_RX_DROP|reason=claim|q={d}|pb_idx={d}|addr=0x{x}|len={d}|port={d}|seq={d}|flags=0x{x}|refcnt={d}", .{ ctx.queue, pb_idx, desc.addr, desc.len, fi.sport, fi.seq, fi.flags, @atomicLoad(u16, &pb.refcnt, .acquire) });
+            }
             const claim_sample = rx_chunk_claim_sample_count.fetchAdd(1, .monotonic);
             // 每 64 次采样一次，再叠加秒级限流防止多队列同时刷屏。
             if (claim_sample % 64 == 0) {
@@ -416,17 +449,20 @@ pub fn doRecvBatchPkt(
         // QueueOwner FreeRing 归还此描述符。
         pb.free_ctx = @ptrFromInt(desc.addr);
 
-        const sample = rx_frame_sample_count;
-        rx_frame_sample_count +%= 1;
-        if (sample < 8) {
-            const sample_len = @min(@as(usize, desc.len), @as(usize, 64));
-            std.log.warn("AF_XDP_RX_FRAME sample={} q={} len={} bytes={x}", .{ sample, ctx.queue, desc.len, ctx.umem_map_ptr.?[desc.addr .. desc.addr + sample_len] });
+        if (config_access.get().debug) {
+            const sample = rx_frame_sample_count;
+            rx_frame_sample_count +%= 1;
+            if (sample < 8) {
+                const sample_len = @min(@as(usize, desc.len), @as(usize, 64));
+                std.log.warn("AF_XDP_RX_FRAME sample={} q={} len={} bytes={x}", .{ sample, ctx.queue, desc.len, ctx.umem_map_ptr.?[desc.addr .. desc.addr + sample_len] });
+            }
         }
         const frame = ctx.umem_map_ptr.?[desc.addr .. desc.addr + desc.len];
+        @import("../../common/rx_retrans_trace.zig").observe(0, frame);
         if (tap_mirror.global_tap_mirror.enabled.load(.acquire)) {
             tap_mirror.global_tap_mirror.mirrorPacket(frame);
         }
-        if (desc.len >= 54 and frame[12] == 0x08 and frame[13] == 0x00 and frame[23] == 6) {
+        if (config_access.get().debug and desc.len >= 54 and frame[12] == 0x08 and frame[13] == 0x00 and frame[23] == 6) {
             const tcp_sample = rx_tcp_sample_count;
             rx_tcp_sample_count +%= 1;
             if (tcp_sample < 8) {

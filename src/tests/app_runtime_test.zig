@@ -143,7 +143,6 @@ test "app_runtime: AppRuntime reuses one protocol runtime for multiple ports" {
 test "app_runtime: AppRuntime binds a AppRuntimeIo typed RX lane without taking physical ownership" {
     var cfg = config_mod.global;
     cfg.backend = .tap;
-    cfg.rx_spsc = false;
     const runtime = try AppRuntime.create(std.testing.allocator, 8, 0x8004, cfg);
     defer runtime.deinit();
 
@@ -187,12 +186,10 @@ test "app_runtime: AppRuntime binds a AppRuntimeIo typed RX lane without taking 
         77,
         88,
     );
-    try runtime.submitRxEnvelope(&source, envelope);
-    try std.testing.expectEqual(@as(usize, 1), runtime.protocol.context.rxDepth());
+    try runtime.submitRxEnvelope(&source, &envelope);
+    try std.testing.expectEqual(@as(usize, 1), runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
-    try source.commitRxHandoff(510, envelope);
-    try runtime.claimTypedRxConsumer();
-    _ = try runtime.protocol.context.popRxOwned(runtime.rx_consumer_token);
+    try source.commitRxHandoff(510, &envelope);
 }
 
 test "app_runtime: AppRuntime drains typed RX into an App-owned copy and commits source handoff" {
@@ -234,9 +231,9 @@ test "app_runtime: AppRuntime drains typed RX into an App-owned copy and commits
     _ = try source.admitPacket(530, item, packet, 1);
     _ = try source.pop(530);
     const envelope = try source.detachRxLeaseWithMetadata(530, packet, runtime.runtime_id, @intCast(runtime.generation), 101, 102);
-    try runtime.submitRxEnvelope(&source, envelope);
+    try runtime.submitRxEnvelope(&source, &envelope);
     try std.testing.expectEqual(@as(usize, 1), try runtime.drainTypedRx(103, 1));
-    try std.testing.expectEqual(@as(usize, 0), runtime.protocol.context.rxDepth());
+    try std.testing.expectEqual(@as(usize, 0), runtime.shardRxBacklog(0));
     try std.testing.expectEqual(@as(usize, 1), source.pending_rx_count());
     _ = try source.drainRxOwnerCommands(530, 1);
     try std.testing.expectEqual(@as(usize, 0), source.pending_rx_count());
@@ -279,9 +276,9 @@ test "app_runtime: AppRuntime typed TX lane preserves mailbox backpressure and o
     _ = try source.admitPacket(520, item, &packet, 1);
     const protocol_item = (try source.pop(520)) orelse return error.TestUnexpectedResult;
     const envelope = try source.detachTxEnvelope(520, protocol_item, &packet);
-    try runtime.submitTxEnvelope(52, 999, envelope);
+    try runtime.submitTxEnvelope(52, 999, &envelope);
     try std.testing.expectEqual(@as(usize, 1), owner_context.txDepth());
-    try std.testing.expectError(error.MailboxFull, runtime.submitTxEnvelope(52, 999, envelope));
+    try std.testing.expectError(error.MailboxFull, runtime.submitTxEnvelope(52, 999, &envelope));
     var out: [1]tx_envelope.TxEnvelope = undefined;
     try std.testing.expectEqual(@as(usize, 1), try owner_context.popTxBatch(520, &out));
     try std.testing.expectError(error.NotOwner, owner_context.popTxBatch(521, &out));

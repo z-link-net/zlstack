@@ -1,5 +1,6 @@
 //! App 上下文：持有每 App 的协议运行时、收发队列、分片事件与诊断计数。
 const std = @import("std");
+const config_access = @import("../../config_access.zig");
 const app_runtime_mod = @import("app_runtime.zig");
 const app_handle_mod = @import("app_handle.zig");
 const ingress_router_mod = @import("../datapath/ingress_router.zig");
@@ -18,26 +19,35 @@ pub const AppStackManager = app_stack_manager_mod.AppStackManager;
 pub const getAppStackManager = app_stack_manager_mod.getAppStackManager;
 const app_stack_manager_mod = @import("app_stack_manager.zig");
 const app_context_drain_mod = @import("app_context_drain.zig");
+const shm_buffer_cache = @import("../../io/shm_buffer_cache.zig");
 const app_context_rx_drain_mod = @import("app_context_rx_drain.zig");
+const shard_direct_cleanup_mod = @import("shard_direct_cleanup.zig");
 const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 const build_options = @import("build_options");
 const pipeline = @import("../../observability/pipeline_counters.zig");
-
-pub fn canRecycleUnpublishedUdp(ownership_active: bool, state: zabi.udp_ownership.BatchItemState) bool {
-    return !ownership_active or state == .caller_owned;
-}
-
-test "app_context: only caller-owned failed UDP slots may be recycled" {
-    try std.testing.expect(canRecycleUnpublishedUdp(false, .quarantined));
-    try std.testing.expect(canRecycleUnpublishedUdp(true, .caller_owned));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .published));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .pending));
-    try std.testing.expect(!canRecycleUnpublishedUdp(true, .quarantined));
-}
+const PaddedAtomic = @import("../../common/cache_line_atomic.zig").PaddedAtomic;
 
 /// App shard 维度诊断分桶数：覆盖 app_shard_count 上限（16）。
 const APP_SHARD_DIAG_BUCKETS: usize = 16;
 const UDP_PUSH_SHARD_BUCKETS = APP_SHARD_DIAG_BUCKETS;
+
+/// 线程本地 full-barrier 字：Zig 0.16 无独立 @fence 内建，用 seq_cst
+/// 原子 RMW 提供屏障且不触碰共享 cacheline（x86 编译为本地 xchg）。
+threadlocal var local_wake_fence_word: std.atomic.Value(u8) = std.atomic.Value(u8).init(0);
+inline fn wakeFullFence() void {
+    _ = local_wake_fence_word.swap(0, .seq_cst);
+}
+
+threadlocal var test_worker_wake_calls: usize = 0;
+threadlocal var test_worker_wake_result: usize = 0;
+
+fn wakeWorkerFutex(word: *const anyopaque, is_private: bool) void {
+    const result = std.os.linux.futex(word, .{ .cmd = .WAKE, .private = is_private }, 1, .{ .val2 = 0 }, null, 0);
+    if (@import("builtin").is_test) {
+        test_worker_wake_calls += 1;
+        test_worker_wake_result = result;
+    }
+}
 
 const ShmRxBatchStats = struct {
     calls: std.atomic.Value(u64) = .init(0),
@@ -48,6 +58,14 @@ const ShmRxBatchStats = struct {
     deferred: std.atomic.Value(u64) = .init(0),
     dropped: std.atomic.Value(u64) = .init(0),
 };
+
+/// 测试专用 Shard-Direct 发送注入钩子（仅 test 构建编译；生产为零尺寸空结构）。
+/// 返回编码：0=complete，1=retry，2=terminal，>= 0x10000 表示 partial（n = code & 0xFFFF）。
+/// 用于在不依赖真实协议会话的前提下验证 partial/retry/complete 的 pending 续传路径。
+pub const DirectSendHook = if (@import("builtin").is_test) struct {
+    func: ?*const fn (context: ?*anyopaque, conn_id: u64, payload_len: usize) u32 = null,
+    context: ?*anyopaque = null,
+} else struct {};
 
 pub const AppContext = struct {
     pub const WakeFn = *const fn (*anyopaque) void;
@@ -84,6 +102,9 @@ pub const AppContext = struct {
 
     pub const DEFAULT_DEFERRED_BACKLOG_CAPACITY: usize = 16384;
     pub const SHARD_PENDING_DIRECT_SHM_CAP: usize = 64;
+    /// 每分片常驻的 Direct SHM RX buffer 缓存容量。跨 drain 调用复用，
+    /// 避免每次小批量物化都从全局 pool 分配/归还一批 buffer。
+    pub const SHARD_RX_BUF_CACHE_CAP: usize = 16;
 
     const ShardRxEvents = struct {
         queue: MpscQueue(?completion.Completion),
@@ -91,6 +112,9 @@ pub const AppContext = struct {
         head: usize = 0,
         tail: usize = 0,
         count: usize = 0,
+        /// 延迟计数原子镜像(与 count 同点位更新,锁内写):深度探测/弹出快路径
+        /// 免锁读取,避免 AppShard worker 每轮 srx.lock 自旋(指令画像 top 项)。
+        deferred_count_atomic: std.atomic.Value(usize) = .init(0),
         lock: Mutex = .{},
         pending_direct_shm: [SHARD_PENDING_DIRECT_SHM_CAP]zabi.ipc.ShmDescriptor = undefined,
         pending_head: usize = 0,
@@ -168,10 +192,29 @@ pub const AppContext = struct {
     wake_fn: ?WakeFn = null,
     wake_user_data: ?*anyopaque = null,
     app_opaque: ?*anyopaque = null,
+    /// P3 D3.1: Shard-Direct region 已 attach，AppShard 直接消费 TX lane。
+    shard_direct_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// D3.7 Shard-Direct copy TX 观测（owner 批量累加）。
+    direct_tx_consumed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_retries: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_lane_age_ns_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_lane_age_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_send_ns_sum: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_send_ns_max: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_budget_yields: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    direct_tx_pending_full: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// D6.7 测试注入钩子（仅 test 构建有效；生产为空结构，零开销）。
+    direct_send_hook: DirectSendHook = .{},
     /// W4: TCP 直达 SHM 批量提交开关（可回退到 W1 单条路径）。
     direct_shm_tcp_batch_enabled: bool = true,
     shm_rx_batch_stats_enabled: bool = false,
     shm_rx_batch_stats: [zabi.shm_pool.MAX_SHM_SHARDS]ShmRxBatchStats = @splat(.{}),
+    rx_buf_cache: [zabi.shm_pool.MAX_SHM_SHARDS][SHARD_RX_BUF_CACHE_CAP]u32 = [_][SHARD_RX_BUF_CACHE_CAP]u32{[_]u32{0} ** SHARD_RX_BUF_CACHE_CAP} ** zabi.shm_pool.MAX_SHM_SHARDS,
+    rx_buf_cache_count: [zabi.shm_pool.MAX_SHM_SHARDS]usize = [_]usize{0} ** zabi.shm_pool.MAX_SHM_SHARDS,
+    /// D4.6: 每 shard RX buffer 本地缓存计数（命中/refill/远端批量归还/水位/饥饿）。
+    rx_buf_cache_counters: [zabi.shm_pool.MAX_SHM_SHARDS]shm_buffer_cache.Counters = undefined,
 
     // 处理 worker 线程（每分片一个）
     worker_threads: []std.Thread = &.{},
@@ -179,10 +222,12 @@ pub const AppContext = struct {
     is_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     /// 每分片的单调 worker 唤醒序号。生产者在 futex 唤醒前递增它；
     /// worker 使用定时等待，使仅靠定时器的推进仍有界。
-    worker_wake_seq: [APP_SHARD_DIAG_BUCKETS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** APP_SHARD_DIAG_BUCKETS,
+    /// 按 cache line 隔离：多个 IO worker 唤醒不同分片时的 fetchAdd
+    /// 以及各 AppShard worker 的 sleeping 切换不再伪共享同一行。
+    worker_wake_seq: [APP_SHARD_DIAG_BUCKETS]PaddedAtomic(u32, 0) = [_]PaddedAtomic(u32, 0){.{}} ** APP_SHARD_DIAG_BUCKETS,
     /// 跟踪每分片当前睡眠的 worker，使生产者能在活跃流量轮询轮次中
     /// 完全跳过 futex(WAKE) 系统调用。
-    worker_sleeping: [APP_SHARD_DIAG_BUCKETS]std.atomic.Value(bool) = [_]std.atomic.Value(bool){std.atomic.Value(bool).init(false)} ** APP_SHARD_DIAG_BUCKETS,
+    worker_sleeping: [APP_SHARD_DIAG_BUCKETS]PaddedAtomic(bool, false) = [_]PaddedAtomic(bool, false){.{}} ** APP_SHARD_DIAG_BUCKETS,
     sleeping_workers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     ingress_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     last_failure_reason: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(rx_batch_mod.Reason.none)),
@@ -190,6 +235,10 @@ pub const AppContext = struct {
     worker_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_busy_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_idle_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 实际调用 shardDriveBounded 的次数（区别于每轮计数的 worker_drive_calls）。
+    worker_effective_drive_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// 观察到 engine timer deadline 已过期时的最大延迟（单调µs/ns，仅诊断）。
+    worker_timer_late_max_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_typed_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_raw_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_drive_calls: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -201,6 +250,14 @@ pub const AppContext = struct {
     worker_drive_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_reclaim_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_tx_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Pull-only AppShard 轮询诊断。lane_scans 采用每轮一次所属 lane 集合扫描
+    /// 的口径，items 是该轮批量消费的 envelope 数量。
+    worker_pull_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    worker_pull_empty_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    worker_pull_nonempty_rounds: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    worker_pull_lane_scans: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    worker_pull_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    worker_pull_wait_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     // App worker 时钟节流，对应 IO worker 的 4 tick 刷新。
     // 由某 App 的所有分片 worker 共享，因此计数器是原子的。
     app_clock_tick: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -286,7 +343,7 @@ pub const AppContext = struct {
     pub fn init(allocator: std.mem.Allocator, app_id: u32, stack: *app_runtime_mod.AppRuntime) !*AppContext {
         const self = try allocator.create(AppContext);
         errdefer allocator.destroy(self);
-        const cfg = @import("../../config.zig").global;
+        const cfg = &stack.cfg;
         const ingress_cap = @max(@as(usize, cfg.app_ingress_queue_capacity), 1);
         const aux_cap = @max(@as(usize, cfg.app_aux_queue_capacity), 1);
         const ingress = try allocator.create(MpscQueue(?*PacketBuf));
@@ -408,13 +465,16 @@ pub const AppContext = struct {
             .worker_threads = worker_threads,
             .spawned_thread_count = 0,
         };
+        for (&self.rx_buf_cache_counters) |*c| c.* = .{};
         self.udp_delivery_gate.timeout_ns = @as(u64, cfg.udp_close_gate_timeout_ms) * std.time.ns_per_ms;
         // 用每分片上下文为每个分片的协议运行时设置 completion sink，
         // 使 recv_ready 事件路由到其属主分片。
         for (stack.app_shards, 0..) |*shard, i| {
             shard.protocol.setCompletionSink(onRuntimeCompletion, @ptrCast(&self.shard_completion_ctxs[i]));
+            // 协议命令通道按 App shard 独立：唤醒只针对该分片对应 worker，
+            // 不再每次 enqueue 把全部睡眠 worker 都唤醒（减少 futex/rq 锁争用）。
+            shard.protocol.setProtocolCommandWakeFn(wakeWorkerForShardCallback, @ptrCast(&self.shard_completion_ctxs[i]));
         }
-        stack.setProtocolCommandWakeFn(wakeWorkerCallback, @ptrCast(self));
         return self;
     }
 
@@ -472,6 +532,11 @@ pub const AppContext = struct {
             if (self.app_opaque) |ptr| {
                 const app: *App = @ptrCast(@alignCast(ptr));
                 self.releaseShardPendingDirectShm(idx, app);
+                if (!app.pool_closed) {
+                    self.releaseShardRxBufCache(idx, app);
+                } else if (idx < self.rx_buf_cache_count.len) {
+                    self.rx_buf_cache_count[idx] = 0;
+                }
             } else {
                 sr.pending_head = 0;
                 sr.pending_tail = 0;
@@ -497,6 +562,20 @@ pub const AppContext = struct {
         self.allocator.free(self.shard_completion_ctxs);
         self.shard_completion_ctxs = &.{};
         self.runtime_lease_states.deinit();
+        // D4.4: 停止 AppShard worker 后回收未消费的 direct TX 提交（copy buffer/lent chunk）。
+        if (self.app_opaque) |ptr| {
+            const app: *App = @ptrCast(@alignCast(ptr));
+            const queue_count: u32 = @max(self.stack_runtime.cfg.af_xdp_queue_count, 1);
+            for (self.stack_runtime.app_shards, 0..) |*shard, idx| {
+                shard_direct_cleanup_mod.releaseUnconsumedForShard(
+                    app,
+                    @intCast(idx),
+                    shard.direct_tx_pending[0..],
+                    &shard.direct_tx_pending_mask,
+                    queue_count,
+                );
+            }
+        }
         self.stack_runtime.deinit();
         self.allocator.destroy(self);
     }
@@ -556,6 +635,40 @@ pub const AppContext = struct {
         return if (raw <= @intFromEnum(rx_batch_mod.Reason.allocation_failed)) @enumFromInt(raw) else .none;
     }
 
+    pub fn noteWorkerTimerLateMax(self: *AppContext, late_ns: u64) void {
+        var current = self.worker_timer_late_max_ns.load(.monotonic);
+        while (late_ns > current) {
+            current = self.worker_timer_late_max_ns.cmpxchgStrong(current, late_ns, .monotonic, .monotonic) orelse break;
+        }
+    }
+
+    pub const TxObservability = struct {
+        tx_retry_count: u64 = 0,
+        tx_retry_exhausted: u64 = 0,
+        tx_retry_stall_rounds: u64 = 0,
+        tx_retry_oldest_age_ns: u64 = 0,
+        lent_gate_backpressure: u64 = 0,
+        lent_slot_backpressure: u64 = 0,
+        lent_submitted_batches: u64 = 0,
+        lent_reaped_batches: u64 = 0,
+        lent_oldest_inflight_ns: u64 = 0,
+        lent_inflight_bytes: u64 = 0,
+    };
+
+    /// P0 低扰动观测：读取当前 App 的 TX 背压/在途状态。`now_ns` 由调用方
+    /// 采样一次，避免逐 App 重复读取时钟；App 未绑定时返回全零。
+    pub fn txObservability(self: *AppContext, now_ns: u64) TxObservability {
+        const opaque_ptr = self.app_opaque orelse return .{};
+        const app: *App = @ptrCast(@alignCast(opaque_ptr));
+        const obs = TxObservability{
+            .tx_retry_count = @intCast(app.txRetryCount()),
+            .tx_retry_exhausted = app.tx_retry_exhausted.load(.monotonic),
+            .tx_retry_stall_rounds = app.tx_retry_stall_rounds.load(.monotonic),
+            .tx_retry_oldest_age_ns = app.txRetryOldestAgeNs(now_ns),
+        };
+        return obs;
+    }
+
     pub fn setWakeFn(self: *AppContext, wake_fn: WakeFn, user_data: *anyopaque) void {
         self.wake_fn = wake_fn;
         self.wake_user_data = user_data;
@@ -588,39 +701,80 @@ pub const AppContext = struct {
         }
     }
 
-    fn wakeWorkerCallback(user_data: *anyopaque) void {
-        const self: *AppContext = @ptrCast(@alignCast(user_data));
-        self.wakeWorkers();
+    fn wakeWorkerForShardCallback(user_data: *anyopaque) void {
+        const sink: *ShardCompletionSink = @ptrCast(@alignCast(user_data));
+        sink.ctx.wakeWorker(sink.shard_index);
     }
 
     /// 从 IO 平面进入 App worker 池的边沿。IO worker
     /// 把 typed RX 提交到分片 lane 而不触碰引擎，因此若无此
     /// 调用，停靠的 App worker 无法感知该 lane 变为非空并会
     /// 停留在空闲 futex 直到超时（观测为约 10k / 约 45k QPS 的
-    /// 双峰平台）。睡眠探测让常见的忙 worker 情形无需共享
-    /// 序号 RMW；睡眠者在注册后重新检查 lane 深度，
-    /// 因此并发的提交不会丢失。
+    /// 双峰平台）。逐 shard 进入发布/睡眠握手；不能在 full barrier
+    /// 之前用 aggregate sleeping_workers==0 提前丢掉广播边沿。
     pub fn wakeAppWorkers(self: *AppContext) void {
-        if (self.sleeping_workers.load(.acquire) == 0) return;
         self.wakeWorkers();
+    }
+
+    /// 发布新等待模式并唤醒旧私有字；worker 登记后还须复核所选字，覆盖尚未 WAIT 的旧轮次。
+    pub fn activateShardDirect(self: *AppContext) void {
+        self.shard_direct_active.store(true, .release);
+        for (0..@min(self.stack_runtime.app_shards.len, APP_SHARD_DIAG_BUCKETS)) |i| {
+            _ = self.worker_wake_seq[i].fetchAdd(1, .release);
+            wakeWorkerFutex(@ptrCast(&self.worker_wake_seq[i].inner), true);
+        }
+    }
+
+    /// 睡眠登记后的最终谓词：停止或 attach 切换后不能沿用本轮缓存的等待字。
+    pub fn workerWaitInvalidated(self: *AppContext, shard_index: usize, selected_word: ?*std.atomic.Value(u32)) bool {
+        return !self.is_running.load(.acquire) or
+            !self.stack_runtime.app_shards[shard_index].is_running.load(.acquire) or
+            selected_word != self.directWakeSeq(shard_index);
+    }
+
+    /// Shard-Direct：每 shard 的跨进程唤醒字位于共享 region 的专用
+    /// cacheline 保留区；App/daemon 双方对同一字做非 private futex。
+    pub fn directWakeSeq(self: *AppContext, shard_index: usize) ?*std.atomic.Value(u32) {
+        if (!self.shard_direct_active.load(.acquire)) return null;
+        if (shard_index > std.math.maxInt(u16)) return null;
+        const raw = self.getApp() orelse return null;
+        const app: *App = @ptrCast(@alignCast(raw));
+        if (app.shard_direct_fd < 0) return null;
+        const layout = app.shard_direct_layout orelse return null;
+        const region = app.shard_direct_mapping orelse return null;
+        return zabi.shard_direct_shm.shardWakeSeqPtr(region, layout, @intCast(shard_index));
+    }
+
+    pub fn directWakeClaimed(self: *AppContext, shard_index: usize) ?*std.atomic.Value(u32) {
+        if (!self.shard_direct_active.load(.acquire)) return null;
+        if (shard_index > std.math.maxInt(u16)) return null;
+        const raw = self.getApp() orelse return null;
+        const app: *App = @ptrCast(@alignCast(raw));
+        if (app.shard_direct_fd < 0) return null;
+        const layout = app.shard_direct_layout orelse return null;
+        const region = app.shard_direct_mapping orelse return null;
+        return zabi.shard_direct_shm.shardWakeClaimedPtr(region, layout, @intCast(shard_index));
     }
 
     pub fn wakeWorker(self: *AppContext, shard_index: usize) void {
         if (shard_index >= APP_SHARD_DIAG_BUCKETS) return;
-        _ = self.worker_wake_seq[shard_index].fetchAdd(1, .release);
+        // 与 worker 的 sleeping 发布/工作重查构成 Dekker 顺序：先发布工作（调用方），
+        // 再以 full barrier 读取 sleeping；未睡眠时完全跳过唤醒字 RMW/共享 cacheline
+        // 写入与 futex 系统调用，避免活跃流量下对每个事件做无谓唤醒。
+        wakeFullFence();
         if (!self.worker_sleeping[shard_index].load(.acquire)) return;
-        _ = std.os.linux.futex(
-            @ptrCast(&self.worker_wake_seq[shard_index]),
-            .{ .cmd = .WAKE, .private = true },
-            1,
-            .{ .val2 = 0 },
-            null,
-            0,
-        );
+        if (self.directWakeSeq(shard_index)) |seq| {
+            _ = seq.fetchAdd(1, .release);
+            // 独立 claimed 位无法区分睡眠周期：迟到的上一周期认领可能抑制当前
+            // 已阻塞 waiter 的唯一 WAKE。保留布局字段，但不再用它做通知准入。
+            wakeWorkerFutex(@ptrCast(&seq.raw), false);
+            return;
+        }
+        _ = self.worker_wake_seq[shard_index].fetchAdd(1, .release);
+        wakeWorkerFutex(@ptrCast(&self.worker_wake_seq[shard_index].inner), true);
     }
 
     fn wakeWorkers(self: *AppContext) void {
-        if (self.sleeping_workers.load(.acquire) == 0) return;
         for (0..@min(self.spawned_thread_count, APP_SHARD_DIAG_BUCKETS)) |i| {
             self.wakeWorker(i);
         }
@@ -764,6 +918,17 @@ pub const AppContext = struct {
         return .queued;
     }
 
+    pub fn releaseShardRxBufCache(self: *AppContext, shard_index: usize, app: *App) void {
+        if (shard_index >= self.rx_buf_cache_count.len) return;
+        const count = @min(self.rx_buf_cache_count[shard_index], SHARD_RX_BUF_CACHE_CAP);
+        if (count > 0) {
+            app.shm_pool.releaseBufferBatch(self.rx_buf_cache[shard_index][0..count]);
+            _ = self.rx_buf_cache_counters[shard_index].remote_return_batches.fetchAdd(1, .monotonic);
+            _ = self.rx_buf_cache_counters[shard_index].remote_return_buffers.fetchAdd(count, .monotonic);
+        }
+        self.rx_buf_cache_count[shard_index] = 0;
+    }
+
     pub fn releaseShardPendingDirectShm(self: *AppContext, shard_index: usize, app: *App) void {
         if (shard_index >= self.shard_rx_events.len) return;
         const srx = self.shard_rx_events[shard_index];
@@ -796,8 +961,8 @@ pub const AppContext = struct {
     pub fn recordDirectShmPushFailure(push_res: zabi.shm_pool.ShmPool.PushResult) void {
         switch (push_res) {
             .ok => {},
-            .ring_full => _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic),
-            .lock_contended => _ = state_obs.delivery_flush_lock_contended.fetchAdd(1, .monotonic),
+            .ring_full => _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic),
+            .lock_contended => _ = state_obs.counters.delivery_flush_lock_contended.fetchAdd(1, .monotonic),
         }
     }
 
@@ -826,41 +991,8 @@ pub const AppContext = struct {
         }
     }
 
-    pub fn pushShardRxEvent(self: *AppContext, shard_index: usize, event: completion.Completion) bool {
-        if (shard_index >= self.shard_rx_events.len) return false;
-        const srx = self.shard_rx_events[shard_index];
-        if (srx.queue.push(event)) return true;
-        srx.lock.lock();
-        defer srx.lock.unlock();
-        if (srx.count < srx.deferred.len) {
-            srx.deferred[srx.tail] = event;
-            srx.tail = (srx.tail + 1) % srx.deferred.len;
-            srx.count += 1;
-            return true;
-        }
-        // 绝不将此事件送回 UDS 路径：那会使外部线程再次改动
-        // App Engine 池。
-        std.log.err("App Runtime recv event backlog full app_id={} shard={} conn_id={}", .{ self.app_id, shard_index, event.conn_id orelse 0 });
-        return false;
-    }
-
     pub fn popRuntimeRxEvent(self: *AppContext) ?completion.Completion {
         return self.popRuntimeRxEventForShard(0);
-    }
-
-    pub fn popRuntimeRxEventForShard(self: *AppContext, shard_index: usize) ?completion.Completion {
-        if (shard_index >= self.shard_rx_events.len) return null;
-        const srx = self.shard_rx_events[shard_index];
-        srx.lock.lock();
-        if (srx.count > 0) {
-            const event = srx.deferred[srx.head];
-            srx.head = (srx.head + 1) % srx.deferred.len;
-            srx.count -= 1;
-            srx.lock.unlock();
-            return event;
-        }
-        srx.lock.unlock();
-        return srx.queue.pop() orelse null;
     }
 
     pub fn noteAcceptAttempt(self: *AppContext) void {
@@ -1115,8 +1247,10 @@ pub const AppContext = struct {
                                 const push_res = app.shm_pool.rxPushShardDetailed(shard_index, desc);
                                 if (push_res == .ok) {
                                     _ = self.path_delivery_committed.fetchAdd(1, .monotonic);
-                                    const efd = app.runtimeRxEventFd(conn_id) orelse app.rx_efd;
-                                    if (efd != -1) {
+                                    var efd = app.runtimeRxEventFd(conn_id) orelse app.rx_efd;
+                                    // Stage3-①: 共享通道 fd 替换为归属 worker 的 per-worker efd。
+                                    if (efd == app.rx_efd) efd = app.rxEfdForShard(@as(usize, shard_index));
+                                    if (efd != -1 and !uds_state.appDeliveryAwake(app, @as(usize, shard_index), efd)) {
                                         var val: u64 = 1;
                                         _ = std.os.linux.write(efd, @ptrCast(&val), @sizeOf(u64));
                                         _ = self.path_eventfd_ok.fetchAdd(1, .monotonic);
@@ -1127,7 +1261,7 @@ pub const AppContext = struct {
                                 recordDirectShmPushFailure(push_res);
                             },
                             .full => {
-                                _ = state_obs.delivery_flush_shm_full.fetchAdd(1, .monotonic);
+                                _ = state_obs.counters.delivery_flush_shm_full.fetchAdd(1, .monotonic);
                             },
                         }
                     }
@@ -1152,6 +1286,8 @@ pub const AppContext = struct {
     pub const popRuntimeData = app_context_drain_mod.popRuntimeData;
     pub const runtimeRxEventDepth = app_context_drain_mod.runtimeRxEventDepth;
     pub const runtimeRxEventDepthForShard = app_context_drain_mod.runtimeRxEventDepthForShard;
+    pub const pushShardRxEvent = app_context_drain_mod.pushShardRxEvent;
+    pub const popRuntimeRxEventForShard = app_context_drain_mod.popRuntimeRxEventForShard;
     pub const beginRuntimeDataDelivery = app_context_drain_mod.beginRuntimeDataDelivery;
     pub const snapshotRuntimePacket = app_context_drain_mod.snapshotRuntimePacket;
     pub const drainRuntimeRxEventsDirectShm = app_context_rx_drain_mod.drainRuntimeRxEventsDirectShm;
@@ -1168,6 +1304,9 @@ fn initTestDirectShmApp(tmp: *std.testing.TmpDir, path_buf: []u8, ring_cap: u32)
     app.stopping = std.atomic.Value(bool).init(false);
     app.pool_closed = false;
     app.runtime_conns_count = std.atomic.Value(usize).init(0);
+    app.shard_direct_fd = -1;
+    app.shard_direct_mapping = null;
+    app.shard_direct_layout = null;
     return app;
 }
 
@@ -1181,7 +1320,7 @@ test "app_context: shard pending direct SHM preserves bytes across ring full and
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 801, 1000, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 801, runtime);
@@ -1256,7 +1395,7 @@ test "app_context: shard pending direct SHM counts lock contention separately an
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 802, 1001, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 802, runtime);
@@ -1272,16 +1411,16 @@ test "app_context: shard pending direct SHM counts lock contention separately an
         .flags = 0,
     }));
 
-    const full_before = state_obs.delivery_flush_shm_full.load(.acquire);
-    const lock_before = state_obs.delivery_flush_lock_contended.load(.acquire);
+    const full_before = state_obs.counters.delivery_flush_shm_full.load(.acquire);
+    const lock_before = state_obs.counters.delivery_flush_lock_contended.load(.acquire);
 
     // 模拟另一生产者持有分片 push 自旋锁。
-    app.shm_pool.header.rx_sub_rings[0].push_lock.store(true, .release);
+    app.shm_pool.rx_sub_rings[0].push_lock.store(true, .release);
     try std.testing.expectEqual(@as(usize, 0), ctx.drainRuntimeRxEventsDirectShm(&app, 0, 8));
-    app.shm_pool.header.rx_sub_rings[0].push_lock.store(false, .release);
+    app.shm_pool.rx_sub_rings[0].push_lock.store(false, .release);
 
-    try std.testing.expectEqual(full_before, state_obs.delivery_flush_shm_full.load(.acquire));
-    try std.testing.expectEqual(lock_before + 1, state_obs.delivery_flush_lock_contended.load(.acquire));
+    try std.testing.expectEqual(full_before, state_obs.counters.delivery_flush_shm_full.load(.acquire));
+    try std.testing.expectEqual(lock_before + 1, state_obs.counters.delivery_flush_lock_contended.load(.acquire));
 
     // 争用清除后，保留的描述符被投递。
     try std.testing.expectEqual(@as(usize, 1), ctx.drainRuntimeRxEventsDirectShm(&app, 0, 8));
@@ -1302,7 +1441,7 @@ test "app_context: stopping or deinit releases shard pending direct SHM buffers"
         app.shm_pool.close();
     }
 
-    var cfg = @import("../../config.zig").global;
+    var cfg = config_access.get().*;
     cfg.backend = .tap;
     const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 803, 1002, cfg);
     const ctx = try AppContext.init(std.testing.allocator, 803, runtime);
@@ -1323,4 +1462,302 @@ test "app_context: stopping or deinit releases shard pending direct SHM buffers"
     try std.testing.expectEqual(@as(usize, 0), ctx.drainRuntimeRxEvents(0, 8));
     try std.testing.expect(ctx.peekShardPendingDirectShm(0) == null);
     try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_idx].load(.acquire));
+}
+
+test "app_context: shard RX buffer cache releases on stopping" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 804, 1003, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 804, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+
+    const got = app.shm_pool.allocBufferBatch(ctx.rx_buf_cache[0][0..], false);
+    try std.testing.expect(got > 0);
+    ctx.rx_buf_cache_count[0] = got;
+    var cached: [AppContext.SHARD_RX_BUF_CACHE_CAP]u32 = undefined;
+    @memcpy(cached[0..got], ctx.rx_buf_cache[0][0..got]);
+
+    app.stopping.store(true, .release);
+    _ = ctx.drainRuntimeRxEvents(0, 8);
+    try std.testing.expectEqual(@as(usize, 0), ctx.rx_buf_cache_count[0]);
+    for (cached[0..got]) |buf_idx| {
+        try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_idx].load(.acquire));
+    }
+}
+
+test "app_context: deinit drains direct TX lane/pending before App unmaps region" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    app.shm_pool.header.lend_queue_count = 1;
+    app.shm_pool.header.lend_queues[0].chunk_base = 1;
+    app.shm_pool.header.lend_queues[0].chunk_count = 2;
+    app.shm_pool.lendInitStack();
+    const token0 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const token1 = app.shm_pool.lendAcquireTokenForQueue(0) orelse return error.ShouldAcquire;
+    const buf_a = app.shm_pool.allocBuffer() orelse return error.NoBuffer;
+    const buf_b = app.shm_pool.allocBuffer() orelse return error.NoBuffer;
+
+    const sd = zabi.shard_direct_shm;
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(820, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = std.os.linux.close(attachment_fd);
+    }
+    attachment.fd = -1; // 所有权转移给 app，避免 defer destroy 重复 munmap/close
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 820, 1020, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 820, runtime);
+    ctx.app_opaque = &app;
+    ctx.shard_direct_active.store(true, .release);
+    const shard = &ctx.stack_runtime.app_shards[0];
+
+    const lane = sd.laneControlPtr(attachment.mapping, attachment.layout, 0);
+    const slot0 = sd.slotDescPtr(attachment.mapping, attachment.layout, 0, 0);
+    slot0.* = .{
+        .conn_id = 71,
+        .buf_index = token0.chunk_idx,
+        .generation = token0.generation,
+        .len = 16,
+        .worker_index = 0,
+        .shard_index = 0,
+        .flags = @intCast(zabi.ipc.ShmDescriptor.FLAG_LENT),
+        .kind = @intFromEnum(sd.SubmitKind.lent_tx),
+    };
+    const slot1 = sd.slotDescPtr(attachment.mapping, attachment.layout, 0, 1);
+    slot1.* = .{
+        .conn_id = 72,
+        .buf_index = buf_a,
+        .len = 8,
+        .worker_index = 0,
+        .shard_index = 0,
+        .kind = @intFromEnum(sd.SubmitKind.copy_tx),
+    };
+    lane.write_index.store(2, .release);
+    shard.direct_tx_pending[0] = .{
+        .active = true,
+        .conn_id = 73,
+        .buf_index = buf_b,
+        .len = 8,
+    };
+    shard.direct_tx_pending[1] = .{
+        .active = true,
+        .conn_id = 74,
+        .buf_index = token1.chunk_idx,
+        .len = 16,
+        .generation = token1.generation,
+        .is_lent = true,
+        .lent_queue = 0,
+    };
+    shard.direct_tx_pending_mask = 3;
+
+    ctx.deinit();
+    try std.testing.expectEqual(@as(u64, 2), lane.read_index.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_a].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), app.shm_pool.ref_counts[buf_b].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), app.shm_pool.header.lend_queues[0].free_count.load(.acquire));
+    // region 仍映射且 fd 未在 AppContext.deinit 提前关闭（应由 App 生命周期解除）。
+    try std.testing.expect(app.shard_direct_fd == attachment_fd);
+    const header: *const sd.ShardDirectRegionHeader = @ptrCast(@alignCast(app.shard_direct_mapping.?.ptr));
+    try std.testing.expectEqual(@as(u16, 820), header.app_id);
+}
+test "app_context: wakeWorker skips wake word while awake and signals sleeping target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    app.app_id = 7;
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(830, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = std.os.linux.close(attachment_fd);
+    }
+    attachment.fd = -1;
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 830, 1030, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 830, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+    ctx.shard_direct_active.store(true, .release);
+
+    const seq = ctx.directWakeSeq(0) orelse return error.TestUnexpectedResult;
+    const claimed = ctx.directWakeClaimed(0) orelse return error.TestUnexpectedResult;
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 0), seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), claimed.load(.acquire));
+
+    ctx.worker_sleeping[0].store(true, .seq_cst);
+    const wake_calls = test_worker_wake_calls;
+    // 模拟上一睡眠周期迟到的认领；它不得抑制本周期真正的 WAKE 系统调用。
+    claimed.store(1, .release);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 1), seq.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), claimed.load(.acquire));
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 2), seq.load(.acquire));
+    try std.testing.expectEqual(wake_calls + 2, test_worker_wake_calls);
+
+    // 非 shard-direct 路径同样只在目标睡眠时推进私有唤醒序号。
+    ctx.shard_direct_active.store(false, .release);
+    ctx.worker_sleeping[0].store(false, .seq_cst);
+    ctx.worker_wake_seq[0].store(0, .monotonic);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 0), ctx.worker_wake_seq[0].load(.acquire));
+    ctx.worker_sleeping[0].store(true, .seq_cst);
+    ctx.wakeWorker(0);
+    try std.testing.expectEqual(@as(u32, 1), ctx.worker_wake_seq[0].load(.acquire));
+
+    ctx.is_running.store(true, .release);
+    runtime.app_shards[0].is_running.store(true, .release);
+    try std.testing.expect(!ctx.workerWaitInvalidated(0, null));
+    // 覆盖 worker 已选旧私有字、尚未登记或尚未 WAIT 的 attach 窗口。
+    const private_observed = ctx.worker_wake_seq[0].load(.acquire);
+    ctx.activateShardDirect();
+    try std.testing.expect(ctx.worker_wake_seq[0].load(.acquire) != private_observed);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, null));
+    try std.testing.expect(!ctx.workerWaitInvalidated(0, seq));
+    // stop 可发生在登记/observed 之前；即使序号被吸收，level 谓词也必须阻止 WAIT。
+    ctx.is_running.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, seq));
+    ctx.is_running.store(true, .release);
+    runtime.app_shards[0].is_running.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, seq));
+    ctx.shard_direct_active.store(false, .release);
+    try std.testing.expect(ctx.workerWaitInvalidated(0, null));
+    ctx.is_running.store(false, .release);
+}
+
+test "app_context: attach and stop wake an actually blocked private or shared waiter" {
+    const linux = std.os.linux;
+    const Waiter = struct {
+        word: *const anyopaque,
+        is_private: bool,
+        observed: u32,
+        tid: std.atomic.Value(u32) = .init(0),
+        result: usize = 0,
+
+        fn run(self: *@This()) void {
+            self.tid.store(@intCast(linux.gettid()), .release);
+            const timeout = linux.timespec{ .sec = 3, .nsec = 0 };
+            self.result = linux.futex(self.word, .{ .cmd = .WAIT, .private = self.is_private }, self.observed, .{ .timeout = &timeout }, null, 0);
+        }
+
+        fn nowNs() u64 {
+            var ts: linux.timespec = undefined;
+            if (linux.errno(linux.clock_gettime(.MONOTONIC, &ts)) != .SUCCESS) return 0;
+            return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+        }
+
+        fn waitBlocked(self: *@This()) !void {
+            const start = nowNs();
+            if (start == 0) return error.TestClockFailed;
+            while (nowNs() -| start < 2 * std.time.ns_per_s) {
+                const tid = self.tid.load(.acquire);
+                if (tid != 0) {
+                    var path_buf: [80]u8 = undefined;
+                    const path = try std.fmt.bufPrintZ(&path_buf, "/proc/self/task/{d}/wchan", .{tid});
+                    const fd = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+                    if (linux.errno(fd) == .SUCCESS) {
+                        var buf: [128]u8 = undefined;
+                        const n = linux.read(@intCast(fd), &buf, buf.len);
+                        _ = linux.close(@intCast(fd));
+                        if (linux.errno(n) == .SUCCESS and std.mem.indexOf(u8, buf[0..n], "futex") != null) return;
+                    }
+                }
+                _ = linux.sched_yield();
+            }
+            return error.TestWaiterNotBlocked;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    var app = try initTestDirectShmApp(&tmp, &path_buf, 16);
+    app.app_id = 7;
+    defer {
+        app.shm_pool.unlink();
+        app.shm_pool.close();
+    }
+    var attachment = try @import("../../ipc/uds/shard_direct_attach.zig").create(831, 7, 1, 1, 0, 4);
+    const attachment_fd = attachment.fd;
+    defer {
+        std.posix.munmap(app.shard_direct_mapping.?);
+        _ = linux.close(attachment_fd);
+    }
+    attachment.fd = -1;
+    app.shard_direct_fd = attachment_fd;
+    app.shard_direct_mapping = attachment.mapping;
+    app.shard_direct_layout = attachment.layout;
+    var cfg = config_access.get().*;
+    cfg.backend = .tap;
+    cfg.app_shard_count = 1;
+    const runtime = try app_runtime_mod.AppRuntime.create(std.testing.allocator, 831, 1031, cfg);
+    const ctx = try AppContext.init(std.testing.allocator, 831, runtime);
+    defer ctx.deinit();
+    ctx.app_opaque = &app;
+    ctx.spawned_thread_count = 1;
+    defer ctx.spawned_thread_count = 0;
+
+    for (0..3) |scenario| {
+        ctx.is_running.store(true, .release);
+        runtime.app_shards[0].is_running.store(true, .release);
+        ctx.shard_direct_active.store(scenario == 2, .release);
+        const selected = ctx.directWakeSeq(0);
+        const word: *const anyopaque = if (selected) |seq| @ptrCast(&seq.raw) else @ptrCast(&ctx.worker_wake_seq[0].inner);
+        const observed = if (selected) |seq| seq.load(.acquire) else ctx.worker_wake_seq[0].load(.acquire);
+        var waiter = Waiter{ .word = word, .is_private = selected == null, .observed = observed };
+        ctx.worker_sleeping[0].store(true, .seq_cst);
+        const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        {
+            defer thread.join();
+            try waiter.waitBlocked();
+            if (scenario == 0) {
+                ctx.activateShardDirect();
+            } else {
+                if (scenario == 1) ctx.is_running.store(false, .release) else runtime.app_shards[0].is_running.store(false, .release);
+                ctx.wakeAppWorkers();
+            }
+            // aggregate==0 仍必须唤醒；返回 1 证明不是仅序号变化或超时兜底。
+            try std.testing.expectEqual(@as(usize, 1), test_worker_wake_result);
+        }
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(waiter.result));
+        try std.testing.expect(ctx.workerWaitInvalidated(0, selected));
+        ctx.worker_sleeping[0].store(false, .seq_cst);
+    }
+    ctx.is_running.store(false, .release);
 }

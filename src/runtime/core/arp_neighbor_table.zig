@@ -32,7 +32,7 @@ pub fn NeighborTable(comptime capacity: usize) type {
         entries: [capacity]Entry = [_]Entry{.{}} ** capacity,
         ttl_ns: u64,
 
-        pub const UpdateError = error{InvalidIp, InvalidMac, Full};
+        pub const UpdateError = error{ InvalidIp, InvalidMac, Full };
 
         pub fn init(ttl_ns: u64) Self {
             return .{ .ttl_ns = ttl_ns };

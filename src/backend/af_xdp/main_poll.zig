@@ -3,10 +3,9 @@
 //! 该模块通过受控循环 import 访问 main.zig 的共享全局状态（current_ctx / real_contexts /
 //! loopback / init_ok / ensureLazyInit / processCompletionRing / ensureMapRegistered）。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const config_access = @import("../../config_access.zig");
 const counters = @import("counters.zig");
 const pipeline_counters = @import("../../observability/pipeline_counters.zig");
-const free_ring_manager = @import("free_ring_manager.zig");
 const tx_path = @import("tx_path.zig");
 const types_mod = @import("types.zig");
 const umem = @import("umem.zig");
@@ -20,6 +19,15 @@ const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 
 const zero_wakeup_buf = [_]u8{0};
 
+inline fn periodicPollTick(poll_count: u64, interval: u32) bool {
+    if (interval == 0) return false;
+    const interval_u64 = @as(u64, interval);
+    if ((interval_u64 & (interval_u64 - 1)) == 0) {
+        return (poll_count & (interval_u64 - 1)) == 0;
+    }
+    return poll_count % interval_u64 == 0;
+}
+
 const XDP_STATISTICS = 7;
 pub const xdp_statistics = extern struct {
     rx_dropped: u64,
@@ -31,7 +39,7 @@ pub const xdp_statistics = extern struct {
 };
 
 pub fn getGlobalRxDrops() u64 {
-    if (config_mod.global.af_xdp_sim) {
+    if (config_access.get().af_xdp_sim) {
         return sim.sim_rx_dropped.load(.acquire);
     }
     if (!main.init_ok) return 0;
@@ -59,13 +67,65 @@ fn doSysPollMulti(pfds: []std.posix.pollfd, timeout: i32) usize {
     return std.os.linux.poll(pfds.ptr, pfds.len, timeout);
 }
 
-/// 阻塞 poll 时的附加监听 fd（跨 shard TX dispatch ready_efd）。
-/// 由 waitOn（IO worker 空闲退避）在调用 driveCompletions 前设置。
-/// threadlocal：每个 IO worker 线程各自持有，无需跨线程同步。
-pub threadlocal var blocking_extra_fd: i32 = -1;
+fn doSysPollNs(pfds: []std.posix.pollfd, timeout_ns: u64) usize {
+    counters.incPollSysCalls();
+    var ts = std.os.linux.timespec{
+        .sec = @intCast(timeout_ns / std.time.ns_per_s),
+        .nsec = @intCast(timeout_ns % std.time.ns_per_s),
+    };
+    return std.os.linux.syscall5(
+        std.os.linux.SYS.ppoll,
+        @intFromPtr(pfds.ptr),
+        pfds.len,
+        @intFromPtr(&ts),
+        0,
+        @sizeOf(std.os.linux.sigset_t),
+    );
+}
+
+/// IO worker 线程局部轮询状态（原 5 个分散 threadlocal 合并为单实例，守顶层变量棘轮）。
+/// 每个 IO worker 线程各自持有，无需跨线程同步。
+const PollTls = struct {
+    /// STAGE3 共享的 RX 静默连续轮计数：yield 退避、NAPI 快速路径与节流统一
+    /// 使用同一活跃度信号（单轮 ring 空不代表静默——包被即时消费）。
+    rx_quiet_streak: u32 = 0,
+    /// 阻塞 poll 时的附加监听 fd（跨 shard TX dispatch ready_efd）。
+    /// 由 waitOn（IO worker 空闲退避）在调用 driveCompletions 前设置。
+    blocking_extra_fd: i32 = -1,
+    /// 阻塞 poll 时的 app TX eventfd 直连监听。
+    /// 消灭 app→UDS worker→noteAppTxReady→wakeSleepingShard→ready_efd 的多跳
+    /// 唤醒链：IO worker 直接 poll app 的 tx_efd，eventfd write 后立即返回。
+    blocking_tx_efd: i32 = -1,
+    /// 标记本次 poll 是否因 tx_efd 触发（供调用方设置 tx_work_pending）。
+    blocking_tx_efd_fired: bool = false,
+    /// 睡眠态阻塞 poll 的 µs 粒度超时（0=回退 poll() 毫秒超时）。
+    /// 实测（ixgbe zero-copy 内核路径）：包进入 RX ring 时 poll(xsk_fd) 几乎
+    /// 不早返回，睡眠唤醒实际靠超时——1ms/5ms 超时直接给低中载首包加
+    /// ~0.5-5ms 延迟（strace 实证 c1 场景 poll 大量 =0 Timeout）。waitOn 按
+    /// io_idle_(deep_)poll_timeout_us 分档下发，用 ppoll 把唤醒延迟压到 µs 级；
+    /// eventfd/ready_efd 事件唤醒不受影响，timeout 上限仍被毫秒档钳制。
+    blocking_poll_timeout_ns: u64 = 0,
+};
+threadlocal var poll_tls: PollTls = .{};
 
 pub fn setBlockingExtraFd(fd: i32) void {
-    blocking_extra_fd = fd;
+    poll_tls.blocking_extra_fd = fd;
+}
+
+pub fn setBlockingTxEfd(fd: i32) void {
+    poll_tls.blocking_tx_efd = fd;
+}
+
+/// 读取并清除 tx_efd 触发标记。返回 true 表示本次阻塞 poll 因 app
+/// TX eventfd 写入而唤醒，调用方应设置 tx_work_pending。
+pub fn consumeBlockingTxEfdFired() bool {
+    const fired = poll_tls.blocking_tx_efd_fired;
+    poll_tls.blocking_tx_efd_fired = false;
+    return fired;
+}
+
+pub fn setBlockingPollTimeoutNs(ns: u64) void {
+    poll_tls.blocking_poll_timeout_ns = ns;
 }
 
 /// 排空 eventfd 计数，避免计数器残留导致下次 poll 立即返回（忙轮询）。
@@ -79,139 +139,338 @@ fn drainBlockingEfd(fd: i32) void {
     }
 }
 
-pub fn poll(timeout_ms: i32) !usize {
-    counters.incPollCalls();
-    const stage = debug.init_stage.load(.acquire);
-    if (stage == .sim_ready) {
-        if (main.loopback.available() > 0) return 1;
-        if (timeout_ms > 0) {
-            var pfd = std.posix.pollfd{
-                .fd = main.current_ctx.?.xsk_fd orelse return 0,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            const rc = doSysPoll(&pfd, timeout_ms);
-            if (rc > 0) counters.incPollWake();
-        }
-        return if (main.loopback.available() > 0) @as(usize, 1) else @as(usize, 0);
-    }
+/// 周期性 XSK map 注册重试（noinline：ensureMapRegistered 内联展开会带入
+/// pathExists 的 384B 栈缓冲与大量冷分支，显著放大 poll 栈帧/序言开销）。
+noinline fn periodicEnsureMapRegistered() void {
+    main.ensureMapRegistered();
+}
 
-    // Client mode: backend 不持有 AF_XDP sockets，无需真正 poll
-    const init_stage = debug.init_stage.load(.acquire);
-    if (init_stage == .unavailable) {
-        // Client mode: 等待 loopback 或 IPC 事件（无硬件操作）
-        if (timeout_ms > 0) {
-            // Client mode: 使用 nanosleep 模拟等待
-            const nsec: isize = @as(isize, @intCast(@as(u64, @intCast(timeout_ms)) * 1_000_000));
-            var req = std.os.linux.timespec{ .sec = 0, .nsec = nsec };
-            _ = std.os.linux.nanosleep(&req, null);
-        }
-        return if (main.loopback.available() > 0) @as(usize, 1) else @as(usize, 0);
+/// 模拟模式 poll（冷路径，移出热函数以缩小栈帧/寄存器保存）。
+noinline fn pollSimMode(timeout_ms: i32) usize {
+    if (main.loopback.available() > 0) return 1;
+    if (timeout_ms > 0) {
+        var pfd = std.posix.pollfd{
+            .fd = main.current_ctx.?.xsk_fd orelse return 0,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        const rc = doSysPoll(&pfd, timeout_ms);
+        if (rc > 0) counters.incPollWake();
     }
+    return if (main.loopback.available() > 0) @as(usize, 1) else @as(usize, 0);
+}
 
-    if (init_stage != .real_ready) {
-        std.log.warn("POLL ERROR: stage != real_ready (stage={})", .{init_stage});
-        return error.BackendUnavailable;
+/// Client 模式 poll（冷路径：无 AF_XDP socket 时 nanosleep 模拟等待）。
+noinline fn pollClientMode(timeout_ms: i32) usize {
+    if (timeout_ms > 0) {
+        const nsec: isize = @as(isize, @intCast(@as(u64, @intCast(timeout_ms)) * 1_000_000));
+        var req = std.os.linux.timespec{ .sec = 0, .nsec = nsec };
+        _ = std.os.linux.nanosleep(&req, null);
     }
-    main.ensureLazyInit() catch {
-        return error.BackendUnavailable;
+    return if (main.loopback.available() > 0) @as(usize, 1) else @as(usize, 0);
+}
+
+noinline fn failBadStage(stage: debug.InitStage) error{BackendUnavailable} {
+    std.log.warn("POLL ERROR: stage != real_ready (stage={})", .{stage});
+    return error.BackendUnavailable;
+}
+
+noinline fn failOwnerMismatch(queue: u32) error{BackendUnavailable} {
+    std.log.err("poll: queue owner mismatch queue={}", .{queue});
+    return error.BackendUnavailable;
+}
+
+inline fn rxHasData(ctx: *const types_mod.RealCtx) bool {
+    if (ctx.rx_ring) |rx| {
+        const cons = rx.consumer.*;
+        const prod = @atomicLoad(u32, rx.producer, .acquire);
+        return cons != prod;
+    }
+    return false;
+}
+
+/// 阻塞等待 RX 事件（含跨 shard ready_efd 与 app tx_efd 直连）。冷路径
+/// （timeout_ms > 0）独立成函数，避免 poll 热路径承担 pfds 栈帧与 poll
+/// syscall 分支的寄存器压力。
+/// P0-WAKE-DIRECT: 新增 tx_efd 直连 poll，消灭 app→UDS worker→
+/// noteAppTxReady→wakeSleepingShard→ready_efd 的多跳唤醒链。
+noinline fn blockingWaitForRx(ctx: *types_mod.RealCtx, timeout_ms: i32) bool {
+    if (rxHasData(ctx)) return true;
+    const fd = ctx.xsk_fd orelse return false;
+    const extra_fd = poll_tls.blocking_extra_fd;
+    const tx_fd = poll_tls.blocking_tx_efd;
+    poll_tls.blocking_tx_efd_fired = false;
+    var pfds: [3]std.posix.pollfd = undefined;
+    var nfds: usize = 1;
+    pfds[0] = .{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
     };
-    const ctx = main.current_ctx orelse return error.BackendUnavailable;
-    // P0-8QUEUE-FIX: 周期性重试 XSK map 注册。注册成功后的 callback 会
-    // 触发全局 listener projection；每轮重复执行会把 bitset 扫描放进 RX
-    // 热路径，因此只保留有界重试窗口。
-    if ((ctx.poll_fd_calls & 1023) == 0) main.ensureMapRegistered();
-    types_mod.assertOwner(ctx) catch {
-        std.log.err("poll: queue owner mismatch queue={}", .{ctx.queue});
-        return error.BackendUnavailable;
-    };
+    var extra_idx: usize = 0;
+    var tx_idx: usize = 0;
+    if (extra_fd != -1) {
+        extra_idx = nfds;
+        pfds[nfds] = .{
+            .fd = extra_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        nfds += 1;
+    }
+    if (tx_fd != -1) {
+        tx_idx = nfds;
+        pfds[nfds] = .{
+            .fd = tx_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        };
+        nfds += 1;
+    }
+    const prc = if (poll_tls.blocking_poll_timeout_ns > 0)
+        doSysPollNs(pfds[0..nfds], poll_tls.blocking_poll_timeout_ns)
+    else
+        doSysPollMulti(pfds[0..nfds], timeout_ms);
+    if (prc > 0) counters.incPollWake();
+    // 跨 shard 唤醒后排空 eventfd 计数器，防止残留导致下一轮 poll 立即返回。
+    if (extra_fd != -1 and (pfds[extra_idx].revents & std.posix.POLL.IN) != 0) {
+        drainBlockingEfd(extra_fd);
+    }
+    // app tx_efd 直连唤醒：排空计数并标记，调用方据此设置 tx_work_pending。
+    if (tx_fd != -1 and (pfds[tx_idx].revents & std.posix.POLL.IN) != 0) {
+        drainBlockingEfd(tx_fd);
+        poll_tls.blocking_tx_efd_fired = true;
+        return true;
+    }
+    return rxHasData(ctx);
+}
 
-    // P0-诊断: 周期性输出 AF_XDP socket 级别统计（每 4096 次 poll 输出一次）
-    if (main.current_ctx.?.poll_fd_calls % 4096 == 0 and main.current_ctx.?.poll_fd_calls > 0) {
-        if (main.current_ctx.?.xsk_fd) |fd| {
-            var stats_val: xdp_statistics = undefined;
-            var optlen: std.os.linux.socklen_t = @sizeOf(xdp_statistics);
-            const rc = std.os.linux.getsockopt(fd, std.os.linux.SOL.XDP, XDP_STATISTICS, @ptrCast(&stats_val), &optlen);
-            if (std.os.linux.errno(rc) == .SUCCESS) {
-                const fill = main.current_ctx.?.fill_ring.?;
-                const f_prod = @atomicLoad(u32, fill.producer, .acquire);
-                const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
-                const fill_lvl = f_prod -% f_cons;
-                const rx = main.current_ctx.?.rx_ring.?;
-                const r_cons = rx.consumer.*;
-                const r_prod = @atomicLoad(u32, rx.producer, .acquire);
-                const rx_occ = r_prod -% r_cons;
-                const tx = main.current_ctx.?.tx_ring.?;
-                const t_prod = @atomicLoad(u32, tx.producer, .acquire);
-                const t_cons = @atomicLoad(u32, tx.consumer, .acquire);
-                const tx_occ = t_prod -% t_cons;
-                // 检测到内核报告的tx_invalid时递增用户态计数器
-                if (stats_val.tx_invalid_descs > 0) {
-                    pipeline_counters.incTxInvalid();
+/// 周期性 AF_XDP socket 统计诊断（仅 debug=true 且每 4096 次 poll 触发）。
+noinline fn logDebugStats(ctx: *types_mod.RealCtx) void {
+    if (ctx.xsk_fd) |fd| {
+        var stats_val: xdp_statistics = undefined;
+        var optlen: std.os.linux.socklen_t = @sizeOf(xdp_statistics);
+        const rc = std.os.linux.getsockopt(fd, std.os.linux.SOL.XDP, XDP_STATISTICS, @ptrCast(&stats_val), &optlen);
+        if (std.os.linux.errno(rc) == .SUCCESS) {
+            const fill = ctx.fill_ring.?;
+            const f_prod = @atomicLoad(u32, fill.producer, .acquire);
+            const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
+            const fill_lvl = f_prod -% f_cons;
+            const rx = ctx.rx_ring.?;
+            const r_cons = rx.consumer.*;
+            const r_prod = @atomicLoad(u32, rx.producer, .acquire);
+            const rx_occ = r_prod -% r_cons;
+            const tx = ctx.tx_ring.?;
+            const t_prod = @atomicLoad(u32, tx.producer, .acquire);
+            const t_cons = @atomicLoad(u32, tx.consumer, .acquire);
+            const tx_occ = t_prod -% t_cons;
+            // 检测到内核报告的tx_invalid时递增用户态计数器
+            if (stats_val.tx_invalid_descs > 0) {
+                pipeline_counters.incTxInvalid();
+            }
+
+            // Completion ring 占用
+            const comp = ctx.comp_ring.?;
+            const c_cons = @atomicLoad(u32, comp.consumer, .acquire);
+            const c_prod = @atomicLoad(u32, comp.producer, .acquire);
+            const cq_occ = c_prod -% c_cons;
+
+            // TX region 使用情况
+            const tx_region_total = ctx.tx_region_chunks;
+            const tx_alloc_c_local = ctx.tx_alloc_idx;
+            const tx_completed_c_local = ctx.tx_completed_idx.load(.monotonic);
+            const tx_desc_busy = if (tx_alloc_c_local >= tx_completed_c_local) tx_alloc_c_local - tx_completed_c_local else 0;
+
+            // 更新 tx_region_peak
+            if (tx_desc_busy > 0) {
+                const prev_peak = ctx.tx_region_peak.load(.monotonic);
+                if (tx_desc_busy > prev_peak) {
+                    _ = ctx.tx_region_peak.cmpxchgStrong(prev_peak, @intCast(tx_desc_busy), .monotonic, .monotonic);
                 }
+            }
+            const tx_region_peak_val = ctx.tx_region_peak.load(.monotonic);
 
-                // Completion ring 占用
-                const comp = main.current_ctx.?.comp_ring.?;
-                const c_cons = @atomicLoad(u32, comp.consumer, .acquire);
-                const c_prod = @atomicLoad(u32, comp.producer, .acquire);
-                const cq_occ = c_prod -% c_cons;
+            // 从 pipeline_counters 读取累计值
+            const pc = pipeline_counters.g_pipeline;
+            const tx_alloc_c = pc.tx_alloc.load(.monotonic);
+            const tx_submit_c = pc.tx_submit.load(.monotonic);
+            const cq_completion_c = pc.cq_completion.load(.monotonic);
+            const tx_free_c = pc.tx_free.load(.monotonic);
+            const tx_invalid_c = pc.tx_invalid.load(.monotonic);
+            const tx_ring_full_c = pc.tx_ring_full.load(.monotonic);
+            const tx_enqueue_c = pc.tx_enqueue.load(.monotonic);
+            // tx_desc_busy_global = submit - completion (在途描述符 = TX region 实际占用)
+            const tx_desc_busy_global = if (tx_submit_c >= cq_completion_c) tx_submit_c - cq_completion_c else 0;
+            // completion 延迟
+            const tx_completion_max_ns = pc.tx_completion_max_ns.load(.monotonic);
+            const tx_submit_ts = pc.tx_submit_ts.load(.monotonic);
+            const tx_completion_ts = pc.tx_completion_ts.load(.monotonic);
+            // 当前 completion lag = now - last_submit_ts（仅当有在途描述符时有意义）
+            const comp_lag_us: u64 = if (tx_desc_busy_global > 0 and tx_submit_ts > 0)
+                (if (tx_completion_ts > tx_submit_ts) (tx_completion_ts - tx_submit_ts) / std.time.ns_per_us else 0)
+            else
+                0;
+            const comp_max_us = tx_completion_max_ns / std.time.ns_per_us;
 
-                // TX region 使用情况
-                const tx_region_total = main.current_ctx.?.tx_region_chunks;
-                const tx_alloc_c_local = main.current_ctx.?.tx_alloc_idx;
-                const tx_completed_c_local = main.current_ctx.?.tx_completed_idx.load(.monotonic);
-                const tx_desc_busy = if (tx_alloc_c_local >= tx_completed_c_local) tx_alloc_c_local - tx_completed_c_local else 0;
+            const fill_reserve_peak = ctx.fill_reserve_peak.load(.monotonic);
+            std.log.warn("XDP_DIAG|q={}|rx_drop={}|rx_invalid={}|tx_invalid_kern={}|rx_ring_full={}|fill_empty={}|fill_lvl={}|reserve_peak={}|rx_occ={}|tx_occ={}|cq_occ={}|tx_enqueue={}|tx_alloc={}|tx_submit={}|cq_completion={}|tx_region_used={}|tx_region_total={}|tx_region_peak={}|tx_comp_lag_us={}|tx_comp_max_us={}|tx_free={}|tx_invalid_usr={}|tx_ring_full={}", .{
+                ctx.queue,                  stats_val.rx_dropped,   stats_val.rx_invalid_descs,
+                stats_val.tx_invalid_descs, stats_val.rx_ring_full, stats_val.rx_fill_ring_empty_descs,
+                fill_lvl,                   fill_reserve_peak,      rx_occ,
+                tx_occ,                     cq_occ,                 tx_enqueue_c,
+                tx_alloc_c,                 tx_submit_c,            cq_completion_c,
+                tx_desc_busy,               tx_region_total,        tx_region_peak_val,
+                comp_lag_us,                comp_max_us,            tx_free_c,
+                tx_invalid_c,               tx_ring_full_c,
+            });
+            // Ring 索引是队列局部的。上面的 pipeline 计数器是进程级的。
+            std.log.warn("XDP_TX_QUEUE|q={}|tx_prod={}|tx_cons={}|cq_prod={}|cq_cons={}|region_alloc={}|region_cq={}|invalid_kern={}", .{
+                ctx.queue, t_prod, t_cons, c_prod, c_cons, tx_alloc_c_local, tx_completed_c_local, stats_val.tx_invalid_descs,
+            });
+        }
+    }
+}
 
-                // 更新 tx_region_peak
-                if (tx_desc_busy > 0) {
-                    const prev_peak = main.current_ctx.?.tx_region_peak.load(.monotonic);
-                    if (tx_desc_busy > prev_peak) {
-                        _ = main.current_ctx.?.tx_region_peak.cmpxchgStrong(prev_peak, @intCast(tx_desc_busy), .monotonic, .monotonic);
+/// Fill Ring 低水位应急补充（每 64 轮 poll 检查一次；热路径只保留门控，
+/// 避免每轮读取内核侧 fill.consumer 共享缓存行）。
+noinline fn refillFillRingIfLow(ctx: *types_mod.RealCtx) void {
+    const fill = ctx.fill_ring orelse return;
+    const f_prod = @atomicLoad(u32, fill.producer, .acquire);
+    const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
+    const fill_level = f_prod -% f_cons;
+
+    if (fill_level < 256) {
+        // 尝试从 FreeRing 补充（zero_copy 模式下 FreeRing 有待回收的 UMEM frame）
+        // 如果 FreeRing 补充后仍然过低，从 fill_reserve_next 补充未使用的 RX region chunk
+        const f2_prod = @atomicLoad(u32, fill.producer, .acquire);
+        const f2_cons = @atomicLoad(u32, fill.consumer, .acquire);
+        const fill2_level = f2_prod -% f2_cons;
+        if (fill2_level < 256) {
+            const reserve = ctx.fill_reserve_next;
+            const tx_base = ctx.tx_region_base_chunk;
+            if (reserve < tx_base) {
+                const fill_avail = (fill.mask + 1) -% (f2_prod -% f2_cons);
+                if (fill_avail > 0) {
+                    const to_refill = @min(fill_avail, tx_base - reserve);
+                    var fi: u32 = 0;
+                    while (fi < to_refill) : (fi += 1) {
+                        const chunk_idx = reserve + fi;
+                        const fill_addr = (@as(u64, chunk_idx) * umem.UMEM_CHUNK_SIZE) + umem.getUmemHeadroom();
+                        fill.desc[(f2_prod + fi) & fill.mask] = fill_addr;
                     }
+                    @atomicStore(u32, fill.producer, f2_prod +% to_refill, .release);
+                    ctx.fill_reserve_next += to_refill;
+                    const prev_peak = ctx.fill_reserve_peak.load(.monotonic);
+                    if (ctx.fill_reserve_next > prev_peak) {
+                        _ = ctx.fill_reserve_peak.cmpxchgStrong(prev_peak, ctx.fill_reserve_next, .monotonic, .monotonic);
+                    }
+                    std.log.warn("poll: Fill Ring emergency replenished {d} chunks from reserve (next={d})", .{ to_refill, ctx.fill_reserve_next });
                 }
-                const tx_region_peak_val = main.current_ctx.?.tx_region_peak.load(.monotonic);
-
-                // 从 pipeline_counters 读取累计值
-                const pc = pipeline_counters.g_pipeline;
-                const tx_alloc_c = pc.tx_alloc.load(.monotonic);
-                const tx_submit_c = pc.tx_submit.load(.monotonic);
-                const cq_completion_c = pc.cq_completion.load(.monotonic);
-                const tx_free_c = pc.tx_free.load(.monotonic);
-                const tx_invalid_c = pc.tx_invalid.load(.monotonic);
-                const tx_ring_full_c = pc.tx_ring_full.load(.monotonic);
-                const tx_enqueue_c = pc.tx_enqueue.load(.monotonic);
-                // tx_desc_busy_global = submit - completion (在途描述符 = TX region 实际占用)
-                const tx_desc_busy_global = if (tx_submit_c >= cq_completion_c) tx_submit_c - cq_completion_c else 0;
-                // completion 延迟
-                const tx_completion_max_ns = pc.tx_completion_max_ns.load(.monotonic);
-                const tx_submit_ts = pc.tx_submit_ts.load(.monotonic);
-                const tx_completion_ts = pc.tx_completion_ts.load(.monotonic);
-                // 当前 completion lag = now - last_submit_ts（仅当有在途描述符时有意义）
-                const comp_lag_us: u64 = if (tx_desc_busy_global > 0 and tx_submit_ts > 0)
-                    (if (tx_completion_ts > tx_submit_ts) (tx_completion_ts - tx_submit_ts) / 1000 else 0)
-                else
-                    0;
-                const comp_max_us = tx_completion_max_ns / 1000;
-
-                const fill_reserve_peak = main.current_ctx.?.fill_reserve_peak.load(.monotonic);
-                std.log.warn("XDP_DIAG|q={}|rx_drop={}|rx_invalid={}|tx_invalid_kern={}|rx_ring_full={}|fill_empty={}|fill_lvl={}|reserve_peak={}|rx_occ={}|tx_occ={}|cq_occ={}|tx_enqueue={}|tx_alloc={}|tx_submit={}|cq_completion={}|tx_region_used={}|tx_region_total={}|tx_region_peak={}|tx_comp_lag_us={}|tx_comp_max_us={}|tx_free={}|tx_invalid_usr={}|tx_ring_full={}", .{
-                    main.current_ctx.?.queue,   stats_val.rx_dropped,   stats_val.rx_invalid_descs,
-                    stats_val.tx_invalid_descs, stats_val.rx_ring_full, stats_val.rx_fill_ring_empty_descs,
-                    fill_lvl,                   fill_reserve_peak,      rx_occ,
-                    tx_occ,                     cq_occ,                 tx_enqueue_c,
-                    tx_alloc_c,                 tx_submit_c,            cq_completion_c,
-                    tx_desc_busy,               tx_region_total,        tx_region_peak_val,
-                    comp_lag_us,                comp_max_us,            tx_free_c,
-                    tx_invalid_c,               tx_ring_full_c,
-                });
-                // Ring 索引是队列局部的。上面的 pipeline 计数器是进程级的。
-                std.log.warn("XDP_TX_QUEUE|q={}|tx_prod={}|tx_cons={}|cq_prod={}|cq_cons={}|region_alloc={}|region_cq={}|invalid_kern={}", .{
-                    ctx.queue, t_prod, t_cons, c_prod, c_cons, tx_alloc_c_local, tx_completed_c_local, stats_val.tx_invalid_descs,
-                });
             }
         }
+
+        // 日志节流：每 1024 次只输出 1 次，避免 7M+ warning 淹没日志
+        ctx.fill_low_log_tick +%= 1;
+        if (ctx.fill_low_log_tick % 1024 == 0) {
+            var rx_info: u32 = 0;
+            if (ctx.rx_ring) |rx| {
+                const r_cons = rx.consumer.*;
+                const r_prod = @atomicLoad(u32, rx.producer, .acquire);
+                rx_info = r_prod -% r_cons;
+            }
+            std.log.warn("poll: Fill Ring low level={}, RX ring occ={}, queue={}", .{
+                fill2_level, rx_info, ctx.queue,
+            });
+        }
     }
-    main.current_ctx.?.poll_fd_calls +%= 1;
+}
+
+/// 时间下限节流的 NAPI 救活 kick（候选轮次由配置决定，独立于热路径栈帧）。
+noinline fn maybeTimeThrottledKick(ctx: *types_mod.RealCtx) void {
+    const now_ns_kick = monotonicNowNs();
+    const min_interval_ns = @as(u64, config_access.get().af_xdp_napi_kick_min_interval_us) * std.time.ns_per_us;
+    if (now_ns_kick == 0 or now_ns_kick -% ctx.last_napi_kick_ns < min_interval_ns) return;
+    ctx.last_napi_kick_ns = now_ns_kick;
+    counters.incPollNeedWakeup();
+    if (ctx.xsk_fd) |fd| {
+        _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
+        // P0-STALL-FIX 2026-08-25: busy-poll 模式也要调用 doSysPoll(0)。
+        // sendto() 在 fill ring 满时无效（NEED_WAKEUP flag 未设置），
+        // 而 HW RX 环卡住时恰好 fill ring 是满的。doSysPoll(0) 通过
+        // poll(xsk_fd, 0) 触发 xsk_poll() -> napi_schedule()，无条件
+        // 调度 NAPI，使驱动从 fill ring 移动缓冲到 HW RX 环。
+        var pfd = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+        _ = doSysPoll(&pfd, 0);
+    }
+}
+
+/// 空闲阻塞模式（timeout_ms > 0）的 100ms 周期安全网唤醒。
+noinline fn idlePeriodicWakeup(ctx: *types_mod.RealCtx) void {
+    const now_ns = monotonicNowNs();
+    if (now_ns == 0) return;
+    const now_us: u64 = now_ns / std.time.ns_per_us;
+    const last_wake = ctx.last_idle_wakeup_us.load(.monotonic);
+    const interval_us = @as(u64, config_access.get().af_xdp_idle_wakeup_interval_us);
+    if (interval_us == 0) return;
+    if (now_us -% last_wake < interval_us) return;
+    _ = ctx.last_idle_wakeup_us.store(now_us, .monotonic);
+    counters.incPollNeedWakeup();
+    if (ctx.xsk_fd) |fd| {
+        _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
+        // P0-STALL-FIX: 空闲模式下同时调用 doSysPoll(0)。
+        // sendto() 在 fill ring 满时无效（NEED_WAKEUP flag 未设置），
+        // doSysPoll(0) 通过 xsk_poll() 无条件触发 napi_schedule()。
+        // 空闲模式下调用频率低（100ms 一次），开销可忽略。
+        var pfd = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
+        _ = doSysPoll(&pfd, 0);
+    }
+}
+
+pub fn poll(timeout_ms: i32) !usize {
+    const stage = debug.init_stage.load(.acquire);
+    if (stage != .real_ready) {
+        counters.incPollCalls();
+        if (stage == .sim_ready) return pollSimMode(timeout_ms);
+        if (stage == .unavailable) return pollClientMode(timeout_ms);
+        return failBadStage(stage);
+    }
+    // 稳态热路径：lazy_init_done 仅在 teardown/绑定失败时清零（见 lifecycle.closeOneCtx），
+    // 为真时无需每轮重复调用 ensureLazyInit 读取 ctx/xsk_fd 状态。
+    if (!main.lazy_init_done) {
+        main.ensureLazyInit() catch {
+            counters.incPollCalls();
+            return error.BackendUnavailable;
+        };
+    }
+    const ctx = main.current_ctx orelse {
+        counters.incPollCalls();
+        return error.BackendUnavailable;
+    };
+    // 本函数内 poll_fd_calls 只由本轮递增；后续配置化周期检查
+    // 全部复用 tick 短路，避免每轮重复掩码/配置读取。
+    const poll_fd_calls = ctx.poll_fd_calls +% 1;
+    ctx.poll_fd_calls = poll_fd_calls;
+    const cfg = config_access.get();
+    const napi_kick_interval = cfg.af_xdp_napi_kick_interval_rounds;
+    const napi_tick = periodicPollTick(poll_fd_calls, napi_kick_interval);
+    const tick64 = (poll_fd_calls & 63) == 0;
+    if (tick64) {
+        // g_poll_calls 每 64 轮批量累加一次（原先每轮 TLS 读写占 poll 自采样 ~8%）。
+        counters.addPollCalls(64);
+        // P0-8QUEUE-FIX: 周期性重试 XSK map 注册。注册成功后的 callback 会
+        // 触发全局 listener projection；每轮重复执行会把 bitset 扫描放进 RX
+        // 热路径，因此只保留有界重试窗口。
+        if ((poll_fd_calls & 1023) == 0) periodicEnsureMapRegistered();
+    }
+    types_mod.assertOwnerBound(ctx) catch return failOwnerMismatch(ctx.queue);
+
+    // P0-诊断: 周期性输出 AF_XDP socket 级别统计（每 4096 次 poll 输出一次）。
+    // 默认关闭：压测中每队列持续 getsockopt + 大行 warn 格式化会进入 5MB 级日志，
+    // 明显消耗 CPU 并放大尾延迟；仅在 debug=true 时开启。先判轮次再读配置，
+    // 避免每轮 config_access.get() 加载。
+    if (tick64 and (poll_fd_calls & 4095) == 0 and cfg.debug) {
+        logDebugStats(ctx);
+    }
 
     // ROOT-CAUSE-FIX 2026-07-28: 周期性 sched_yield() 防止 softirq 饥饿。
     // use_need_wakeup=false 下 NAPI 靠 IRQ → softirq 调度。4 shard busy-poll
@@ -220,187 +479,65 @@ pub fn poll(timeout_ms: i32) !usize {
     // 让 NAPI 有机会被调度。
     //
     // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
-    // 活跃流量时（idle_count < 64）：每 256 次 poll yield 一次（低开销，高吞吐）
-    // 空闲时（idle_count >= 64）：每 32 次 poll yield 一次（给 softirq 更多调度机会）
+    // 活跃和静默两档的阈值、周期均由 Config 控制，默认值保持既有策略。
     // 这解决了压测冷却期 NAPI 饥饿导致的 AF_XDP stall，同时不影响活跃期吞吐。
     // 同时降低空闲期 CPU 使用率（yield 让出 CPU 给其他任务）。
-    {
-        const tlr_idle = struct {
-            threadlocal var idle_count: u32 = 0;
-        };
+    var rx_nonempty = false;
+    if (ctx.rx_ring) |rx| {
+        // STAGE3:直接使用文件级共享 threadlocal 活跃度计数(见 rx_quiet_streak)。
         // 检测空闲：如果 RX ring 为空，增加 idle_count，否则重置
-        if (main.current_ctx.?.rx_ring) |rx| {
-            const r_cons = rx.consumer.*;
-            const r_prod = @atomicLoad(u32, rx.producer, .acquire);
-            const rx_occ = r_prod -% r_cons;
-            if (rx_occ == 0) {
-                tlr_idle.idle_count +%= 1;
-            } else {
-                tlr_idle.idle_count = 0;
-            }
+        const r_cons = rx.consumer.*;
+        const r_prod = @atomicLoad(u32, rx.producer, .acquire);
+        rx_nonempty = r_prod -% r_cons != 0;
+        if (rx_nonempty) {
+            poll_tls.rx_quiet_streak = 0;
+        } else {
+            poll_tls.rx_quiet_streak +%= 1;
         }
-        const yield_mask: u32 = if (tlr_idle.idle_count >= 64) 31 else 255;
-        if ((main.current_ctx.?.poll_fd_calls & yield_mask) == 0) {
+    }
+    // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
+    // 活跃和静默流量使用独立的配置周期。
+    // §12.68: 实测 c200 下批次间隙使 streak 常态达到 quiet 阈值，
+    // yield（perf tracepoint: sched_yield 96k/s，99% 来自本调用；含
+    // syscall+schedule+re-account）。静默间隔收紧为 256 轮（8x 降频），
+    // active 1024 保留；softirq/NAPI 仍有 IRQ 返回路径、1ms 下界 kick 与
+    // tick64 fill 救活兜底，出让周期上界 ~0.2ms。
+    if (cfg.af_xdp_sched_yield_enabled) {
+        const quiet = poll_tls.rx_quiet_streak >= cfg.af_xdp_sched_yield_quiet_streak;
+        const interval = if (quiet)
+            cfg.af_xdp_sched_yield_quiet_interval
+        else
+            cfg.af_xdp_sched_yield_active_interval;
+        if (periodicPollTick(poll_fd_calls, interval)) {
             _ = std.os.linux.sched_yield();
         }
-        // P0-STALL-FIX 2026-08-25: 条件 NAPI kick。当 HW RX 描述符环已满而
-        // XSK RX ring 空时（NAPI 未把包搬到 XSK），sendto 触发 xsk_sendmsg ->
-        // napi_schedule，让 NAPI 从 HW RX 环移走缓冲。
-        // 检测特征：rx 空 且 fill ring 水位已降到 capacity - rx_depth 附近
-        // （即 NIC 已从 fill ring 消费约 rx_depth(=HW ring 深度) 个描述符，
-        // HW 环已填满但 NAPI 没有把包搬到 XSK）。注意旧条件 `fill_lvl >= 31744`
-        // 判定方向写反：fill_lvl 高只代表 fill ring 有空闲缓冲（预填 32768 项，
-        // 冻结时实测 24580 ≈ 32768 - 8192），该阈值在 rx_entries=8192 下永远
-        // 不满足，导致 HW ring 卡死时没有任何 NAPI kick 恢复。
-        // 卡住时每 64 次 poll kick 一次（~64ms @ 1000 poll/s）；活跃期
-        // （rx_occ > 0）不 kick，零开销。
-        if ((main.current_ctx.?.poll_fd_calls & 63) == 0) {
-            if (main.current_ctx.?.rx_ring) |rx| {
-                const r_cons = rx.consumer.*;
-                const r_prod = @atomicLoad(u32, rx.producer, .acquire);
-                if (r_prod -% r_cons == 0) {
-                    if (main.current_ctx.?.fill_ring) |fill| {
-                        const f_prod = @atomicLoad(u32, fill.producer, .acquire);
-                        const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
-                        const fill_capacity = fill.mask + 1;
-                        const rx_depth = main.current_ctx.?.rx_entries;
-                        const hw_ring_full_lvl = fill_capacity -% rx_depth;
-                        if (f_prod -% f_cons <= hw_ring_full_lvl + 512) {
-                            if (main.current_ctx.?.xsk_fd) |fd| {
-                                _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
+    // §12.69: 移除 tick64 条件 NAPI 救活 kick。§12.67 的 streak>=64 门控仍
+    // 在 c200 下高频成立：round 速率 ~1M/s/worker，streak>=64 仅 ≈64µs 无包，
+    // 在 20k req/s/queue（平均间隔 50µs）的批次间隙里常态满足，实测仍占
+    // sendto 的 ~66%（~60k/s/进程）。而 NAPI 停摆恢复已有更准确的
+    // maybeTimeThrottledKick（配置轮次候选 + 配置时间下限，固定 sendto +
+    // poll(xsk_fd,0)）与 idlePeriodicWakeup（阻塞模式配置间隔）兜底，
+    // 恢复延迟上界 ≤1ms（§12.58 既定目标）。fill 低水位补充仍由
+    // ingest 路径的 doRecvBatchPkt + tick64 refillFillRingIfLow 负责。
 
-    main.processCompletionRing();
+    main.processCompletionRingForCtx(ctx);
 
-    // 归还的 UMEM 帧已由其释放回调发布。
-    const poll_flush = free_ring_manager.flushPendingForCtx(ctx);
-    if (poll_flush.owner_mismatches != 0) {
-        std.log.err("af_xdp.poll: FreeRing owner mismatches: {any}", .{poll_flush});
-    }
+    // 归还的 UMEM 帧由同轮 driveEngine->recvBatchPkt(doRecvBatchPkt) 中的
+    // flushPendingForCtx 统一冲入 Fill Ring；poll 内不再重复 drainQueue
+    // （同为每轮调用，profile 中 free_ring drainQueue 曾占 ~1.5% daemon 采样）。
 
-    // P1-稳定性: 检查并补充Fill Ring
-    if (ctx.fill_ring) |fill| {
-        const f_prod = @atomicLoad(u32, fill.producer, .acquire);
-        const f_cons = @atomicLoad(u32, fill.consumer, .acquire);
-        const fill_level = f_prod -% f_cons;
+    // P1-稳定性: 检查并补充 Fill Ring（每 64 轮一次；RX 路径内仍有低水位检查兜底）
+    if (tick64) refillFillRingIfLow(ctx);
 
-        if (fill_level < 256) {
-            // 尝试从 FreeRing 补充（zero_copy 模式下 FreeRing 有待回收的 UMEM frame）
-            // 如果 FreeRing 补充后仍然过低，从 fill_reserve_next 补充未使用的 RX region chunk
-            const f2_prod = @atomicLoad(u32, fill.producer, .acquire);
-            const f2_cons = @atomicLoad(u32, fill.consumer, .acquire);
-            const fill2_level = f2_prod -% f2_cons;
-            if (fill2_level < 256) {
-                const reserve = ctx.fill_reserve_next;
-                const tx_base = ctx.tx_region_base_chunk;
-                if (reserve < tx_base) {
-                    const fill_avail = (fill.mask + 1) -% (f2_prod -% f2_cons);
-                    if (fill_avail > 0) {
-                        const to_refill = @min(fill_avail, tx_base - reserve);
-                        var fi: u32 = 0;
-                        while (fi < to_refill) : (fi += 1) {
-                            const chunk_idx = reserve + fi;
-                            const fill_addr = (@as(u64, chunk_idx) * umem.UMEM_CHUNK_SIZE) + umem.getUmemHeadroom();
-                            fill.desc[(f2_prod + fi) & fill.mask] = fill_addr;
-                        }
-                        @atomicStore(u32, fill.producer, f2_prod +% to_refill, .release);
-                        ctx.fill_reserve_next += to_refill;
-                        const prev_peak = ctx.fill_reserve_peak.load(.monotonic);
-                        if (ctx.fill_reserve_next > prev_peak) {
-                            _ = ctx.fill_reserve_peak.cmpxchgStrong(prev_peak, ctx.fill_reserve_next, .monotonic, .monotonic);
-                        }
-                        std.log.warn("poll: Fill Ring emergency replenished {d} chunks from reserve (next={d})", .{ to_refill, ctx.fill_reserve_next });
-                    }
-                }
-            }
+    tx_path.flushTxKickForCtx(ctx);
 
-            // 日志节流：每 1024 次只输出 1 次，避免 7M+ warning 淹没日志
-            ctx.fill_low_log_tick +%= 1;
-            if (ctx.fill_low_log_tick % 1024 == 0) {
-                var rx_info: u32 = 0;
-                if (ctx.rx_ring) |rx| {
-                    const r_cons = rx.consumer.*;
-                    const r_prod = @atomicLoad(u32, rx.producer, .acquire);
-                    rx_info = r_prod -% r_cons;
-                }
-                std.log.warn("poll: Fill Ring low level={}, RX ring occ={}, queue={}", .{
-                    fill2_level, rx_info, ctx.queue,
-                });
-            }
-        }
-    }
-
-    tx_path.flushTxKick(&main.current_ctx);
-
-    if (ctx.rx_ring) |rx| {
-        const cons = rx.consumer.*;
-        const prod = @atomicLoad(u32, rx.producer, .acquire);
-        if (cons != prod) return 1;
-    }
-
-    // P0-CPU-OPT: 阻塞式 poll 降低空闲 CPU 使用率。
-    //
-    // 当 IO worker 空闲（RX ring 为空）且调用方请求阻塞（timeout_ms > 0）时，
-    // 使用 poll(xsk_fd, timeout) 阻塞等待包到达。
-    //
-    // 与 nanosleep 的关键区别：
-    // - nanosleep(1ms) 固定睡眠 1ms，包到达时不唤醒 → SYN 延迟 → 连接建立失败
-    // - poll(xsk_fd, 1ms) 包到达时立即返回（内核 sock_def_readable 唤醒等待队列）
-    //
-    // 工作流程：
-    // 1. 调用方（waitOn）在 idle_streak >= 1000 时传入 timeout_ms=1
-    // 2. 上述 RX ring 检查为空 → 进入阻塞 poll
-    // 3. 内核 NAPI（CPU 4-7）继续运行，收包后放入 RX ring
-    // 4. sock_def_readable() 唤醒 poll → 立即返回
-    // 5. 再次检查 RX ring → 有数据返回 1，无数据继续 NAPI 唤醒逻辑
-    //
-    // 性能影响：
-    // - 活跃流量时 idle_streak < 1000 → timeout_ms=0 → 不进入此分支（零开销）
-    // - 空闲时阻塞 → CPU 从 95% 降到 ~0%
-    // - 包到达时立即唤醒 → 零延迟惩罚
+    // 活跃路径复用本轮开头读取的 RX ring 状态；timeout_ms>0 的阻塞等待
+    // 在 blockingWaitForRx 内先复核 RX ring 再 poll(xsk_fd)/ready_efd。
     if (timeout_ms > 0) {
-        if (ctx.xsk_fd) |fd| {
-            // P0-CPU-OPT 2026-08-01: 空闲退避阻塞 poll 同时监听 xsk_fd 与
-            // 跨 shard TX dispatch ready_efd。旧版只监听 xsk_fd，导致睡眠中的
-            // shard 无法被跨 shard IPC 唤醒（P99>13s 的根因），迫使回退为
-            // 永久 busy-poll（4 IO worker 无流量时各占 99% CPU）。
-            // 现在 xsk_fd 唤醒 RX 数据路径，ready_efd 唤醒跨 shard/app TX 路径，
-            // 二者均到达时立即返回，空闲时阻塞使 CPU 降至 ~0%。
-            const extra_fd = blocking_extra_fd;
-            var pfds: [2]std.posix.pollfd = undefined;
-            var nfds: usize = 1;
-            pfds[0] = .{
-                .fd = fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            };
-            if (extra_fd != -1) {
-                pfds[1] = .{
-                    .fd = extra_fd,
-                    .events = std.posix.POLL.IN,
-                    .revents = 0,
-                };
-                nfds = 2;
-            }
-            const prc = doSysPollMulti(pfds[0..nfds], timeout_ms);
-            if (prc > 0) counters.incPollWake();
-            // 跨 shard 唤醒后排空 eventfd 计数器，防止残留导致下一轮 poll 立即返回。
-            if (extra_fd != -1 and (pfds[1].revents & std.posix.POLL.IN) != 0) {
-                drainBlockingEfd(extra_fd);
-            }
-            // poll 返回后再次检查 RX ring
-            if (ctx.rx_ring) |rx| {
-                const cons = rx.consumer.*;
-                const prod = @atomicLoad(u32, rx.producer, .acquire);
-                if (cons != prod) return 1;
-            }
-        }
+        if (blockingWaitForRx(ctx, timeout_ms)) return 1;
+    } else if (rx_nonempty) {
+        return 1;
     }
 
     // ROOT-CAUSE-FIX: RX path stall 修复（v2 — 修正 poll(0) 无效问题）。
@@ -439,27 +576,20 @@ pub fn poll(timeout_ms: i32) !usize {
     // 1024 间隔 ≈ 14 sendto/s（@14K 轮/s），保留 NAPI 停摆恢复的安全网功能
     // （sendto→napi_schedule），开销可忽略。use_need_wakeup=false 时 NAPI 靠 IRQ
     // 活跃，sendto 只是兜底；idle 阻塞模式另有 1s 一次的安全网（P0-STALL-FIX）。
-    const NAPI_WAKEUP_THROTTLE: usize = 32;
     // 注意：poll_fd_calls 已在 line 959 递增，此处直接使用
 
-    var need_wakeup = false;
-    if (ctx.fill_ring) |fill| {
-        const flags = fill.flags.*;
-        if ((flags & 1) != 0) need_wakeup = true;
-    }
-    // P0-CPU-OPT 2026-08-01: 不再检查 tx_ring 的 NEED_WAKEUP —— 实测
-    // tx_flags=0x1 在 use_need_wakeup=false 下粘滞不清理，旧代码每 poll 一次
-    // sendto（~1900/s，~20% CPU）。fill ring 的 flag 由内核准确管理
-    // （fill 不足时置位），保留其快速响应；TX 由 flushTxKick + NAPI 节流兜底。
-
-    // P0-CPU-OPT 2026-08-01: need_wakeup 快速路径仅响应 fill ring 的 NEED_WAKEUP。
-    // 实测 tx_flags=0x1 粘滞（内核置位后不主动清除）→ 旧代码每 poll 一次 sendto
-    // （~1900/s，~20% CPU）。TX 发送由 flushTxKick（threshold=16）+ NAPI 节流
-    // （1024）兜底，A/B 验证 tx_submit==cq_completion（TX 不滞留）。
-    if (need_wakeup) {
-        counters.incPollNeedWakeup();
-        if (ctx.xsk_fd) |fd| {
-            _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
+    // STAGE3(P0-STALL-FIX-2 2026-12-22): use_need_wakeup=false 下 fill 的
+    // NEED_WAKEUP flag 粘滞不清，快速路径会退化为每轮 sendto；该部署由下方
+    // 1ms 时间下限节流通道兜底。先判配置再读 fill.flags，关闭时省一次内核
+    // 共享缓存行读取。
+    if (config_access.get().af_xdp_use_need_wakeup) {
+        if (ctx.fill_ring) |fill| {
+            if ((fill.flags.* & 1) != 0) {
+                counters.incPollNeedWakeup();
+                if (ctx.xsk_fd) |fd| {
+                    _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
+                }
+            }
         }
     }
 
@@ -490,40 +620,11 @@ pub fn poll(timeout_ms: i32) !usize {
     // doSysPoll(0) 通过 poll(xsk_fd, 0) 触发 xsk_poll()→napi_schedule()，无条件调度 NAPI。
     // 两者互补：sendto 处理 fill ring 低水位场景，doSysPoll 处理 fill ring 满场景。
     if (timeout_ms <= 0) {
-        if ((ctx.poll_fd_calls % NAPI_WAKEUP_THROTTLE) == 0) {
-            counters.incPollNeedWakeup();
-            if (ctx.xsk_fd) |fd| {
-                _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
-                // P0-STALL-FIX 2026-08-25: busy-poll 模式也要调用 doSysPoll(0)。
-                // sendto() 在 fill ring 满时无效（NEED_WAKEUP flag 未设置），
-                // 而 HW RX 环卡住时恰好 fill ring 是满的。doSysPoll(0) 通过
-                // poll(xsk_fd, 0) 触发 xsk_poll() -> napi_schedule()，无条件
-                // 调度 NAPI，使驱动从 fill ring 移动缓冲到 HW RX 环。
-                // 每 NAPI_WAKEUP_THROTTLE 次 poll 一次（~0.25ms @ 1M poll/s），
-                // poll 系统调用开销 ~1-2µs，影响可忽略。
-                var pfd = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-                _ = doSysPoll(&pfd, 0);
-            }
-        }
+        // STAGE3(P0-STALL-FIX-3 2026-12-22): NAPI 救活 kick 时间下限节流；
+        // 仅在配置的候选轮次取钟/检查，避免每轮 clock_gettime 与阈值比较。
+        if (napi_tick) maybeTimeThrottledKick(ctx);
     } else {
-        const now_ns = monotonicNowNs();
-        if (now_ns != 0) {
-            const now_us: u64 = now_ns / 1000;
-            const last_wake = ctx.last_idle_wakeup_us.load(.monotonic);
-            if (now_us -% last_wake >= 100_000) {
-                _ = ctx.last_idle_wakeup_us.store(now_us, .monotonic);
-                counters.incPollNeedWakeup();
-                if (ctx.xsk_fd) |fd| {
-                    _ = std.os.linux.sendto(fd, zero_wakeup_buf[0..].ptr, 0, std.os.linux.MSG.DONTWAIT, null, 0);
-                    // P0-STALL-FIX: 空闲模式下同时调用 doSysPoll(0)。
-                    // sendto() 在 fill ring 满时无效（NEED_WAKEUP flag 未设置），
-                    // doSysPoll(0) 通过 xsk_poll() 无条件触发 napi_schedule()。
-                    // 空闲模式下调用频率低（100ms 一次），开销可忽略。
-                    var pfd = std.posix.pollfd{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 };
-                    _ = doSysPoll(&pfd, 0);
-                }
-            }
-        }
+        idlePeriodicWakeup(ctx);
     }
 
     // 之前 v3 在每次 poll 迭代都调用 doSysPoll(0)（poll 系统调用），

@@ -7,7 +7,6 @@ const app_protocol = @import("app_protocol_runtime.zig");
 const app_shard_mod = @import("app_shard.zig");
 const queue_runtime = @import("app_io_lane.zig");
 const runtime_lanes = @import("app_runtime_lanes.zig");
-const runtime_context = @import("../core/runtime_context.zig");
 const AppRuntime = @import("app_runtime.zig").AppRuntime;
 
 pub fn create(allocator: std.mem.Allocator, app_id: u32, runtime_id: u16, cfg: config_mod.Config) !*AppRuntime {
@@ -39,7 +38,6 @@ pub fn createWithHandle(
             .protocol = shard_protocol,
             .is_running = std.atomic.Value(bool).init(true),
             .shard_index = @intCast(i),
-            .rx_consumer_token = runtime_context.RuntimeContext.RX_NO_CONSUMER,
         };
         shard_init_count += 1;
     }
@@ -59,7 +57,6 @@ pub fn createWithHandle(
         .lanes = runtime_lanes.AppRuntimeBackendBindings.initWithRxSpscForShards(
             allocator,
             handle,
-            cfg.rx_spsc,
             cfg.rx_spsc_capacity,
             shard_count,
         ),
@@ -89,63 +86,22 @@ pub fn deinit(self: *AppRuntime) void {
         std.log.err("AppRuntime.deinit timed out waiting for tx_inflight to drain (inflight={}), forcing teardown", .{self.tx_inflight.load(.acquire)});
         self.tx_inflight.store(0, .release);
     }
-    // AppContext 在调用本方法前已 join App worker。先
-    // 关闭 typed 生产者准入并等待在途 submit 完成，之后才把
-    // mailbox 消费者交给 teardown。
-    for (self.app_shards) |*shard| {
-        shard.protocol.context.stopRxProducers();
+    // AppContext 在调用本方法前已 join App worker。停止生产并回收 lane 中
+    // 尚未消费的 SPSC envelope，所有 RX 数据都经过同一 pull-only 路径。
+    const canceled = self.lanes.cancelPendingRxSpscReservations();
+    if (canceled != 0) {
+        std.log.warn("App Runtime canceled RX SPSC reservations during teardown app_id={} count={}", .{ self.app_id, canceled });
     }
-    if (self.lanes.rxSpscEnabled()) {
-        const canceled = self.lanes.cancelPendingRxSpscReservations();
-        if (canceled != 0) {
-            std.log.warn("App Runtime canceled RX SPSC reservations during teardown app_id={} count={}", .{ self.app_id, canceled });
-        }
-        while (self.popReservedRxForShard(0, &self.rx_spsc_cursors[0])) |admitted| {
-            if (!self.rollbackTypedRx(admitted.source, admitted.envelope)) {
+    for (self.app_shards) |*shard| {
+        while (self.popReservedRxForShard(shard.shard_index, &self.rx_spsc_cursors[shard.shard_index])) |admitted| {
+            if (!self.rollbackTypedRx(admitted.source, &admitted.envelope)) {
                 std.log.warn("App Runtime RX SPSC teardown retained owner residual app_id={} queue={}", .{ self.app_id, admitted.envelope.source_queue_id });
             }
         }
-        const spsc = self.lanes.rxSpscAccounting();
-        if (spsc.pending != 0) {
-            std.log.err("App Runtime RX SPSC teardown barrier incomplete app_id={} pending={} reserved={} committed={} canceled={}", .{ self.app_id, spsc.pending, spsc.reserved, spsc.committed, spsc.canceled });
-        }
     }
-    // 逐 shard 排空 RX mailbox
-    for (self.app_shards) |*shard| {
-        if (shard.shard_index == 0 and shard.rx_consumer_token == runtime_context.RuntimeContext.RX_NO_CONSUMER and self.rx_consumer_token != runtime_context.RuntimeContext.RX_NO_CONSUMER) {
-            shard.rx_consumer_token = self.rx_consumer_token;
-        }
-        const consumer_id = shard.rxConsumerId();
-        const consumer_token: ?u64 = if (shard.rx_consumer_token != runtime_context.RuntimeContext.RX_NO_CONSUMER)
-            shard.rx_consumer_token
-        else
-            shard.protocol.context.claimRxConsumer(consumer_id) catch |err| blk: {
-                std.log.err("App Runtime RX mailbox teardown owner mismatch app_id={} shard={} err={}", .{ self.app_id, shard.shard_index, err });
-                break :blk null;
-            };
-        if (consumer_token) |token| {
-            shard.rx_consumer_token = token;
-            while (true) {
-                const envelope = shard.protocol.context.popRxOwned(token) catch |err| {
-                    std.log.err("App Runtime typed RX teardown pop failed app_id={} shard={} err={}", .{ self.app_id, shard.shard_index, err });
-                    break;
-                } orelse break;
-                if (self.lanes.sourceForBackendQueueAny(envelope.source_queue_id)) |source| {
-                    _ = self.rollbackTypedRx(source, envelope);
-                } else {
-                    _ = self.retainRxResidual(envelope);
-                    std.log.warn("App Runtime typed RX teardown has no source app_id={} queue={} residuals={}", .{ self.app_id, envelope.source_queue_id, self.rx_residual_count });
-                }
-            }
-            self.retryRxResiduals();
-            if (self.rx_residual_count != 0 or self.rx_residual_overflow != 0) {
-                std.log.warn("App Runtime typed RX teardown residual report app_id={} retained={} overflow={}", .{ self.app_id, self.rx_residual_count, self.rx_residual_overflow });
-            }
-            shard.protocol.context.releaseRxConsumer(token) catch |err| {
-                std.log.warn("App Runtime RX mailbox owner release failed app_id={} shard={} err={}", .{ self.app_id, shard.shard_index, err });
-            };
-            shard.rx_consumer_token = runtime_context.RuntimeContext.RX_NO_CONSUMER;
-        }
+    const spsc = self.lanes.rxSpscAccounting();
+    if (spsc.pending != 0) {
+        std.log.err("App Runtime RX SPSC teardown barrier incomplete app_id={} pending={} reserved={} committed={} canceled={}", .{ self.app_id, spsc.pending, spsc.reserved, spsc.committed, spsc.canceled });
     }
     self.teardownIo(self.runtimeHandle()) catch |err| {
         std.log.warn("AppRuntime IO teardown failed app_id={} err={}", .{ self.app_id, err });

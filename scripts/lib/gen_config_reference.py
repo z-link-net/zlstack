@@ -22,6 +22,11 @@ OUTPUT = ROOT / "docs" / "CONFIG_REFERENCE.md"
 
 FIELD_RE = re.compile(r"^    ([a-z0-9_]+): (.+?) = (.+),$")
 DOC_RE = re.compile(r"^    /// ?(.*)$")
+# src/config.zig 的显式历史名称并非字段名的大写拼接。
+ENV_NAMES = {
+    "lent_async_tx": "ZLSTACK_LENT_TX_ASYNC",
+    "shard_direct_enabled": "ZLSTACK_SHARD_DIRECT",
+}
 
 
 def parse_fields(text: str):
@@ -80,7 +85,8 @@ def render(fields) -> str:
     for name, typ, default, description in fields:
         desc = description.replace("|", "\\|")
         default = default.replace("|", "\\|")
-        env = "TOML `[dns]`" if name == "dns" else f"`ZLSTACK_{name.upper()}`"
+        env_name = ENV_NAMES.get(name, f"ZLSTACK_{name.upper()}")
+        env = "TOML `[dns]`" if name == "dns" else f"`{env_name}`"
         out.append(
             f"| `{name}` | `{typ.replace('|', chr(92) + '|')}` | `{default}` | "
             f"{env} | {desc} |"

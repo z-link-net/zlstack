@@ -156,7 +156,10 @@ pub fn findFreeLeaseSlot(self: *AppIoLane, start: usize) ?usize {
         if (remaining != 0) {
             const bit = @ctz(remaining);
             const candidate = (w << 6) | bit;
-            if (!self.leases[candidate].used) {
+            // 24B 热镜像（768KB）替代 288B LeaseSlot（9MB）的 used 探测，
+            // 避免随机 candidate 首次触碰大数组导致的缓存缺失；镜像由
+            // markLeaseBusy/markLeaseFreeSlot 唯一维护，与槽位严格同步。
+            if (self.lease_hot[candidate].used == 0) {
                 return candidate;
             }
             // 陈旧的 1 位：清除后继续扫描各位。
@@ -165,10 +168,10 @@ pub fn findFreeLeaseSlot(self: *AppIoLane, start: usize) ?usize {
         word = 0;
         w = (w + 1) % self.lease_free_bitmap.len;
     }
-    // 回退：从头执行权威线性扫描。
+    // 回退：从头执行权威线性扫描（同样先查热镜像）。
     var probes: usize = 0;
     while (probes < LeaseTableSize) : (probes += 1) {
-        if (!self.leases[idx].used) return idx;
+        if (self.lease_hot[idx].used == 0) return idx;
         idx = (idx + 1) & mask;
     }
     return null;
@@ -205,9 +208,12 @@ pub fn leaseSlot(self: *AppIoLane, buffer_id: u32) ?*LeaseSlot {
         const next2_idx = (idx + 2) & mask;
         @prefetch(&self.lease_hot[next_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
         @prefetch(&self.lease_hot[next2_idx], .{ .cache = .data, .rw = .read, .locality = 2 });
-        const slot = &self.leases[idx];
-        if (slot.used) {
-            if (slot.lease.buffer_id == buffer_id) return slot;
+        const hot = &self.lease_hot[idx];
+        if (hot.used != 0) {
+            if (hot.buffer_id == buffer_id) {
+                const slot = &self.leases[idx];
+                if (slot.used and slot.lease.buffer_id == buffer_id) return slot;
+            }
         } else if (free_idx == null) {
             free_idx = idx;
         }

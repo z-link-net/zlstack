@@ -77,6 +77,9 @@ pub const AppIoLane = struct {
     /// 最近一次发布的 binding，保留用于逻辑关闭之后或排空旧属主动作期间
     /// 的 detached 记录记账。它绝不会作为实时准入能力被返回。
     historical_binding_snapshot: ?binding.BindingSnapshot = null,
+    /// bindingCapabilityStamp() 的单字段缓存：绑定/关闭变更时刷新，
+    /// 避免 IO worker 每轮跨 3 条 cache line 读取 state/snapshot/epoch。
+    binding_stamp_cache: u64 = 0,
     state: State = .unclaimed,
     generation: u64 = 1,
     authority_cookie: u8 = 0,
@@ -99,12 +102,21 @@ pub const AppIoLane = struct {
     max_probe_depth: u32 = 0,
     pending_rx: [RxHandoffLedger]PendingRxHandoff = undefined,
     pending_reclaims: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 预算为 1 时，由 owner 在普通命令与终态回收之间轮转。
+    rx_reclaim_next: bool = false,
     rx_owner_command_storage: [RxOwnerCommandCapacity]rx_owner_command.RxOwnerCommand = undefined,
     rx_owner_commands: owner_mailbox.OwnerMailbox(rx_owner_command.RxOwnerCommand) = undefined,
     distributor: ?spmc.SpmcDistributor(descriptor.PacketDescriptor) = null,
     detached_tx_slots: [DetachedTxCapacity]DetachedTxSlot = undefined,
     detached_tx_lock: Mutex = .{},
     detached_tx_sequence: u64 = 1,
+    /// 属主 RuntimeContext 的 ExecHot.rx_owner_pending 槽位指针
+    /// （worker 绑定 queue_runtime 时设置）。生产者 enqueueRxOwnerCommand(s)
+    /// 成功后置位，使属主无需每轮读取 rx_owner_commands 邮箱头尾。
+    owner_rx_owner_hot: ?*std.atomic.Value(bool) = null,
+    /// 属主 RuntimeContext 的 ExecHot.binding_stamp_mirror 槽位指针；
+    /// refreshBindingCapabilityStamp 时同步写入，供 enterExecutionLoop 热行读取。
+    owner_binding_stamp_hot: ?*std.atomic.Value(u64) = null,
     /// 由 runtime 父级持有的 detached 注册表。lane 借用这个稳定指针；
     /// 它从不拥有或销毁该注册表。
     detached_tx_registry: ?*detached_tx_ledger.DetachedTxLedger = null,
@@ -127,6 +139,8 @@ pub const AppIoLane = struct {
         /// 在 pending handoff 完成或回收后保留开放寻址探测链。
         /// 过期 envelope 不得仅因较早条目被删除而扫描整个账本。
         tombstone: bool = false,
+        // 账本按值存储权威 envelope（槽生命周期由 owner drain 管理），
+        // 绝不能改为指针（生产者栈上临时量会悬垂）。
         envelope: rx_envelope.RxEnvelope = undefined,
         /// App 拆除可请求终态回收，而不与有界属主命令邮箱竞争。
         /// 属主会消费该标记。
@@ -204,6 +218,7 @@ pub const AppIoLane = struct {
             .binding_epoch = if (unbound) 0 else 1,
             .binding_snapshot = snapshot,
             .historical_binding_snapshot = snapshot,
+            .binding_stamp_cache = if (unbound) 0 else 1,
             .state = if (unbound) .unclaimed else .running,
             .detached_tx_registry = detached_registry,
             .detached_reclaim_directory = reclaim_directory,
@@ -299,7 +314,8 @@ pub const AppIoLane = struct {
         const mutable = @constCast(self);
         mutable.detached_tx_lock.lock();
         defer mutable.detached_tx_lock.unlock();
-        for (self.detached_tx_slots) |slot| {
+        // 指针迭代避免复制整个 detached_tx_slots 大数组到栈上。
+        for (&@constCast(self).detached_tx_slots) |*slot| {
             if (slot.used and slot.buffer_id == buffer_id) return slot.handle;
         }
         return null;
@@ -342,7 +358,7 @@ pub const AppIoLane = struct {
         mutable.detached_tx_lock.lock();
         defer mutable.detached_tx_lock.unlock();
         var count: usize = 0;
-        for (self.detached_tx_slots) |slot| count += @intFromBool(slot.used);
+        for (&@constCast(self).detached_tx_slots) |*slot| count += @intFromBool(slot.used);
         return count;
     }
 
@@ -424,6 +440,7 @@ pub const AppIoLane = struct {
     pub const bindingSnapshot = __lane_binding.bindingSnapshot;
 
     pub const bindingEpoch = __lane_binding.bindingEpoch;
+    pub const bindingCapabilityStamp = __lane_binding.bindingCapabilityStamp;
 
     pub const bindingCapability = __lane_binding.bindingCapability;
 
@@ -439,14 +456,15 @@ pub const AppIoLane = struct {
         return lane_lease_manager.issueLeaseToken(self, buffer_id, generation, token);
     }
 
-    fn makeRxEnvelope(
+    fn makeRxEnvelopeInto(
         self: *const AppIoLane,
+        out: *rx_envelope.RxEnvelope,
         token: LeaseToken,
         target: typed_identity.AppRuntimeHandle,
         packet: *zlink.buffer.PacketBuf,
         metadata: rx_envelope.RxMetadata,
         source_lease: *const typed_lease.BufferLease,
-    ) rx_envelope.RxEnvelopeError!rx_envelope.RxEnvelope {
+    ) rx_envelope.RxEnvelopeError!void {
         const data = token.data;
         if (data.owner_cookie != @as(*const anyopaque, @ptrCast(self)) or
             data.queue_id != self.backend_queue_id or
@@ -454,7 +472,8 @@ pub const AppIoLane = struct {
             data.completion_token != source_lease.completion_token) return error.InvalidLease;
         _ = source_lease.completion_token orelse return error.InvalidLease;
         self.validateCompletionToken(data.completion_token, data.buffer_id, data.generation) catch return error.InvalidLease;
-        var result = try rx_envelope.RxEnvelope.fromAppRuntime(
+        try rx_envelope.RxEnvelope.fromAppRuntimeInto(
+            out,
             self.authority(),
             data.owner_cookie,
             data.queue_id,
@@ -465,11 +484,10 @@ pub const AppIoLane = struct {
             source_lease,
         );
         if (self.binding_snapshot) |snapshot| {
-            result.attachBinding(snapshot) catch return error.InvalidLease;
+            out.attachBinding(snapshot) catch return error.InvalidLease;
         } else {
             return error.InvalidLease;
         }
-        return result;
     }
 
     pub fn ownerId(self: *const AppIoLane) u64 {
@@ -563,6 +581,17 @@ pub const AppIoLane = struct {
         }
         self.rx_owner_commands.revokeBindingCapability();
         self.state = .closed;
+        self.refreshBindingCapabilityStamp();
+    }
+
+    /// 重新计算 binding_stamp_cache；任何修改 state/binding_snapshot/binding_epoch
+    /// 的路径都必须调用（目前仅 init/bind/close）。
+    pub inline fn refreshBindingCapabilityStamp(self: *AppIoLane) void {
+        self.binding_stamp_cache = if (self.state == .running and self.binding_snapshot != null)
+            self.binding_epoch
+        else
+            0;
+        if (self.owner_binding_stamp_hot) |slot| slot.store(self.binding_stamp_cache, .release);
     }
 
     /// 仅为适配器级描述符检查保留的后端身份。
@@ -691,6 +720,7 @@ pub const AppIoLane = struct {
         const old_queue = packet.lease_queue;
         const old_generation = packet.lease_generation;
         const old_lease_id = packet.lease_id;
+        var existing_slot = false;
         const slot = blk: {
             // 新的物理 RX 缓冲在本 lane 中没有活跃逻辑租约；
             // 直接走位图后备的空闲槽路径。只有携带本 lane 当前队列身份的包
@@ -702,12 +732,19 @@ pub const AppIoLane = struct {
             if (packet.lease_queue == self.backend_queue_id and
                 packet.lease_generation != 0 and packet.lease_id != 0)
             {
-                if (self.leaseSlotById(packet_id)) |existing| break :blk existing;
+                if (self.leaseSlotById(packet_id)) |existing| {
+                    existing_slot = true;
+                    break :blk existing;
+                }
             }
             const free = self.findFreeLeaseSlot(leaseHash(packet_id)) orelse return error.LeaseTableFull;
             break :blk &self.leases[free];
         };
-        if (slot.used) {
+        // leaseSlotById 仅返回 used 槽；findFreeLeaseSlot 仅返回 lease_hot.used==0
+        // 的槽（镜像由 markLeaseBusy/markLeaseFreeSlot 严格同步）。用路径标志
+        // 代替读取 288B LeaseSlot 上独立的 slot.used 缓存行，避免新准入随机
+        // 触碰该行造成额外 cache miss。
+        if (existing_slot) {
             slot.lease.release(slot.lease.lease_id) catch {
                 swallowed.note(.runtime_best_effort);
             };
@@ -805,7 +842,7 @@ pub const AppIoLane = struct {
         return lane_rx_handoff.freePendingRxSlot(self);
     }
 
-    fn pendingRxSlot(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) ?*PendingRxHandoff {
+    fn pendingRxSlot(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelope) ?*PendingRxHandoff {
         return lane_rx_handoff.pendingRxSlot(self, envelope);
     }
 
@@ -818,7 +855,7 @@ pub const AppIoLane = struct {
     /// completion token 来自 detach 时捕获的源账本槽。
     pub fn validateRxHandoff(
         self: *const AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         expected_target: typed_identity.AppRuntimeHandle,
     ) !void {
         return lane_rx_handoff.validateRxHandoff(self, envelope, expected_target);
@@ -831,18 +868,18 @@ pub const AppIoLane = struct {
     /// 将 detached RX envelope 标记为待属主侧终态回收。这是 App 拆除期间
     /// 有界邮箱已满时的回退路径；属主在串行化上下文中排空该标记，
     /// 在此之前源账本仍是权威。
-    pub fn requestRxReclaim(self: *AppIoLane, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn requestRxReclaim(self: *AppIoLane, envelope: *const rx_envelope.RxEnvelope) !void {
         return lane_rx_handoff.requestRxReclaim(self, envelope);
     }
 
     /// 在后端适配器上终态回收一个 pending typed RX envelope。
     /// 与 abort-and-requeue 不同，此路径绝不把描述符发布到正在拆除的
     /// ingress lane 中。
-    pub fn reclaimRxHandoff(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn reclaimRxHandoff(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
         return lane_rx_handoff.reclaimRxHandoff(self, owner_id, envelope);
     }
 
-    /// 在普通命令之后排空属主侧终态回收请求。仅当源租约与 PacketBuf 二者都
+    /// 排空属主侧终态回收请求。仅当源租约与 PacketBuf 二者都
     /// 已终态回收后才消费请求，因此瞬时属主错误仍可重试。
     fn drainRxReclaimRequests(self: *AppIoLane, owner_id: u64, budget: *usize) !usize {
         return lane_rx_handoff.drainRxReclaimRequests(self, owner_id, budget);
@@ -854,11 +891,23 @@ pub const AppIoLane = struct {
         return lane_rx_handoff.enqueueRxOwnerCommand(self, command);
     }
 
+    pub fn enqueueRxOwnerCommands(self: *AppIoLane, commands: []const rx_owner_command.RxOwnerCommand) usize {
+        return lane_rx_handoff.enqueueRxOwnerCommands(self, commands);
+    }
+
+    pub fn bindOwnerRxOwnerHot(self: *AppIoLane, slot: *std.atomic.Value(bool)) void {
+        self.owner_rx_owner_hot = slot;
+    }
+
+    pub fn bindOwnerBindingStampHot(self: *AppIoLane, slot: *std.atomic.Value(u64)) void {
+        self.owner_binding_stamp_hot = slot;
+    }
+
     pub fn rxOwnerCommandDepth(self: *const AppIoLane) usize {
         return lane_rx_handoff.rxOwnerCommandDepth(self);
     }
 
-    fn expectedRxTarget(envelope: rx_envelope.RxEnvelope) !typed_identity.AppRuntimeHandle {
+    fn expectedRxTarget(envelope: *const rx_envelope.RxEnvelope) !typed_identity.AppRuntimeHandle {
         return lane_rx_handoff.expectedRxTarget(envelope);
     }
 
@@ -871,7 +920,7 @@ pub const AppIoLane = struct {
 
     fn validateRxOwnerEnvelope(
         self: *const AppIoLane,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         command_descriptor: ?descriptor.PacketDescriptor,
     ) !void {
         return lane_rx_handoff.validateRxOwnerEnvelope(self, envelope, command_descriptor);
@@ -884,15 +933,16 @@ pub const AppIoLane = struct {
     fn executeAbortAndRequeue(
         self: *AppIoLane,
         owner_id: u64,
-        command: anytype,
+        envelope: *const rx_envelope.RxEnvelope,
+        command_descriptor: descriptor.PacketDescriptor,
     ) rx_owner_command.Result {
-        return lane_rx_handoff.executeAbortAndRequeue(self, owner_id, command);
+        return lane_rx_handoff.executeAbortAndRequeue(self, owner_id, envelope, command_descriptor);
     }
 
     fn executeCommit(
         self: *AppIoLane,
         owner_id: u64,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         adopted: bool,
     ) rx_owner_command.Result {
         return lane_rx_handoff.executeCommit(self, owner_id, envelope, adopted);
@@ -982,14 +1032,18 @@ pub const AppIoLane = struct {
 
     /// 感知代次的 RX detach 入口。完整 AppRuntimeHandle 仍是权威；
     /// 旧版 u16/u32 投影仅作为兼容元数据由 RxEnvelope.fromAppRuntime 填充。
-    pub fn detachRxLeaseWithHandleAndMetadata(
+    /// 原地构造版 detach：把权威 envelope 直接写入源账本槽
+    /// `pending.envelope` 并返回该槽内指针，消除 424B 按值返回与再写入账本的拷贝。
+    /// 调用方只可在同一属主线程、该 pending 槽被终结/复用之前使用返回指针
+    /// （`submitTypedRxItemImpl` 的同步提交路径满足该条件）。
+    pub fn detachRxLeaseWithHandleAndMetadataInto(
         self: *AppIoLane,
         owner_id: u64,
         packet: *zlink.buffer.PacketBuf,
         target: typed_identity.AppRuntimeHandle,
         flow_hash: u64,
         timestamp_ns: u64,
-    ) !rx_envelope.RxEnvelope {
+    ) !*rx_envelope.RxEnvelope {
         try self.assertOwner(owner_id);
         const buffer_id = @as(u32, @truncate(@intFromPtr(packet)));
         const pending = self.freePendingRxSlotForBuffer(buffer_id) orelse return error.RxHandoffLedgerFull;
@@ -1009,7 +1063,9 @@ pub const AppIoLane = struct {
             slot.lease.generation,
             &slot.completion_token,
         );
-        var result = try self.makeRxEnvelope(
+        const out = &pending.envelope;
+        try self.makeRxEnvelopeInto(
+            out,
             token,
             target,
             packet,
@@ -1018,31 +1074,42 @@ pub const AppIoLane = struct {
         );
         // detachRx 会推进逻辑租约 ID。envelope 描述符必须携带
         // detach 之后的身份，而非 detach 之前的 ingress 副本。
-        result.descriptor.generation = slot.lease.generation;
-        result.descriptor.lease_id = slot.lease.lease_id;
+        out.descriptor.generation = slot.lease.generation;
+        out.descriptor.lease_id = slot.lease.lease_id;
         // 为兼容消费者保持旧版投影同步；
         // AppRuntimeIo token 与 typed 租约才是权威。
-        result.lease.completion_token = &slot.completion_token;
+        out.lease.completion_token = &slot.completion_token;
         self.validateCompletionToken(
             source_typed.completion_token orelse return error.InvalidDescriptor,
             buffer_id,
             slot.lease.generation,
         ) catch return error.InvalidDescriptor;
-        result.validateTypedBoundary(self.backend_queue_id, target, null) catch return error.InvalidDescriptor;
+        out.validateTypedBoundary(self.backend_queue_id, target, null) catch return error.InvalidDescriptor;
         pending.reclaim_lock.lock();
         pending.tombstone = false;
-        pending.envelope = result;
         pending.reclaim_requested.store(false, .release);
         pending.source_owner_cookie = @as(*const anyopaque, @ptrCast(self));
         pending.completion_token = &slot.completion_token;
         pending.used = true;
         pending.reclaim_lock.unlock();
-        return result;
+        return out;
+    }
+
+    pub fn detachRxLeaseWithHandleAndMetadata(
+        self: *AppIoLane,
+        owner_id: u64,
+        packet: *zlink.buffer.PacketBuf,
+        target: typed_identity.AppRuntimeHandle,
+        flow_hash: u64,
+        timestamp_ns: u64,
+    ) !rx_envelope.RxEnvelope {
+        const out = try self.detachRxLeaseWithHandleAndMetadataInto(owner_id, packet, target, flow_hash, timestamp_ns);
+        return out.*;
     }
 
     /// 面向 pre-ledger envelope 的兼容适配器。typed RX envelope
     /// 必须显式使用带源 runtime 的 `adoptRxLeaseOnQueue`。
-    pub fn adoptRxLease(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !descriptor.PacketDescriptor {
+    pub fn adoptRxLease(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !descriptor.PacketDescriptor {
         if (envelope.typed_lease != null) return error.InvalidDescriptor;
         return self.adoptLegacyRxLease(owner_id, envelope, @as(u32, envelope.target_runtime_id));
     }
@@ -1050,7 +1117,7 @@ pub const AppIoLane = struct {
     fn adoptLegacyRxLease(
         self: *AppIoLane,
         owner_id: u64,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         target_queue_id: u32,
     ) !descriptor.PacketDescriptor {
         try self.assertOwner(owner_id);
@@ -1079,7 +1146,7 @@ pub const AppIoLane = struct {
         self: *AppIoLane,
         source: *const AppIoLane,
         owner_id: u64,
-        envelope: rx_envelope.RxEnvelope,
+        envelope: *const rx_envelope.RxEnvelope,
         target_queue_id: u32,
         expected_target: typed_identity.AppRuntimeHandle,
     ) !descriptor.PacketDescriptor {
@@ -1104,7 +1171,7 @@ pub const AppIoLane = struct {
 
     /// 在包进入 Engine 前回滚目标侧 RX 接纳。
     /// 提交之前，源 handoff 账本仍是权威。
-    pub fn abortAdoptedRx(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn abortAdoptedRx(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.assertOwner(owner_id);
         const slot = self.leaseSlotById(envelope.lease.buffer_id) orelse return error.UnknownBuffer;
         if (slot.lease.owner != .protocol or slot.lease.owner_queue != self.backend_queue_id)
@@ -1116,7 +1183,7 @@ pub const AppIoLane = struct {
     /// 完成一次已拷贝进 App 自有缓冲的 RX handoff。
     /// 与 commitRxHandoff 不同，此路径不把 detached 租约转移到另一 AppIoLane，
     /// 因此必须在物理 PacketBuf 被回收之前终止源逻辑租约。
-    pub fn completeRxCopy(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn completeRxCopy(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.assertOwner(owner_id);
         const pending = self.pendingRxSlot(envelope) orelse return error.StaleLease;
         const slot = self.leaseSlotById(envelope.lease.buffer_id) orelse return error.StaleLease;
@@ -1126,7 +1193,7 @@ pub const AppIoLane = struct {
         self.markLeaseFreeSlot(slot);
         self.clearPendingRxSlot(pending);
     }
-    pub fn commitRxHandoff(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn commitRxHandoff(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.assertOwner(owner_id);
         const pending = self.pendingRxSlot(envelope) orelse return error.StaleLease;
         const slot = self.leaseSlotById(envelope.lease.buffer_id) orelse return error.StaleLease;
@@ -1137,7 +1204,7 @@ pub const AppIoLane = struct {
         self.clearPendingRxSlot(pending);
     }
 
-    pub fn abortRxHandoff(self: *AppIoLane, owner_id: u64, envelope: rx_envelope.RxEnvelope) !void {
+    pub fn abortRxHandoff(self: *AppIoLane, owner_id: u64, envelope: *const rx_envelope.RxEnvelope) !void {
         try self.assertOwner(owner_id);
         const pending = self.pendingRxSlot(envelope) orelse return error.StaleLease;
         pending.reclaim_lock.lock();

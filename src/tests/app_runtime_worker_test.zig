@@ -1,5 +1,6 @@
 //! app_runtime_worker 内联测试外迁（批次 1）
 const std = @import("std");
+const config_mod = @import("../config.zig");
 const zlink = @import("zlink");
 const zabi = @import("zlstack_abi");
 const sched = @import("../runtime/worker/worker_sched.zig");
@@ -36,7 +37,7 @@ test "app_runtime_worker: worker init failure releases every initialized allocat
             continue;
         };
 
-        shard.initWithContext(allocator, 0, 0, &context) catch |err| {
+        shard.initWithContext(allocator, 0, 0, &context, &config_mod.global) catch |err| {
             allocator.destroy(shard);
             context.deinit();
             try std.testing.expectEqual(error.OutOfMemory, err);
@@ -80,7 +81,7 @@ test "app_runtime_worker: AppRuntime ingress parser rejects wrapped packet bound
 
 test "app_runtime_worker: listener flow normalization maps detached recv_ready onto latest accepted conn" {
     const shard = try std.testing.allocator.create(AppRuntimeWorker);
-    _ = shard.init(std.testing.allocator, 0, 0) catch |err| {
+    _ = shard.init(std.testing.allocator, 0, 0, &config_mod.global) catch |err| {
         std.testing.allocator.destroy(shard);
         return err;
     };
@@ -118,7 +119,7 @@ test "app_runtime_worker: listener flow normalization maps detached recv_ready o
 
 test "app_runtime_worker: worker preserves reset and err completion types" {
     const shard = try std.testing.allocator.create(AppRuntimeWorker);
-    _ = shard.init(std.testing.allocator, 0, 0) catch |err| {
+    _ = shard.init(std.testing.allocator, 0, 0, &config_mod.global) catch |err| {
         std.testing.allocator.destroy(shard);
         return err;
     };
@@ -188,7 +189,7 @@ test "app_runtime_worker: deferPendingFree parks overflow when the owner queue i
     // 数据路径。deferPendingFree 必须改为把缓冲停放于
     // 属主本地溢出环，并让下一次带预算的排空将其折回。
     const shard = try std.testing.allocator.create(AppRuntimeWorker);
-    _ = shard.init(std.testing.allocator, 0, 0) catch |err| {
+    _ = shard.init(std.testing.allocator, 0, 0, &config_mod.global) catch |err| {
         std.testing.allocator.destroy(shard);
         return err;
     };

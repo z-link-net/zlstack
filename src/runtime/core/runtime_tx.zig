@@ -126,11 +126,14 @@ pub fn appTxAccounting(self: *StackRuntime) AppTxAccounting {
     for (self.shards) |*shard| {
         result.typed_enqueued += shard.app_tx_descriptor_mailbox.enqueued.load(.monotonic);
         result.typed_dequeued += shard.app_tx_descriptor_mailbox.dequeued.load(.monotonic);
-        result.typed_pending += shard.app_tx_descriptor_mailbox.depth();
+        result.typed_pending += shard.app_tx_descriptor_mailbox.depth() + shard.app_tx_fair_scheduler.len();
         result.typed_mailbox_drops += shard.app_tx_descriptor_mailbox.dropped_full.load(.monotonic);
         result.typed_validation_drops += shard.app_tx_descriptor_drops.load(.monotonic);
         result.typed_drained += shard.app_tx_descriptor_drained.load(.monotonic);
         result.typed_bytes += shard.app_tx_descriptor_bytes.load(.monotonic);
+        result.typed_fair_served_descriptors += shard.app_tx_fair_scheduler.served_descriptors.load(.monotonic);
+        result.typed_fair_served_bytes += shard.app_tx_fair_scheduler.served_bytes.load(.monotonic);
+        result.typed_fair_budget_yields += shard.app_tx_fair_scheduler.budget_yields.load(.monotonic);
     }
     return result;
 }
@@ -152,7 +155,7 @@ pub fn enqueueAppTxDescriptor(
         _ = self.app_tx_stale_drops.fetchAdd(1, .monotonic);
         return error.StaleAppRuntime;
     }
-    return enqueueAppTxDescriptorInner(self, handle, packet);
+    _ = try enqueueAppTxDescriptorInner(self, handle, packet, true);
 }
 
 /// Owner 侧类型化 TX 快速路径（从 StackRuntime 方法迁出）
@@ -167,7 +170,21 @@ pub fn enqueueAppTxDescriptorForOwner(
         _ = self.app_tx_stale_drops.fetchAdd(1, .monotonic);
         return error.StaleAppRuntime;
     }
-    return enqueueAppTxDescriptorInner(self, handle, packet);
+    _ = try enqueueAppTxDescriptorInner(self, handle, packet, true);
+}
+
+/// Owner 侧无唤醒版本：返回目标物理 shard index，由调用方批量 flushTxWakes。
+pub fn enqueueAppTxDescriptorForOwnerNoWake(
+    self: *StackRuntime,
+    context: *app_context_mod.AppContext,
+    handle: object_identity.AppRuntimeHandle,
+    packet: *const zlink.buffer.PacketBuf,
+) !u16 {
+    if (!context.is_running.load(.acquire) or !context.stack_runtime.runtimeHandle().same(handle)) {
+        _ = self.app_tx_stale_drops.fetchAdd(1, .monotonic);
+        return error.StaleAppRuntime;
+    }
+    return @intCast(try enqueueAppTxDescriptorInner(self, handle, packet, false));
 }
 
 /// 内部：按 flow hash 选择目标 Shard 并推入 TypedTxDescriptor Mailbox
@@ -175,7 +192,8 @@ fn enqueueAppTxDescriptorInner(
     self: *StackRuntime,
     handle: object_identity.AppRuntimeHandle,
     packet: *const zlink.buffer.PacketBuf,
-) !void {
+    do_wake: bool,
+) !usize {
     const queue_count: usize = if (self.topology) |topology|
         @min(@as(usize, @intCast(topology.queue_count)), self.shards.len)
     else
@@ -199,5 +217,8 @@ fn enqueueAppTxDescriptorInner(
     if (!target.app_tx_descriptor_mailbox.push(item)) {
         return error.AppTxDescriptorMailboxFull;
     }
-    @import("../../ipc/uds/state.zig").wakeShard(@intCast(target_shard_idx));
+    if (do_wake) {
+        @import("../../ipc/uds/state.zig").wakeShard(@intCast(target_shard_idx));
+    }
+    return target_shard_idx;
 }

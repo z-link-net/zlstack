@@ -7,6 +7,7 @@ const pipeline = @import("../../observability/pipeline_counters.zig");
 const object_identity = @import("../../runtime/core/object_identity.zig");
 const route_mod = @import("delivery_route.zig");
 const swallowed = @import("../../common/swallowed.zig");
+const util = @import("../../common/util.zig");
 
 pub const DeliveryKind = enum {
     connected,
@@ -147,6 +148,8 @@ pub const App = struct {
     /// 替代旧的"所有 app 都由 shard 0 独占 drain"架构单点；
     /// 多 app 时 TX drain 负载按 shard 分布，单 app 时保持 shard 0 语义。
     drain_shard: u16 = 0,
+    /// 注册时协商的 App worker 数（用于 per-worker sleeping 位图映射）。
+    worker_count: u32 = 1,
     /// 交接协议使用的旧式客户端提供 PID。
     pid: i32,
     /// 注册时内核报告的 PID。这标识 socket 对端，
@@ -163,29 +166,36 @@ pub const App = struct {
     /// App 级共享通知通道（替代逐连接 eventfd）。
     rx_efd: i32 = -1,
     tx_efd: i32 = -1,
+    /// Stage3-①: per-worker RX 唤醒 eventfd（daemon 创建，register_app 响应
+    /// SCM_RIGHTS 下发）。RX 数据面唤醒按 (shard%shard_count)%worker_count
+    /// 直达归属 worker，消除共享 rx_efd 在 app 全部 worker epoll 上的惊群。
+    /// count==0 = 未协商，全部回退 rx_efd。
+    worker_rx_efds: [zabi.ipc.MAX_WORKER_RX_EFDS]i32 = [_]i32{-1} ** zabi.ipc.MAX_WORKER_RX_EFDS,
+    worker_rx_efd_count: u32 = 0,
     has_shm_pool: bool = false,
+    /// 注册协商：客户端请求 ABI>=3 且 daemon 支持 peer passthrough v2。
+    peer_passthrough_v2: bool = false,
     shm_pool: shm_pool.ShmPool,
     conns: std.ArrayList(u64),
     conn_indices: std.AutoHashMapUnmanaged(u64, usize) = .{},
     runtime_conn_rx_eventfds: std.AutoHashMap(u64, i32),
     runtime_conn_tx_eventfds: std.AutoHashMap(u64, i32),
     runtime_conns_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// 非共享（私有 per-conn rx_efd）连接数；为 0 且 app.rx_efd 有效时
+    /// runtimeRxEventFd 可无锁直接返回 app.rx_efd。
+    private_rx_conns_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     /// per-app 锁保护 conns 并发访问（P1-PERF 2026-08-03）。
     /// accept_conn 和 close_conn handler 不再需要 global_apps_lock 来修改 conns，
     /// 消除 accept/close 之间的锁竞争。
     conns_lock: Mutex = .{},
     write_mutex: Mutex = .{},
+    /// 旧 TX 环与异步完成由 IO drain 和 UDS force drain 互斥消费。
+    tx_drain_lock: std.atomic.Mutex = .unlocked,
     listener_mutex: Mutex = .{},
     /// 串行化 App UMEM 借出栈的一次性初始化。
     lend_geometry_mutex: Mutex = .{},
     lend_geometry_published: bool = false,
     rx_drain_mutex: Mutex = .{},
-    /// 可选、惰性的附属物。在 App 生产者屏障排空之前受保护。
-    udp_ownership_mutex: Mutex = .{},
-    udp_ownership_mapping: ?zabi.udp_ownership.Mapping = null,
-    /// PREPARE 只共享惰性映射。未来的显式激活
-    /// 必须在两端越过屏障后发布该标志。
-    udp_ownership_active: std.atomic.Value(bool) = .init(false),
     listeners: std.AutoHashMap(u64, ListenerNotifyState),
     listener_retry_cursor: usize = 0,
     delivery_queue: mpsc.MpscQueue(DeliveryItem),
@@ -196,6 +206,10 @@ pub const App = struct {
     delivery_retry_count: usize = 0,
     delivery_wake_pending: ?DeliveryItem = null,
     delivery_ack_pending: ?DeliveryItem = null,
+    /// 由 App 所在的 UDS worker 持有，连接代际在执行 close 时重新校验。
+    deferred_uds_closes: [4 * zabi.ipc.CLOSE_BATCH_MAX]u64 = undefined,
+    deferred_uds_close_count: usize = 0,
+    deferred_uds_read_paused: bool = false,
     /// daemon 拥有的 FIFO，用于离开共享 TX ring 后
     /// 遭遇瞬时背压的 AppRuntime TX 描述符。
     ///
@@ -213,6 +227,8 @@ pub const App = struct {
     tx_retry_head: usize = 0,
     tx_retry_tail: usize = 0,
     tx_retry_count: usize = 0,
+    /// FIFO 0→非空时的单调时间戳；0 表示当前无重试在途（P0 最老在途年龄观测）。
+    tx_retry_first_ns: std.atomic.Value(u64) = .init(0),
     udp_arp_retry: [UDP_ARP_RETRY_CAPACITY]?UdpArpRetry = [_]?UdpArpRetry{null} ** UDP_ARP_RETRY_CAPACITY,
     udp_arp_retry_lock: Mutex = .{},
     /// retry FIFO 耗尽导致 daemon panic 的计数（P0-FIX 2026-08-31）。
@@ -231,6 +247,13 @@ pub const App = struct {
     producer_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pool_closed: bool = false,
+    /// D1.5 Shard-Direct 独立 region（shard_direct_attach 分配；-1/null 表示未 attach）。
+    shard_direct_fd: i32 = -1,
+    shard_direct_mapping: ?[]align(4096) u8 = null,
+    shard_direct_layout: ?zabi.shard_direct_shm.Layout = null,
+    /// 已由注册事务发布到全局 shard-direct 路由表。
+    shard_direct_route_registered: bool = false,
+    shard_direct_route_epoch: u64 = 0,
 
     pub fn appGeneration(self: *const App) u16 {
         if (self.app_runtime_handle) |h| return @truncate(h.generation);
@@ -300,7 +323,10 @@ pub const App = struct {
     pub fn addRuntimeConn(self: *App, conn_id: u64, rx_efd: i32, tx_efd: i32) void {
         self.conns_lock.lock();
         defer self.conns_lock.unlock();
+        const private_rx = self.rx_efd < 0 or rx_efd != self.rx_efd;
+        if (private_rx) _ = self.private_rx_conns_count.fetchAdd(1, .release);
         self.runtime_conn_rx_eventfds.put(conn_id, rx_efd) catch {
+            if (private_rx) _ = self.private_rx_conns_count.fetchSub(1, .release);
             swallowed.note(.ipc_best_effort);
         };
         self.runtime_conn_tx_eventfds.put(conn_id, tx_efd) catch {
@@ -315,6 +341,11 @@ pub const App = struct {
         defer self.conns_lock.unlock();
         const rx = self.runtime_conn_rx_eventfds.fetchRemove(conn_id);
         const tx = self.runtime_conn_tx_eventfds.fetchRemove(conn_id);
+        if (rx) |entry| {
+            if (self.rx_efd < 0 or entry.value != self.rx_efd) {
+                _ = self.private_rx_conns_count.fetchSub(1, .release);
+            }
+        }
         if (rx != null or tx != null) {
             _ = self.runtime_conns_count.fetchSub(1, .release);
         }
@@ -325,8 +356,27 @@ pub const App = struct {
         };
     }
 
+    /// Stage3-①: sub-ring → app worker 的唤醒归属映射（纯函数，供
+    /// rxEfdForShard 与 appIsAwakeForShard 共用，保证两侧公式永不漂移）。
+    pub inline fn workerRxTargetIndex(shard_count: usize, worker_count: usize, shard_idx: usize) usize {
+        return @mod(@mod(shard_idx, shard_count), worker_count);
+    }
+
+    /// Stage3-①: 目标 app worker 的 RX 唤醒 fd；未协商/越界时回退共享 rx_efd。
+    pub fn rxEfdForShard(self: *App, shard_idx: usize) i32 {
+        const n: usize = @intCast(self.worker_rx_efd_count);
+        if (n == 0 or !self.has_shm_pool) return self.rx_efd;
+        const shard_count: usize = self.shm_pool.header.shard_count;
+        if (shard_count == 0 or n > self.worker_rx_efds.len) return self.rx_efd;
+        const efd = self.worker_rx_efds[workerRxTargetIndex(shard_count, n, shard_idx)];
+        return if (efd >= 0) efd else self.rx_efd;
+    }
+
     pub fn runtimeRxEventFd(self: *App, conn_id: u64) ?i32 {
         if (self.runtime_conns_count.load(.acquire) == 0) return null;
+        // 共享 eventfd 是生产默认路径：所有连接都使用 app.rx_efd 时无需
+        // 每次唤醒查询都抢 conns_lock + hashmap 查找。
+        if (self.rx_efd >= 0 and self.private_rx_conns_count.load(.acquire) == 0) return self.rx_efd;
         self.conns_lock.lock();
         defer self.conns_lock.unlock();
         return self.runtime_conn_rx_eventfds.get(conn_id);
@@ -483,6 +533,7 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (self.tx_retry_count == TX_RETRY_CAPACITY) return false;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         self.tx_retry[self.tx_retry_tail] = desc;
         self.tx_retry_tail = (self.tx_retry_tail + 1) % TX_RETRY_CAPACITY;
         self.tx_retry_count += 1;
@@ -495,6 +546,8 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (descs.len > TX_RETRY_CAPACITY - self.tx_retry_count) return false;
+        if (descs.len == 0) return true;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         for (descs) |desc| {
             self.tx_retry[self.tx_retry_tail] = desc;
             self.tx_retry_tail = (self.tx_retry_tail + 1) % TX_RETRY_CAPACITY;
@@ -509,6 +562,8 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         if (descs.len > TX_RETRY_CAPACITY - self.tx_retry_count) return false;
+        if (descs.len == 0) return true;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(util.monotonicNowNs(), .release);
         var i = descs.len;
         while (i > 0) {
             i -= 1;
@@ -526,6 +581,7 @@ pub const App = struct {
         out.* = self.tx_retry[self.tx_retry_head];
         self.tx_retry_head = (self.tx_retry_head + 1) % TX_RETRY_CAPACITY;
         self.tx_retry_count -= 1;
+        if (self.tx_retry_count == 0) self.tx_retry_first_ns.store(0, .release);
         return true;
     }
 
@@ -533,6 +589,12 @@ pub const App = struct {
         self.tx_retry_lock.lock();
         defer self.tx_retry_lock.unlock();
         return self.tx_retry_count;
+    }
+
+    pub fn txRetryOldestAgeNs(self: *App, now_ns: u64) u64 {
+        const first_ns = self.tx_retry_first_ns.load(.acquire);
+        if (first_ns == 0 or now_ns <= first_ns) return 0;
+        return now_ns - first_ns;
     }
 
     pub fn enqueueUdpArpRetry(self: *App, item: UdpArpRetry) bool {
@@ -651,42 +713,6 @@ pub const App = struct {
         return released;
     }
 
-    pub const PreparedUdpOwnership = struct {
-        fd: i32,
-        count: u32,
-        bytes: u64,
-        incarnation: [16]u8,
-    };
-
-    /// 调用方保留生产者引用，直到响应发送。
-    pub fn prepareUdpOwnership(self: *App) !PreparedUdpOwnership {
-        self.udp_ownership_mutex.lock();
-        defer self.udp_ownership_mutex.unlock();
-        if (self.pool_closed) return error.AppStopping;
-        if (self.udp_ownership_mapping == null) {
-            self.udp_ownership_mapping = try zabi.udp_ownership.Mapping.create(self.shm_pool.header.buffer_count);
-        }
-        const mapping = &self.udp_ownership_mapping.?;
-        return .{
-            .fd = mapping.fd,
-            .count = mapping.table.header.entry_count,
-            .bytes = mapping.memory.len,
-            .incarnation = mapping.table.header.pool_incarnation,
-        };
-    }
-
-    pub fn activateUdpOwnership(self: *App, incarnation: [16]u8) !void {
-        self.udp_ownership_mutex.lock();
-        defer self.udp_ownership_mutex.unlock();
-        if (self.pool_closed) return error.AppStopping;
-        const mapping = self.udp_ownership_mapping orelse return error.InvalidState;
-        if (!std.mem.eql(u8, &mapping.table.header.pool_incarnation, &incarnation)) {
-            return error.InvalidIncarnation;
-        }
-        if (self.udp_ownership_active.load(.acquire)) return;
-        self.udp_ownership_active.store(true, .release);
-    }
-
     /// 生产者停止后，在取消映射前归还排队的 UDP ARP buffer。
     pub fn closePool(self: *App) u32 {
         if (self.pool_closed) return 0;
@@ -698,10 +724,6 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
-        if (self.udp_ownership_mapping) |*mapping| {
-            mapping.deinit();
-            self.udp_ownership_mapping = null;
-        }
         const app_stack_manager = @import("../../runtime/app/app_context.zig").getAppStackManager();
         if (self.app_context_detached) {
             if (self.app_context) |ctx| ctx.deinit();
@@ -710,6 +732,15 @@ pub const App = struct {
         }
         _ = self.drainTxRetryBuffers();
         _ = self.closePool();
+        if (self.shard_direct_mapping) |mapping| {
+            std.posix.munmap(mapping);
+            self.shard_direct_mapping = null;
+        }
+        if (self.shard_direct_fd >= 0) {
+            _ = std.os.linux.close(self.shard_direct_fd);
+            self.shard_direct_fd = -1;
+        }
+        self.shard_direct_layout = null;
         self.delivery_queue.deinit(std.heap.c_allocator);
         self.conns.deinit(std.heap.c_allocator);
         self.conn_indices.deinit(std.heap.c_allocator);
@@ -718,12 +749,28 @@ pub const App = struct {
         self.listeners.deinit();
         if (self.rx_efd >= 0) _ = std.os.linux.close(self.rx_efd);
         if (self.tx_efd >= 0) _ = std.os.linux.close(self.tx_efd);
+        for (0..@min(@as(usize, @intCast(self.worker_rx_efd_count)), self.worker_rx_efds.len)) |i| {
+            if (self.worker_rx_efds[i] >= 0) _ = std.os.linux.close(self.worker_rx_efds[i]);
+            self.worker_rx_efds[i] = -1;
+        }
+        self.worker_rx_efd_count = 0;
         if (self.pidfd >= 0) {
             _ = std.os.linux.close(self.pidfd);
             self.pidfd = -1;
         }
     }
 };
+
+test "app: workerRxTargetIndex matches sub-ring ownership contract" {
+    const testing = @import("std").testing;
+    // 1:1（worker==shard）：6%4=2 → 2%4=2
+    try testing.expectEqual(@as(usize, 2), App.workerRxTargetIndex(4, 4, 6));
+    // worker < shard 折叠：3%4=3 → 3%2=1
+    try testing.expectEqual(@as(usize, 1), App.workerRxTargetIndex(4, 2, 3));
+    // shard 回绕：4%4=0 → 0%3=0；5%4=1 → 1%3=1
+    try testing.expectEqual(@as(usize, 0), App.workerRxTargetIndex(4, 3, 4));
+    try testing.expectEqual(@as(usize, 1), App.workerRxTargetIndex(4, 3, 5));
+}
 
 test "app: computeDrainShard maps apps round-robin across shards" {
     // AppRuntime drain 从非零 shard 开始，避免第一个 App 永久占用
@@ -766,6 +813,7 @@ test "app: App TX retry FIFO preserves descriptor order" {
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
 
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 11, .buf_index = 1, .offset = 0, .len = 4, .flags = 0 }));
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 22, .buf_index = 2, .offset = 3, .len = 5, .flags = 0 }));
@@ -836,6 +884,7 @@ test "app: retry reclaim keeps lent chunks out of the SHM buffer freelist" {
     app.tx_retry_head = 0;
     app.tx_retry_tail = 0;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     app.tx_retry_lent_unreclaimed = .init(0);
     const lent_alias = app.shm_pool.allocBuffer().?;
     const ordinary = app.shm_pool.allocBuffer().?;
@@ -855,6 +904,7 @@ test "app: App TX retry FIFO appends a mixed popped suffix after older retries" 
     app.tx_retry_head = TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     try std.testing.expect(app.enqueueTxRetry(.{ .conn_id = 90, .buf_index = 90, .offset = 0, .len = 1, .flags = 0 }));
 
     var suffix: [48]zabi.ipc.ShmDescriptor = undefined; // 大于一个 TX 批次
@@ -890,6 +940,7 @@ test "app: App TX retry FIFO restores a failed batch before its unconsumed suffi
     app.tx_retry_head = TX_RETRY_CAPACITY - 2;
     app.tx_retry_tail = TX_RETRY_CAPACITY - 2;
     app.tx_retry_count = 0;
+    app.tx_retry_first_ns = .init(0);
     const initially_queued = [_]zabi.ipc.ShmDescriptor{
         .{ .conn_id = 11, .buf_index = 11, .offset = 0, .len = 1, .flags = 0 },
         .{ .conn_id = 22, .buf_index = 22, .offset = 0, .len = 1, .flags = 0 },
@@ -919,40 +970,4 @@ test "app: App TX retry FIFO restores a failed batch before its unconsumed suffi
         try std.testing.expectEqual(expected.flags, dequeued.flags);
     }
     try std.testing.expect(!app.dequeueTxRetry(&dequeued));
-}
-
-test "app: UDP ownership prepare is idempotent and failure leaves no mapping" {
-    const header = try std.testing.allocator.create(shm_pool.ShmPoolHeader);
-    defer std.testing.allocator.destroy(header);
-    header.* = std.mem.zeroes(shm_pool.ShmPoolHeader);
-    var app: App = undefined;
-    app.udp_ownership_mutex = .{};
-    app.udp_ownership_mapping = null;
-    app.udp_ownership_active = .init(false);
-    app.pool_closed = false;
-    app.shm_pool = undefined;
-    app.shm_pool.header = header;
-    header.buffer_count = 1;
-    try std.testing.expectError(error.InvalidEntryCount, app.prepareUdpOwnership());
-    try std.testing.expect(app.udp_ownership_mapping == null);
-    header.buffer_count = 8;
-    const first = try app.prepareUdpOwnership();
-    defer if (app.udp_ownership_mapping) |*mapping| mapping.deinit();
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-    const second = try app.prepareUdpOwnership();
-    try std.testing.expectEqual(first.fd, second.fd);
-    try std.testing.expectEqual(first.bytes, second.bytes);
-    try std.testing.expectEqualSlices(u8, &first.incarnation, &second.incarnation);
-    try std.testing.expectEqual(@as(u32, 8), second.count);
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-
-    const bogus: [16]u8 = [_]u8{0xFF} ** 16;
-    try std.testing.expectError(error.InvalidIncarnation, app.activateUdpOwnership(bogus));
-    try std.testing.expect(!app.udp_ownership_active.load(.acquire));
-
-    try app.activateUdpOwnership(first.incarnation);
-    try std.testing.expect(app.udp_ownership_active.load(.acquire));
-    // 重复 activate 成功（幂等）
-    try app.activateUdpOwnership(first.incarnation);
-    try std.testing.expect(app.udp_ownership_active.load(.acquire));
 }

@@ -73,14 +73,19 @@ pub const TxSchedule = struct {
     pending_head: ?TxDispatchEntry = null,
 };
 
-pub var tx_dispatches = [_]TxDispatch{.{}} ** limits.MAX_SHARDS;
-pub var tx_schedules = [_]TxSchedule{.{}} ** limits.MAX_APPS;
 /// TX schedule 锁从全局单锁改为 per-app 锁（P0-PERF 2026-08-01）。
 /// 全局锁被 4 个 IO worker 的 drainTxTraffic + app 的 noteAppTxReady 共享，
 /// 单一 cache line 在 4-5 个 CPU 间弹跳（perf 实证 forwardShmTraffic 内
 /// Mutex.tryLock 占其 self 的 48%）。合法 app_id 为 1..MAX_APPS；
 /// 每个锁只保护同索引的槽位，ID 复用前必须清除旧槽位。
-pub var tx_schedule_locks = [_]app_mod.Mutex{.{}} ** limits.MAX_APPS;
 /// 惰性 prune 标记：由 cleanupAppByFd 设置，UDS 循环在下次迭代时执行 prune。
 /// 避免在每个客户端命令后都扫描 tx_schedules。
-pub var tx_schedule_dirty: bool = false;
+pub const TxDispatchState = struct {
+    tx_dispatches: [limits.MAX_SHARDS]TxDispatch = [_]TxDispatch{.{}} ** limits.MAX_SHARDS,
+    tx_schedules: [limits.MAX_APPS]TxSchedule = [_]TxSchedule{.{}} ** limits.MAX_APPS,
+    tx_schedule_locks: [limits.MAX_APPS]app_mod.Mutex = [_]app_mod.Mutex{.{}} ** limits.MAX_APPS,
+    tx_schedule_dirty: bool = false,
+};
+
+/// UDS TX 派发/调度表唯一实例（原 4 个模块级变量收敛为单一结构体）。
+pub var tables: TxDispatchState = .{};

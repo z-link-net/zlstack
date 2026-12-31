@@ -25,20 +25,54 @@ pub fn enqueueProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolComma
         return error.WouldBlock;
     }
     _ = self.command_lane.enqueued.fetchAdd(1, .monotonic);
-    // P0-PERF: MpscQueue 天然支持多生产者并发 push 与单消费者 popBatch。
-    // 消除全局 lockCommandGate 粗粒度自旋锁，彻底消除高并发下的锁竞争与 cacheline 颠簸。
-    const wake_edge = self.command_lane.wake_pending.cmpxchgStrong(false, true, .acq_rel, .acquire) == null;
-    if (wake_edge) {
-        if (self.command_lane.wake_fn) |wake_fn| {
-            if (self.command_lane.wake_user_data) |user_data| wake_fn(user_data);
-        }
+    notifyProtocolCommand(self);
+}
+
+fn notifyProtocolCommand(self: *AppProtocolRuntime) void {
+    // push 后消费者可能已排空该命令；独立 pending 位会被迟到生产者重新置位，
+    // 从而抑制下一次真正需要的通知。每次发布都进入 worker 的 sleeping 握手。
+    if (self.command_lane.wake_fn) |wake_fn| {
+        if (self.command_lane.wake_user_data) |user_data| wake_fn(user_data);
     }
 }
+
+test "protocol_command_lane: late notification after drain cannot suppress the next sleeping wake" {
+    const Probe = struct {
+        sleeping: bool = false,
+        wakes: usize = 0,
+        fn wake(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.sleeping) self.wakes += 1;
+        }
+    };
+    const cfg = @import("../../config.zig").Config{ .backend = .tap };
+    const runtime = try AppProtocolRuntime.create(std.testing.allocator, try app_protocol_runtime.AppRuntimeHandle.init(0x8030, 1), 0, cfg);
+    defer runtime.deinit();
+    var probe = Probe{};
+    runtime.setProtocolCommandWakeFn(Probe.wake, &probe);
+    runtime.enableProtocolCommandLane();
+    var first = ProtocolCommand{ .kind = .close, .handle = 1, .data = &.{} };
+    // 截在真实生产路径 push 与 notify 之间，消费者已排空 first。
+    try std.testing.expect(runtime.command_lane.queue.push(&first));
+    var popped: [1]?*ProtocolCommand = undefined;
+    try std.testing.expectEqual(@as(usize, 1), runtime.command_lane.queue.popBatch(&popped));
+    notifyProtocolCommand(runtime);
+    try std.testing.expectEqual(@as(usize, 0), probe.wakes);
+    probe.sleeping = true;
+    var second = ProtocolCommand{ .kind = .close, .handle = 2, .data = &.{} };
+    try runtime.enqueueProtocolCommand(&second);
+    try std.testing.expectEqual(@as(usize, 1), probe.wakes);
+    try std.testing.expectEqual(@as(usize, 1), runtime.command_lane.queue.popBatch(&popped));
+    try std.testing.expect(popped[0] == &second);
+}
+
+/// 命令等待/完成入队共用的自旋上限（超过后转 futex 睡眠或 sched_yield）。
+const protocol_spin_limit: usize = 2048;
 
 pub fn waitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolCommand) !void {
     var spins: usize = 0;
     while (!command.done.load(.acquire)) : (spins += 1) {
-        if (spins < 2048) {
+        if (spins < protocol_spin_limit) {
             std.atomic.spinLoopHint();
         } else {
             command.waiter_sleeping.store(true, .seq_cst);
@@ -67,6 +101,27 @@ pub fn submitProtocolCommand(self: *AppProtocolRuntime, command: *ProtocolComman
     try waitProtocolCommand(self, command);
 }
 
+/// Stage1:命令完成的两种归宿。同步命令走 futex done_seq 发布唤醒等待者;
+/// 异步 LENT 命令推入 App done 队列由 IO drain 线程批量收割。
+/// done 队列容量 ≥ slot 总数且 slot 未收割不会重投递,push 仅可能因 MP
+/// 锁瞬时竞争失败,自旋/yield 重试直至成功——命令绝不可丢(丢失即 chunk
+/// 泄漏与 pending 计数失真)。
+pub fn dispatchCommandCompletion(command: *ProtocolCommand) void {
+    if (command.async_done) {
+        const queue = command.done_queue orelse {
+            completeProtocolCommand(command);
+            return;
+        };
+        var spins: usize = 0;
+        while (!queue.push(command)) {
+            spins += 1;
+            if (spins < protocol_spin_limit) std.atomic.spinLoopHint() else _ = std.os.linux.sched_yield();
+        }
+        return;
+    }
+    completeProtocolCommand(command);
+}
+
 pub fn completeProtocolCommand(command: *ProtocolCommand) void {
     // 等待者拥有命令存储，一旦 done 可见即可销毁它。
     // 在发布该最终标志前完成所有 futex 访问。
@@ -88,7 +143,6 @@ pub fn completeProtocolCommand(command: *ProtocolCommand) void {
 pub fn enableProtocolCommandLane(self: *AppProtocolRuntime) void {
     self.lockCommandGate();
     defer self.unlockCommandGate();
-    self.command_lane.wake_pending.store(false, .release);
     self.command_lane.state.store(.enabled, .seq_cst);
 }
 
@@ -110,7 +164,6 @@ pub fn disableProtocolCommandLane(self: *AppProtocolRuntime) void {
         std.atomic.spinLoopHint();
     }
     self.rejectPendingProtocolCommands();
-    self.command_lane.wake_pending.store(false, .release);
     while (self.command_lane.inflight.load(.acquire) != 0) {
         std.atomic.spinLoopHint();
     }
@@ -126,11 +179,25 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
     const prev_caller = app_protocol_runtime.enterLockCaller(.control);
     defer app_protocol_runtime.exitLockCaller(prev_caller);
     var command_items: [app_protocol_runtime.PROTOCOL_COMMAND_BATCH_CAPACITY]?*ProtocolCommand = undefined;
+    var pop_limit: usize = @min(command_items.len, budget, app_protocol_runtime.PROTOCOL_COMMAND_LOCK_SLICE);
+    if (self.close_barrier_fn) |barrier| {
+        var idx: usize = 0;
+        while (idx < pop_limit) : (idx += 1) {
+            const maybe_command = self.command_lane.queue.peekAt(idx) orelse break;
+            if (maybe_command) |command| {
+                if (command.kind == .close and barrier(self.close_barrier_user_data, self.shard_index, command.handle)) {
+                    pop_limit = idx;
+                    break;
+                }
+            }
+        }
+    }
+    if (pop_limit == 0) return 0;
     const count = blk: {
         _ = self.command_lane.admissions.fetchAdd(1, .seq_cst);
         defer _ = self.command_lane.admissions.fetchSub(1, .seq_cst);
         if (self.command_lane.state.load(.seq_cst) != .enabled) return 0;
-        const popped = self.command_lane.queue.popBatch(command_items[0..@min(command_items.len, budget, app_protocol_runtime.PROTOCOL_COMMAND_LOCK_SLICE)]);
+        const popped = self.command_lane.queue.popBatch(command_items[0..pop_limit]);
         var inflight: usize = 0;
         for (command_items[0..popped]) |maybe_command| {
             if (maybe_command != null) inflight += 1;
@@ -138,18 +205,14 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
         if (inflight != 0) _ = self.command_lane.inflight.fetchAdd(inflight, .acq_rel);
         break :blk popped;
     };
-    if (count == 0) {
-        self.finishProtocolCommandWake();
-        return 0;
-    }
-    defer self.finishProtocolCommandWake();
+    if (count == 0) return 0;
 
     const owner_id = self.context.enterConfiguredExecution() catch |err| {
         for (command_items[0..count]) |maybe_command| {
             if (maybe_command) |command| {
                 command.result_error = err;
                 _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
-                completeProtocolCommand(command);
+                dispatchCommandCompletion(command);
                 _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
             }
         }
@@ -247,17 +310,12 @@ pub fn drainProtocolCommands(self: *AppProtocolRuntime, budget: usize) !usize {
             },
         }
         _ = self.command_lane.executed.fetchAdd(1, .monotonic);
-        completeProtocolCommand(command);
+        dispatchCommandCompletion(command);
         _ = self.command_lane.inflight.fetchSub(1, .acq_rel);
     }
     self.unlockProtocol();
     if (notify_completions) self.notifyPendingCompletions();
     return count;
-}
-
-pub fn finishProtocolCommandWake(self: *AppProtocolRuntime) void {
-    if (self.command_lane.queue.len() == 0)
-        self.command_lane.wake_pending.store(false, .release);
 }
 
 pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {
@@ -269,7 +327,7 @@ pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {
             const command = maybe_command orelse continue;
             command.result_error = error.RuntimeNotReady;
             _ = self.command_lane.rejected.fetchAdd(1, .monotonic);
-            completeProtocolCommand(command);
+            dispatchCommandCompletion(command);
         }
     }
 }

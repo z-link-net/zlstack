@@ -1,5 +1,6 @@
 //! 管理面服务器：UDS/HTTP 命令路由、快照渲染与生命周期管理。
 const std = @import("std");
+const config_access = @import("../config_access.zig");
 const os_paths = @import("../common/os_paths.zig");
 const zabi = @import("zlstack_abi");
 const builtin = @import("builtin");
@@ -71,7 +72,7 @@ pub fn stop() void {
     t.join();
     // 绝不要仅为 unlink 一个 socket 路径而初始化运行时。若
     // 运行时从未启动，则回退到已加载的全局配置。
-    const path = if (runtime.getOrNull()) |rt| rt.config.mgmt_path else config_mod.global.mgmt_path;
+    const path = if (runtime.getOrNull()) |rt| rt.config.mgmt_path else config_access.get().mgmt_path;
     var path_buf: [256:0]u8 = undefined;
     if (path.len < path_buf.len) {
         @memcpy(path_buf[0..path.len], path);
@@ -83,7 +84,7 @@ pub fn stop() void {
 fn runServer() void {
     // 管理面在空闲模式下必须保持可用，因此读取
     // 已加载的全局配置，而不强制初始化运行时。
-    const cfg = config_mod.global;
+    const cfg = config_access.get();
 
     const sfd: i32 = os_compat.net.listenUnix(cfg.mgmt_path) catch |err| blk: {
         std.log.err("mgmt_api: failed to listen on {s}: {any}", .{ cfg.mgmt_path, err });
@@ -138,14 +139,14 @@ fn runServer() void {
         }
 
         if (pcount == 0) {
-            os_compat.time.sleepMs(config_mod.global.mgmt_idle_sleep_ms);
+            os_compat.time.sleepMs(config_access.get().mgmt_idle_sleep_ms);
             continue;
         }
 
-        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), @intCast(config_mod.global.mgmt_poll_timeout_ms));
+        const ready_count = std.os.linux.poll(&poll_fds, @intCast(pcount), @intCast(config_access.get().mgmt_poll_timeout_ms));
 
         const now = os_compat.time.milliTimestamp();
-        if (now - last_export_ms >= config_mod.global.mgmt_export_interval_ms) {
+        if (now - last_export_ms >= config_access.get().mgmt_export_interval_ms) {
             if (runtime.getOrNull()) |rt| updateProcFiles(rt);
             last_export_ms = now;
         }
@@ -519,6 +520,10 @@ fn writeFdWatermark(writer: anytype) void {
 
 fn handleConnection(fd: i32) void {
     defer os_compat.fs.close(fd);
+    if (!os_compat.net.peerSameUid(fd)) {
+        std.log.warn("mgmt_api: rejected UDS peer with different uid fd={}", .{fd});
+        return;
+    }
     var buf: [1024]u8 = undefined;
     const read_rc = std.os.linux.read(fd, &buf, buf.len);
     // errno 编码错误同 handleHttpConnection：先解码再限幅。
@@ -649,7 +654,7 @@ fn routeShow(writer: anytype, it: anytype, mgmt_rt: ?*runtime.StackRuntime) void
             version_mod.MGMT_SCHEMA,
             std.mem.sliceTo(&uts.release, 0),
             std.os.linux.getpid(),
-            config_mod.global.zero_copy,
+            config_access.get().zero_copy,
         }) catch {
             swallowed.note(.mgmt_io);
         };
@@ -1099,7 +1104,7 @@ fn writeProcFile(rt: *runtime.StackRuntime, name: []const u8, content: []const u
     if (rt.config.proc_path.len == 0) return;
     var path_buf: [512]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ rt.config.proc_path, name }) catch return;
-    const fd = os_compat.fs.openFileAbsolute(path, .{ .write = true, .create = true, .truncate = true }) catch -1;
+    const fd = os_compat.fs.openFileAbsolute(path, .{ .write = true, .create = true, .truncate = true, .nofollow = true, .nonblock = true }) catch -1;
     if (fd >= 0) {
         defer os_compat.fs.close(fd);
         writeAllReliable(fd, content) catch {
@@ -1151,9 +1156,9 @@ test "mgmt_server: stop without a management thread preserves an existing socket
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(created));
     _ = std.os.linux.close(@intCast(created));
     defer _ = std.os.linux.unlink(path.ptr);
-    const old_path = config_mod.global.mgmt_path;
-    config_mod.global.mgmt_path = path;
-    defer config_mod.global.mgmt_path = old_path;
+    const old_path = config_access.get().mgmt_path;
+    config_access.getMut().mgmt_path = path;
+    defer config_access.getMut().mgmt_path = old_path;
     stop();
     const reopened = std.os.linux.open(path.ptr, .{ .ACCMODE = .RDONLY }, 0);
     try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(reopened));
@@ -1179,10 +1184,12 @@ test "writeFdWatermark: 输出契约键与分级" {
 test "mgmt_server: app-resource-json snapshots PID under app-list then connection lock" {
     const shm_pool = @import("zlstack_abi").shm_pool;
     var header: shm_pool.ShmPoolHeader = undefined;
+    header.shard_count = 4;
     header.sub_ring_capacity = 8;
     header.tx_write_index = .init(12);
     header.tx_read_index = .init(10);
-    for (&header.rx_sub_rings, 0..) |*ring, idx| {
+    var subrings = std.mem.zeroes([4]shm_pool.ShmSubRing);
+    for (&subrings, 0..) |*ring, idx| {
         ring.write_index = .init(if (idx == 0) 5 else if (idx == 1) 9 else 0);
         ring.read_index = .init(if (idx == 0) 2 else if (idx == 1) 4 else 0);
         ring.drain_lock = .init(false);
@@ -1191,6 +1198,10 @@ test "mgmt_server: app-resource-json snapshots PID under app-list then connectio
 
     var pool: shm_pool.ShmPool = undefined;
     pool.header = &header;
+    pool.rx_sub_rings = &subrings;
+    pool.udp_rx_sub_rings = &subrings;
+    pool.sub_ring_capacity = header.sub_ring_capacity;
+    pool.sub_ring_mask = header.sub_ring_capacity - 1;
     var app: uds_app.App = undefined;
     app.app_id = 7;
     app.pid = 43210;
@@ -1238,10 +1249,14 @@ test "mgmt_server: sysctl distinguishes runtime tuning from restart-required key
     const saved_level = log_mod.getLevel();
     const saved_msl = config_mod.rtTcpMslMs();
     const saved_conn = config_mod.rtMaxTcpConn();
+    const saved_sample_ms = config_mod.rtStatsSampleIntervalMs();
+    const saved_flow_ctrl = config_mod.rtFlowCtrlEnabled();
     defer {
         log_mod.setLevel(saved_level);
         config_mod.rtSetTcpMslMs(saved_msl);
-        config_mod.global.rt_max_tcp_conn.store(saved_conn, .release);
+        config_access.getMut().rt_max_tcp_conn.store(saved_conn, .release);
+        _ = config_mod.rtSetStatsSampleIntervalMs(saved_sample_ms);
+        config_mod.rtSetFlowCtrlEnabled(saved_flow_ctrl);
     }
 
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
@@ -1275,4 +1290,21 @@ test "mgmt_server: sysctl distinguishes runtime tuning from restart-required key
     var it_static = std.mem.tokenizeAny(u8, "set mem.umem_size_mb=512", " ");
     routeSysctl(&out.writer, &it_static);
     try std.testing.expectEqualStrings("error: 'mem.umem_size_mb' requires daemon restart (restart_required)\n", out.written());
+
+    out.clearRetainingCapacity();
+    var it_sample = std.mem.tokenizeAny(u8, "set stats.sample_interval_ms=250", " ");
+    routeSysctl(&out.writer, &it_sample);
+    try std.testing.expectEqualStrings("ok: stats.sample_interval_ms = 250 (runtime)\n", out.written());
+    try std.testing.expectEqual(@as(u32, 250), config_mod.rtStatsSampleIntervalMs());
+
+    out.clearRetainingCapacity();
+    var it_bad_sample = std.mem.tokenizeAny(u8, "set stats.sample_interval_ms=1", " ");
+    routeSysctl(&out.writer, &it_bad_sample);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "out of range") != null);
+
+    out.clearRetainingCapacity();
+    var it_fc = std.mem.tokenizeAny(u8, "set zlink.flow_ctrl_enabled=false", " ");
+    routeSysctl(&out.writer, &it_fc);
+    try std.testing.expectEqualStrings("ok: zlink.flow_ctrl_enabled = false (runtime)\n", out.written());
+    try std.testing.expectEqual(false, config_mod.rtFlowCtrlEnabled());
 }

@@ -10,6 +10,7 @@
 // 这些函数接收 *AppRuntimeWorker 参数（与 physical_rx_reclaim.zig 相同模式），
 // app_runtime_worker.zig 的同名方法变为薄委托。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const builtin = @import("builtin");
 const zlink = @import("zlink");
 const config = @import("../../config.zig");
@@ -24,6 +25,7 @@ const detached_reclaim = @import("detached_reclaim_directory.zig");
 const runtime_context_mod = @import("../core/runtime_context.zig");
 const tx_envelope = @import("../../io/tx_envelope.zig");
 const typed_tx_descriptor = @import("../../io/typed_tx_descriptor.zig");
+const typed_tx_fair_scheduler = @import("../../io/typed_tx_fair_scheduler.zig");
 const runtime_tx = @import("../core/runtime_tx.zig");
 const pipeline = @import("../../observability/pipeline_counters.zig");
 const trace = @import("../../observability/trace.zig");
@@ -225,7 +227,7 @@ pub fn executeSourceDetach(self: *AppRuntimeWorker, request: TxOwnerWork) !void 
     };
     try envelope.attachBinding(target_snapshot);
     envelope.descriptor.queue_id = @intCast(target_idx);
-    target_worker.runtime_context.submitTxChecked(target_worker.worker_id, envelope) catch |err| {
+    target_worker.runtime_context.submitTxChecked(target_worker.worker_id, &envelope) catch |err| {
         if (envelope.detachedHandle()) |handle| {
             terminalizeDetachedPhysicalFallback(
                 rt,
@@ -477,14 +479,46 @@ pub fn drainTxOwnerCommands(self: *AppRuntimeWorker, budget: usize) !usize {
 pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize) usize {
     var drained: usize = 0;
     var remaining = budget;
+    const data_budget = typed_tx_fair_scheduler.dataBudget(
+        self.cfg.tx_submit_budget,
+        if (self.cfg.tx_submit_budget_bytes == 0) std.math.maxInt(u32) else self.cfg.tx_submit_budget_bytes,
+        .{
+            .control_packets = self.cfg.app_tx_control_reserved_packets,
+            .control_bytes = self.cfg.app_tx_control_reserved_bytes,
+            .reclaim_packets = self.cfg.app_tx_reclaim_reserved_packets,
+            .reclaim_bytes = self.cfg.app_tx_reclaim_reserved_bytes,
+            .lent_packets = self.cfg.app_tx_lent_reserved_packets,
+            .lent_bytes = self.cfg.app_tx_lent_reserved_bytes,
+        },
+    );
+    var remaining_bytes: u32 = data_budget.bytes;
+    remaining = @min(remaining, @as(usize, data_budget.packets));
     const descriptors = self.app_tx_descriptor_scratch;
-    while (remaining > 0) {
-        const count = self.app_tx_descriptor_mailbox.popBatch(descriptors[0..@min(descriptors.len, remaining)]);
+    // 先把并发 mailbox 的有界批次转移到 QueueOwner 本地 per-App 调度器。
+    // 调度器只由当前 owner 线程访问，避免把 App 公平性逻辑放回生产者锁。
+    while (self.app_tx_fair_scheduler.len() < self.app_tx_fair_scheduler.capacity() and
+        self.app_tx_descriptor_mailbox.depth() != 0)
+    {
+        const free_slots = self.app_tx_fair_scheduler.capacity() - self.app_tx_fair_scheduler.len();
+        const count = self.app_tx_descriptor_mailbox.popBatch(descriptors[0..@min(descriptors.len, free_slots)]);
         if (count == 0) break;
         for (descriptors[0..count]) |item| {
+            if (!self.app_tx_fair_scheduler.push(item)) {
+                std.log.err("typed TX fair scheduler rejected a descriptor after mailbox pop queue={}", .{self.queue_id});
+                if (item.packet) |packet| {
+                    if (packet.free_cb) |cb| cb(packet);
+                }
+                _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+            }
+        }
+    }
+    while (remaining > 0) {
+        const item = self.app_tx_fair_scheduler.popLimited(remaining_bytes) orelse break;
+        {
             const app_context = @import("../app/app_context.zig").getAppStackManager().getAppContextForRuntimeHandleRetained(item.app) orelse {
                 _ = self.app_tx_stale_drops.fetchAdd(1, .monotonic);
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             };
             defer app_context.releaseIngress();
@@ -498,6 +532,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 }
                 std.log.debug("[TX_DESCRIPTOR_DROP] target_qid={} self_qid={} len={} max_len={}", .{ item.target_queue_id, self.queue_id, item.len, typed_tx_descriptor.MAX_PAYLOAD_BYTES });
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             }
             const packet: *zlink.buffer.PacketBuf = if (item.packet) |pkt| blk: {
@@ -507,6 +542,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 const pkt = engine.pool.alloc(@intCast(self.queue_id), item.len) catch {
                     _ = self.app_tx_alloc_drops.fetchAdd(1, .monotonic);
                     _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                    remaining -= 1;
                     continue;
                 };
                 pkt.data_off = engine.pool.packet_headroom;
@@ -565,6 +601,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 }
                 _ = self.app_tx_ring_drops.fetchAdd(1, .monotonic);
                 _ = self.app_tx_descriptor_drops.fetchAdd(1, .monotonic);
+                remaining -= 1;
                 continue;
             }
             const d = item.data();
@@ -577,11 +614,12 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
                 });
             }
             drained += 1;
+            remaining_bytes -|= item.len;
             std.log.debug("[TX_CHAIN_2] qid={} drained len={} target={} l2={} l3={} l4={}", .{ self.queue_id, item.len, item.target_queue_id, item.l2_len, item.l3_len, item.l4_len });
             _ = self.app_tx_descriptor_drained.fetchAdd(1, .monotonic);
             _ = self.app_tx_descriptor_bytes.fetchAdd(item.len, .monotonic);
         }
-        remaining -= count;
+        remaining -= 1;
     }
     return drained;
 }
@@ -593,7 +631,7 @@ pub fn drainTypedTxDescriptors(self: *AppRuntimeWorker, engine: *zlink.Engine, b
 ///
 /// 回调从 TX completion 触发，没有 `TxEgress` 实例可读 `self.cfg`；因此在
 /// 安装回调时快照进程静态的 AF_XDP queue 基址/数量，避免热路径直接读
-/// `config.global`。基址与数量在配置冻结后不再变化；用原子读写以消除
+/// `bootstrap.config()`。基址与数量在配置冻结后不再变化；用原子读写以消除
 /// 多 worker 写入与 completion 线程读取之间的数据竞争。
 var lend_queue_base = std.atomic.Value(u32).init(0);
 var lend_queue_count = std.atomic.Value(u32).init(0);
@@ -603,6 +641,12 @@ fn lentReturnCallback(pkt: *zlink.buffer.PacketBuf) void {
     const chunk_idx: u32 = @truncate(pkt.lease_id);
     const generation: u32 = pkt.lease_generation;
     const queue_id: u32 = pkt.lease_queue;
+    // D4.7: 物理 DMA 完成后扣减在途字节/帧并记录提交到完成延迟。
+    if (@import("../core/init.zig").getOrNull()) |rt| {
+        if (rt.shardForQueue(queue_id)) |worker| {
+            worker.lent_tx_accounting.noteCompleted(pkt.data_len, pkt.tx_time_ns, runtime_tx.monotonicNowNs());
+        }
+    }
     const logical_queue = @import("../../backend/af_xdp/lend_queue.zig").logical(lend_queue_base.load(.acquire), lend_queue_count.load(.acquire), queue_id) orelse {
         app.releaseProducer();
         return;
@@ -867,6 +911,7 @@ pub fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize
                 _ = self.app_lent_invalid_drops.fetchAdd(1, .monotonic);
                 continue;
             }
+            pb.tx_time_ns = runtime_tx.monotonicNowNs();
             if (!engine.tx.tx_ring.push(pb)) {
                 pb.refcnt = 0;
                 pb.free_cb = null;
@@ -878,6 +923,7 @@ pub fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize
                 continue;
             }
             _ = app.shm_pool.transitionChunkState(logical_queue, item.chunk_idx, item.generation, .protocol_owned, .tx_submitted, item.app_id, @truncate(item.app_generation));
+            self.lent_tx_accounting.noteSubmitted(pb.data_len);
             drained += 1;
             _ = self.app_lent_drained.fetchAdd(1, .monotonic);
             _ = self.app_lent_bytes.fetchAdd(pb.data_len, .monotonic);
@@ -932,14 +978,15 @@ pub fn pendingEngineTxCount(self: *const AppRuntimeWorker) usize {
 /// 当邮箱准入或 backend 发送暂时不可用时，保留
 /// typed TX envelope。这保留包、租约与绑定
 /// 纪元，供后续 QueueOwner 重试。
-pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: tx_envelope.TxEnvelope) bool {
+pub fn retainPendingTxEnvelope(self: *AppRuntimeWorker, envelope: *const tx_envelope.TxEnvelope) bool {
     self.pending_tx_envelope_lock.lock();
     defer self.pending_tx_envelope_lock.unlock();
     if (self.pending_tx_envelope_count == self.pending_tx_envelopes.len) return false;
     const tail = (self.pending_tx_envelope_head + self.pending_tx_envelope_count) % self.pending_tx_envelopes.len;
-    self.pending_tx_envelopes[tail] = envelope;
+    self.pending_tx_envelopes[tail] = envelope.*;
     self.pending_tx_envelope_count += 1;
     self.pending_tx_envelope_hint.store(self.pending_tx_envelope_count, .release);
+    self.runtime_context.exec_hot.pending_tx_retry.store(true, .release);
     return true;
 }
 
@@ -966,7 +1013,7 @@ pub fn retryPendingTxEnvelopes(self: *AppRuntimeWorker) void {
     self.pending_tx_envelope_lock.lock();
     defer self.pending_tx_envelope_lock.unlock();
     while (self.pending_tx_envelope_count != 0) {
-        const envelope = self.pending_tx_envelopes[self.pending_tx_envelope_head];
+        const envelope = &self.pending_tx_envelopes[self.pending_tx_envelope_head];
         var submit_ready = true;
         if (envelope.detachedHandle()) |handle| {
             const snapshot = handle.snapshot() catch null;
@@ -1017,8 +1064,8 @@ pub fn popPendingTxEnvelope(self: *AppRuntimeWorker) ?tx_envelope.TxEnvelope {
     return envelope;
 }
 
-pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
-    const cfg = self.cfg;
+pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
+    const cfg = self.cfg_hot;
     const tx_batch_target: u32 = 64;
     const tx_force_flush_stride: u32 = 1;
     var total_sent: usize = 0;
@@ -1106,17 +1153,19 @@ pub fn flushEngineTx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @i
     if (budget == 0) {
         self.shard_stage_stats.tx_budget_yields += 1;
     }
-    if (backend.flushTxKick) |kick| kick();
+    if (total_sent > 0 or self.pending_tx_count > 0) {
+        if (backend.flushTxKick) |kick| kick();
+    }
     return total_sent;
 }
 
 /// 将一批 TX 包发送到 backend 并释放成功发送的
 /// 包。返回 backend 接受的包数。
-pub fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
+pub fn sendTxBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, packets: []const *zlink.buffer.PacketBuf, do_sample: bool) !usize {
     const tx_send_t0 = if (do_sample) runtime_tx.monotonicNowNs() else 0;
     // B3 只读能力检查：标注 TX 退化原因，不重路由 sendBatchPkt 权威分支。
     // 生产 AF_XDP 指针批量接线→reason=none→计数 inert；能力不足保持复制/错误路径。
-    const caps = backend_select.capabilitiesOf(backend);
+    const caps = backend_select.capabilitiesOf(backend.*);
     const decision = backend_select.evaluateTxCapability(caps, backend.sendBatchPkt != null);
     if (decision.reason != .none) execution_paths.recordTxCapabilityDegraded();
     var sent_count: usize = 0;

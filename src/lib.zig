@@ -30,7 +30,6 @@ pub const utils = struct {
 // 后端抽象层（trait + AF_XDP / TAP / DPDK 实现 + 自动选择器）
 pub const backend = struct {
     pub const trait = @import("backend/trait.zig");
-    pub const engine = @import("backend/engine.zig");
     pub const mempool = @import("backend/mempool.zig");
     pub const af_xdp = @import("backend/af_xdp.zig");
     pub const tap = @import("backend/tap.zig");
@@ -50,6 +49,8 @@ pub const io = struct {
     pub const tx_envelope = @import("io/tx_envelope.zig");
     pub const tx_mailbox = @import("io/tx_mailbox.zig");
     pub const owner_mailbox = @import("io/owner_mailbox.zig");
+    pub const shard_direct_primitives = @import("io/shard_direct_primitives.zig");
+    pub const shard_direct_route = @import("io/shard_direct_route.zig");
 };
 pub const dispatch = struct {
     pub const descriptor_dispatch = @import("dispatch/descriptor_dispatch.zig");
@@ -85,6 +86,7 @@ pub const runtime = struct {
     pub const object_identity = @import("runtime/core/object_identity.zig");
     pub const runtime_context = @import("runtime/core/runtime_context.zig");
     pub const runtime_pool = @import("runtime/core/runtime_pool.zig");
+    pub const dos_mapping = @import("runtime/core/dos_mapping.zig");
 };
 // 应用二进制接口（Zig API、C API、兼容层、性能 API）
 pub const abi = struct {
@@ -127,7 +129,7 @@ comptime {
     _ = @import("abi/zlcore_hooks.zig");
     _ = @import("abi/zstack_exports.zig");
     // P2 统一网卡驱动抽象与单态化引擎测试
-    _ = @import("backend/unified_driver_test.zig");
+    _ = @import("runtime/core/dos_mapping.zig");
 }
 
 // 自定义 panic 处理

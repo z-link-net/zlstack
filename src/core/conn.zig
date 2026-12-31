@@ -69,8 +69,36 @@ pub const PendingReplay = packed struct(u8) {
     _unused: u5 = 0,
 };
 
+pub const PeerInfo = struct {
+    family: u16 = 0, // 0=未知, 2=AF_INET, 10=AF_INET6
+    ip4: u32 = 0, // 网络序字节（与 sockaddr_in.addr 一致）
+    ip6: [16]u8 = [_]u8{0} ** 16,
+    port: u16 = 0, // 网络序字节（与 PeerAddr.port 一致）
+    generation: u64 = 0,
+};
+
+pub fn peerInfoFromZlink(ip: u32, port: u16, generation: u64) PeerInfo {
+    return peerInfoFromZlinkAddr(2, ip, [_]u8{0} ** 16, port, generation);
+}
+
+pub fn peerInfoFromZlinkAddr(family: u16, ip4: u32, ip6: [16]u8, port: u16, generation: u64) PeerInfo {
+    var out = PeerInfo{ .generation = generation };
+    if (family == 10) {
+        out.family = 10;
+        out.ip6 = ip6;
+        out.port = std.mem.nativeToBig(u16, port);
+    } else if (family == 2 and ip4 != 0) {
+        out.family = 2;
+        out.ip4 = std.mem.nativeToBig(u32, ip4);
+        out.port = std.mem.nativeToBig(u16, port);
+    }
+    return out;
+}
+
 pub const Conn = struct {
     id: u64,
+    /// 连接代际（daemon 单调递增；用于 AcceptConnResp/控制环防 ABA）
+    generation: u64 = 0,
     flow_id: types.FlowId,
     worker: types.WorkerId,
     state: SocketState = .init,
@@ -512,3 +540,24 @@ pub const Conn = struct {
         }
     }
 };
+
+test "conn: peerInfoFromZlink converts IPv4/port to network-order bytes" {
+    const testing = std.testing;
+    const info = peerInfoFromZlink(0xC0A80164, 8080, 42);
+    try testing.expectEqual(@as(u16, 2), info.family);
+    try testing.expectEqual(std.mem.nativeToBig(u32, 0xC0A80164), info.ip4);
+    try testing.expectEqual(std.mem.nativeToBig(u16, 8080), info.port);
+    try testing.expectEqual(@as(u64, 42), info.generation);
+
+    const unknown = peerInfoFromZlink(0, 0, 5);
+    try testing.expectEqual(@as(u16, 0), unknown.family);
+    try testing.expectEqual(@as(u32, 0), unknown.ip4);
+    try testing.expectEqual(@as(u64, 5), unknown.generation);
+
+    const ip6 = [_]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const v6 = peerInfoFromZlinkAddr(10, 0, ip6, 443, 8);
+    try testing.expectEqual(@as(u16, 10), v6.family);
+    try testing.expectEqualSlices(u8, &ip6, &v6.ip6);
+    try testing.expectEqual(std.mem.nativeToBig(u16, 443), v6.port);
+    try testing.expectEqual(@as(u64, 8), v6.generation);
+}

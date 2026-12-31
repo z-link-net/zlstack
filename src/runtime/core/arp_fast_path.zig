@@ -124,8 +124,16 @@ test "arp_fast_path: rejects malformed Ethernet IPv4 ARP without learning" {
     std.mem.writeInt(u32, data[28..32], 0x0a460002, .big);
     std.mem.writeInt(u32, data[38..42], cfg.iface.ip, .big);
     var pkt = zlink.buffer.PacketBuf{
-        .buf_addr = &data, .data_off = 0, .data_len = 42, .buf_len = data.len,
-        .owner_core = 0, .refcnt = 1, .ol_flags = 0, .l2_len = 0, .l3_len = 0, .l4_len = 0,
+        .buf_addr = &data,
+        .data_off = 0,
+        .data_len = 42,
+        .buf_len = data.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
     };
     for ([_]usize{ 15, 16, 18, 19 }) |offset| {
         const old = data[offset];
@@ -159,8 +167,16 @@ test "arp_fast_path: answer requests without learning invalid senders" {
     std.mem.writeInt(u32, data[28..32], 0x0a460002, .big);
     std.mem.writeInt(u32, data[38..42], cfg.iface.ip, .big);
     var pkt = zlink.buffer.PacketBuf{
-        .buf_addr = &data, .data_off = 0, .data_len = 42, .buf_len = data.len,
-        .owner_core = 0, .refcnt = 1, .ol_flags = 0, .l2_len = 0, .l3_len = 0, .l4_len = 0,
+        .buf_addr = &data,
+        .data_off = 0,
+        .data_len = 42,
+        .buf_len = data.len,
+        .owner_core = 0,
+        .refcnt = 1,
+        .ol_flags = 0,
+        .l2_len = 0,
+        .l3_len = 0,
+        .l4_len = 0,
     };
     try testing.expect(tryHandleArpFastPath(&engine, 0, &pkt, 1) == null);
     try testing.expect(engine.getArpCache().getNoLru(0x0a460002) == null);

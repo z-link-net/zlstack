@@ -166,12 +166,11 @@ fn decodeHeader(raw: []const u8) !zabi.ipc.IpcHeader {
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_port) => .bind_udp_port,
         @intFromEnum(zabi.ipc.IpcMsgType.get_dns_config) => .get_dns_config,
         @intFromEnum(zabi.ipc.IpcMsgType.bind_udp_auto) => .bind_udp_auto,
-        @intFromEnum(zabi.ipc.IpcMsgType.prepare_udp_ownership) => .prepare_udp_ownership,
-        @intFromEnum(zabi.ipc.IpcMsgType.activate_udp_ownership) => .activate_udp_ownership,
         @intFromEnum(zabi.ipc.IpcMsgType.register_worker) => .register_worker,
         @intFromEnum(zabi.ipc.IpcMsgType.handoff_takeover) => .handoff_takeover,
         @intFromEnum(zabi.ipc.IpcMsgType.share_umem) => .share_umem,
         @intFromEnum(zabi.ipc.IpcMsgType.set_tls_crypto) => .set_tls_crypto,
+        @intFromEnum(zabi.ipc.IpcMsgType.shard_direct_attach) => .shard_direct_attach,
         else => return error.InvalidHeader,
     };
     return .{
@@ -195,9 +194,7 @@ fn validateInboundCommand(record: *const IpcRecord, total_len: usize) !void {
     if (record.fd_count != 0) return error.UnexpectedFdCount;
 }
 
-/// 接收一条命令记录，仅当非阻塞 socket 无记录时返回 null。
-/// 任何接收到的描述符都会在返回校验失败前关闭。
-pub fn recvRecord(fd: i32) !?IpcRecord {
+fn recvRecordRaw(fd: i32) !?IpcRecord {
     var raw: [zabi.ipc.MAX_IPC_RECORD_BYTES]u8 = undefined;
     var control_buf: [control_len]u8 align(@alignOf(std.os.linux.cmsghdr)) = undefined;
     var iov = [1]std.posix.iovec{.{ .base = &raw, .len = raw.len }};
@@ -250,7 +247,27 @@ pub fn recvRecord(fd: i32) !?IpcRecord {
     if (total_len < header_len) return error.InvalidHeader;
     record.payload_len = total_len - header_len;
     @memcpy(record.payload[0..record.payload_len], raw[header_len..total_len]);
-    try validateInboundCommand(&record, total_len);
+    return record;
+}
+
+/// 接收一条命令记录，仅当非阻塞 socket 无记录时返回 null。
+/// 任何接收到的描述符都会在返回校验失败前关闭。
+pub fn recvRecord(fd: i32) !?IpcRecord {
+    var record = (try recvRecordRaw(fd)) orelse return null;
+    errdefer record.closeFds();
+    try validateInboundCommand(&record, header_len + record.payload_len);
+    return record;
+}
+
+pub fn recvResponseForTest(fd: i32, expected_type: zabi.ipc.IpcMsgType) !IpcRecord {
+    if (!@import("builtin").is_test) @compileError("test-only response reader");
+    var record = (try recvRecordRaw(fd)) orelse return error.TestUnexpectedResult;
+    errdefer record.closeFds();
+    try std.testing.expectEqual(expected_type, record.header.msg_type);
+    try std.testing.expectEqual(zabi.contract.magic.ipc, record.header.magic);
+    try std.testing.expectEqual(@as(u8, 0), record.header.reserved);
+    try std.testing.expectEqual(record.payload_len, @as(usize, record.header.len));
+    try validateResponse(expected_type, record.payloadSlice(), record.fds[0..record.fd_count]);
     return record;
 }
 
@@ -271,28 +288,33 @@ pub fn decodePayload(comptime T: type, record: *const IpcRecord) !T {
 
 fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []const i32) !void {
     const expected_len = zabi.ipc.expectedResponseLen(msg_type) orelse return error.InvalidResponseSchema;
-    if (payload.len != expected_len) return error.InvalidResponseSchema;
+    const legacy_ok = (msg_type == .accept_conn and payload.len == zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE) or
+        (msg_type == .accept_conn_batch and payload.len == zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE);
+    if (payload.len != expected_len and !legacy_ok) return error.InvalidResponseSchema;
     if (msg_type == .async_event) {
         if (fds.len != 0) return error.UnexpectedFdCount;
         return;
     }
 
     if (msg_type == .register_app) {
-        // 共享 worker eventfd 模式传 2 个 fd（rx_efd、tx_efd），legacy 模式可能传 0 个。
-        if (fds.len != 2 and fds.len != 0) return error.UnexpectedFdCount;
-        return;
-    }
-
-    if (msg_type == .prepare_udp_ownership) {
-        const response: *align(1) const zabi.ipc.PrepareUdpOwnershipResp = @ptrCast(payload.ptr);
-        const expected: usize = if (response.status == 0) 1 else 0;
-        if (fds.len != expected) return error.UnexpectedFdCount;
-        return;
+        // 共享 worker eventfd 模式传 2 个 fd（rx_efd、tx_efd），legacy 模式可能传 0 个；
+        // Stage3-① 协商 per-worker RX 唤醒后为 2+N（N<=MAX_WORKER_RX_EFDS）。
+        if (fds.len == 2 or fds.len == 0) return;
+        if (fds.len > 2 and fds.len <= 2 + zabi.ipc.MAX_WORKER_RX_EFDS) return;
+        return error.UnexpectedFdCount;
     }
 
     if (msg_type == .share_umem) {
         // 成功时携带 1 个 UMEM memfd，失败时 0 个。
         if (fds.len > 1) return error.UnexpectedFdCount;
+        return;
+    }
+
+    if (msg_type == .shard_direct_attach) {
+        // 成功必须携带一个 region memfd，失败须返回零个。
+        const is_success = std.mem.readInt(i32, payload[0..@sizeOf(i32)], .little) == @intFromEnum(zabi.Error.SUCCESS);
+        const expected_fds: usize = if (is_success) 1 else 0;
+        if (fds.len != expected_fds) return error.UnexpectedFdCount;
         return;
     }
 
@@ -319,6 +341,17 @@ fn validateResponse(msg_type: zabi.ipc.IpcMsgType, payload: []const u8, fds: []c
     };
     const expected_fd_count: usize = if (needs_eventfds) 2 else 0;
     if (fds.len != expected_fd_count) return error.UnexpectedFdCount;
+}
+
+test "ipc: direct attach response requires one fd on success and none on failure" {
+    const fds = [_]i32{ 3, 4 };
+    var response = zabi.ipc.ShardDirectAttachResp{};
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &.{}));
+    try validateResponse(.shard_direct_attach, std.mem.asBytes(&response), fds[0..1]);
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &fds));
+    response.status = @intFromEnum(zabi.Error.NOT_SUPPORTED);
+    try validateResponse(.shard_direct_attach, std.mem.asBytes(&response), &.{});
+    try std.testing.expectError(error.UnexpectedFdCount, validateResponse(.shard_direct_attach, std.mem.asBytes(&response), fds[0..1]));
 }
 
 pub fn sendAsyncEvent(app: *App, event_type: zabi.ipc.AsyncEventType, handle: u64) void {

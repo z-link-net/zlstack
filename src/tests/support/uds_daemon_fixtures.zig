@@ -127,7 +127,15 @@ pub fn sendRawUdsRecord(fd: i32, header: zabi.ipc.IpcHeader, payload: []const u8
 pub fn makeUdsTestApp() !uds_app.App {
     const path = "/dev/shm/zlstack_uds_app_test";
     _ = std.os.linux.unlink(path);
-    const pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 4, 64, 4, true);
+    return makeUdsTestAppAt(path);
+}
+
+pub fn makeUdsTestAppAt(path: []const u8) !uds_app.App {
+    var pool = try zabi.shm_pool.ShmPool.createOrOpen(path, 4, 64, 4, true);
+    errdefer {
+        pool.unlink();
+        pool.close();
+    }
     return .{
         .app_id = 1,
         .pid = 0,
@@ -148,13 +156,31 @@ pub fn receiveDaemonRecord(comptime Payload: type, fd: i32, expected_type: zabi.
     if (std.os.linux.errno(rc) != .SUCCESS) return error.ReceiveFailed;
     const received: usize = @intCast(rc);
     const header_len = @sizeOf(zabi.ipc.IpcHeader);
-    try std.testing.expectEqual(@as(usize, header_len + @sizeOf(Payload)), received);
+    const got_payload_len: usize = std.mem.readInt(u16, raw[6..8], .little);
+    const legacy_len: ?usize = if (Payload == zabi.ipc.AcceptConnResp)
+        zabi.ipc.ACCEPT_CONN_RESP_LEGACY_SIZE
+    else if (Payload == zabi.ipc.AcceptBatchResp)
+        zabi.ipc.ACCEPT_BATCH_RESP_LEGACY_SIZE
+    else
+        null;
+    const expected_payload_len = if (got_payload_len == @sizeOf(Payload))
+        @sizeOf(Payload)
+    else if (legacy_len != null and got_payload_len == legacy_len.?)
+        legacy_len.?
+    else
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, header_len + expected_payload_len), received);
     try std.testing.expectEqual(@as(u32, 0x5A4C5354), std.mem.readInt(u32, raw[0..4], .little));
     try std.testing.expectEqual(@intFromEnum(expected_type), raw[4]);
     try std.testing.expectEqual(@as(u8, 0), raw[5]);
-    try std.testing.expectEqual(@as(u16, @intCast(@sizeOf(Payload))), std.mem.readInt(u16, raw[6..8], .little));
-    const payload: *align(1) const Payload = @ptrCast(raw[header_len..].ptr);
-    return payload.*;
+    try std.testing.expectEqual(@as(u16, @intCast(expected_payload_len)), got_payload_len);
+    if (expected_payload_len == @sizeOf(Payload)) {
+        const payload: *align(1) const Payload = @ptrCast(raw[header_len..].ptr);
+        return payload.*;
+    }
+    var out: Payload = std.mem.zeroes(Payload);
+    @memcpy(std.mem.asBytes(&out)[0..expected_payload_len], raw[header_len .. header_len + expected_payload_len]);
+    return out;
 }
 
 pub fn receiveAcceptBatchResponse(fd: i32) !zabi.ipc.AcceptBatchResp {
@@ -201,10 +227,10 @@ pub fn runR04DaemonAcceptBatchRearmFixture(response_failure: bool) !void {
     daemon_app.uds_worker_id = std.math.maxInt(u16);
     daemon_app.client_worker_id = std.math.maxInt(u16);
     defer {
-        app_registry.global_apps_lock.lock();
-        _ = app_registry.global_listeners.remove(listener_a);
-        _ = app_registry.global_listeners.remove(listener_b);
-        app_registry.global_apps_lock.unlock();
+        app_registry.registry.global_apps_lock.lock();
+        _ = app_registry.registry.global_listeners.remove(listener_a);
+        _ = app_registry.registry.global_listeners.remove(listener_b);
+        app_registry.registry.global_apps_lock.unlock();
         // AppProbe 拥有此 AppRuntime，并在本夹具之后销毁它。
         daemon_app.app_context = null;
         daemon_app.deinit();
@@ -219,10 +245,10 @@ pub fn runR04DaemonAcceptBatchRearmFixture(response_failure: bool) !void {
     daemon_app.tx_efd = @intCast(tx_raw);
     try daemon_app.addListener(listener_a);
     try daemon_app.addListener(listener_b);
-    app_registry.global_apps_lock.lock();
-    const put_a = app_registry.global_listeners.put(listener_a, &daemon_app);
-    const put_b = app_registry.global_listeners.put(listener_b, &daemon_app);
-    app_registry.global_apps_lock.unlock();
+    app_registry.registry.global_apps_lock.lock();
+    const put_a = app_registry.registry.global_listeners.put(listener_a, &daemon_app);
+    const put_b = app_registry.registry.global_listeners.put(listener_b, &daemon_app);
+    app_registry.registry.global_apps_lock.unlock();
     try put_a;
     try put_b;
     // Handler 重新通知唤醒是进程全局的；让后续测试保持原始状态。
@@ -451,4 +477,48 @@ pub fn runR04DaemonAcceptBatchRearmFixture(response_failure: bool) !void {
     for (accepted_ids[0 .. accepted_count - 1]) |conn_id| try std.testing.expect(conn_id != recovered);
     const recovered_binding_check = app_handle.global().resolve(recovered) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(registered.handle, recovered_binding_check.runtime);
+}
+
+/// 验证 peer_passthrough_v2 协商开启时 accept_conn_batch 返回 v2 响应
+/// （generation 非 0，且长度为新布局）；未协商时已有 R04 夹具覆盖 legacy。
+pub fn runAcceptPeerV2NegotiationFixture() !void {
+    var app_probe = try app_runtime_probe.AppProbe.init(std.testing.allocator, .tap);
+    defer app_probe.deinit();
+    const registered = try app_probe.registerApp(110);
+    const runtime_app = registered.context.stack_runtime;
+    const listener = try runtime_app.listen(8129);
+
+    var pair = try UdsPair.open();
+    defer pair.close();
+    var daemon_app = try makeUdsTestApp();
+    daemon_app.app_id = registered.app_id;
+    daemon_app.socket_fd = pair.server;
+    daemon_app.app_context = registered.context;
+    daemon_app.app_context_detached = true;
+    daemon_app.app_runtime_handle = registered.handle;
+    daemon_app.uds_worker_id = std.math.maxInt(u16);
+    daemon_app.client_worker_id = std.math.maxInt(u16);
+    daemon_app.peer_passthrough_v2 = true;
+    defer {
+        app_registry.registry.global_apps_lock.lock();
+        _ = app_registry.registry.global_listeners.remove(listener);
+        app_registry.registry.global_apps_lock.unlock();
+        daemon_app.app_context = null;
+        daemon_app.deinit();
+    }
+    try daemon_app.addListener(listener);
+    app_registry.registry.global_apps_lock.lock();
+    const put = app_registry.registry.global_listeners.put(listener, &daemon_app);
+    app_registry.registry.global_apps_lock.unlock();
+    try put;
+
+    try queueAppAcceptedConn(&app_probe, registered, listener);
+    try uds_accept.handleAcceptBatch(std.math.maxInt(u16), pair.server, .{ .listener_id = listener, .max_count = 1 });
+    const resp = try receiveAcceptBatchResponse(pair.client);
+    try std.testing.expectEqual(@as(i32, @intFromEnum(zabi.Error.SUCCESS)), resp.status);
+    try std.testing.expectEqual(@as(u32, 1), resp.count);
+    try std.testing.expect(resp.conn_ids[0] != zabi.Handle.INVALID);
+    try std.testing.expect(resp.generation[0] != 0);
+    // 夹具未绑定真实 zlink 对端，peer 字段应为未知（family 由 ip4/ip6 推断为 0）
+    try std.testing.expectEqual(@as(u32, 0), resp.peer_ip4[0]);
 }

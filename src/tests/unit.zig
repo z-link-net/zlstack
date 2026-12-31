@@ -328,7 +328,7 @@ fn deinitAndDestroyTestWorker(source: *worker.AppRuntimeWorker) void {
 
 test "unit: queue local shard can push and pop from queue runtime ingress" {
     const source = try std.testing.allocator.create(worker.AppRuntimeWorker);
-    _ = source.init(std.testing.allocator, 0, 0) catch |err| {
+    _ = source.init(std.testing.allocator, 0, 0, &config_mod.global) catch |err| {
         std.testing.allocator.destroy(source);
         return err;
     };
@@ -375,7 +375,7 @@ test "unit: physical AppRuntimeIo many_to_many path retains queue-local runtime 
     try std.testing.expectEqual(rt.shards.len, rt.runtime_registry.count);
     for (rt.shards, 0..) |*shard, i| {
         try std.testing.expectEqual(@as(u16, @intCast(i)), shard.runtime_context.runtime_id);
-        try std.testing.expectEqual(@as(u16, @intCast(i)), rt.runtime_registry.entries[i].runtime_id);
+        try std.testing.expectEqual(@as(u16, @intCast(i)), rt.runtime_registry.entries[i].entry.runtime_id);
     }
     const frame = [_]u8{
         0x02, 0x00, 0x00, 0x00, 0x00, 0x02,
@@ -397,6 +397,65 @@ test "unit: physical AppRuntimeIo many_to_many path retains queue-local runtime 
     try std.testing.expect(dbg.shard_count >= 2);
     try std.testing.expect(rt.shards[0].engine != null);
     try std.testing.expect(rt.shards[1].engine != null);
+}
+
+test "unit: one-to-one RX owner backlog consumes one budget without blocking poll" {
+    const PollProbe = struct {
+        var calls: usize = 0;
+        var nonzero_calls: usize = 0;
+
+        fn poll(timeout_ms: i32) anyerror!usize {
+            calls += 1;
+            if (timeout_ms != 0) nonzero_calls += 1;
+            return 0;
+        }
+    };
+    runtime.shutdown();
+    _ = setenv("ZLSTACK_BACKEND", "tap", 1);
+    _ = setenv("ZLSTACK_WORKERS", "1", 1);
+    _ = setenv("ZLSTACK_WORKER_MODE", "one_to_one", 1);
+    defer {
+        _ = unsetenv("ZLSTACK_BACKEND");
+        _ = unsetenv("ZLSTACK_WORKERS");
+        _ = unsetenv("ZLSTACK_WORKER_MODE");
+        runtime.shutdown();
+    }
+    const rt = runtime.getOrInit();
+    try std.testing.expectEqual(config_mod.WorkerMode.one_to_one, rt.worker_mode);
+    const shard = &rt.shards[0];
+    const lane = shard.queue_runtime orelse return error.TestUnexpectedResult;
+    rt.config.rx_owner_command_budget = 1;
+    shard.cfg_hot.rx_owner_command_budget = 1;
+    shard.cfg_hot.completion_poll_interval = 1;
+    const original_poll = rt.backend.poll;
+    defer rt.backend.poll = original_poll;
+    rt.backend.poll = PollProbe.poll;
+    PollProbe.calls = 0;
+    PollProbe.nonzero_calls = 0;
+
+    for (1..4) |id| try lane.enqueueRxOwnerCommand(.{ .commit = .{ .ticket = .{
+        .source_queue_id = shard.queue_id,
+        .buffer_id = @intCast(id),
+        .generation = 1,
+        .lease_id = id,
+        .completion_incarnation = 1,
+        .target_runtime_id = 1,
+        .target_generation = 1,
+    } } });
+    _ = try shard.driveCompletions(&rt.backend, 25);
+    try std.testing.expectEqual(@as(usize, 2), lane.rxOwnerCommandDepth());
+    try std.testing.expect(shard.runtime_context.hasRxOwnerCommandWork());
+    for ([_]usize{ 1, 0 }) |depth| {
+        _ = try rt.driveCompletions(25);
+        try std.testing.expectEqual(depth, lane.rxOwnerCommandDepth());
+        try std.testing.expect(shard.runtime_context.hasRxOwnerCommandWork());
+    }
+    _ = try rt.driveCompletions(25);
+    try std.testing.expect(!shard.runtime_context.hasRxOwnerCommandWork());
+    try std.testing.expect(PollProbe.calls >= 4);
+    try std.testing.expectEqual(@as(usize, 0), PollProbe.nonzero_calls);
+    _ = try rt.driveCompletions(25);
+    try std.testing.expect(PollProbe.nonzero_calls > 0);
 }
 
 test "unit: af_xdp backend sim mode marks degraded simulated datapath" {

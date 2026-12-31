@@ -99,8 +99,6 @@ pub const Config = struct {
     pcap: bool = false,
     /// 使用的网络后端。
     backend: BackendKind = if (builtin.is_test) .tap else .af_xdp,
-    /// AF_XDP 模拟或指定绑定使用的本地端口。
-    af_xdp_port: ?u16 = null,
     /// 诊断输出文件路径。
     diag_path: ?[]const u8 = obs_config.DEFAULT_DIAG_PATH,
     /// AF_XDP 启动失败原因落盘路径；null 时回退环境变量/内置默认。
@@ -135,13 +133,6 @@ pub const Config = struct {
     worker_mode: WorkerMode = .one_to_one,
     /// 每个队列的 Rx 工作线程数（第 1 层）。
     rx_workers_per_queue: u16 = 1,
-    /// 按来源划分的 SPSC lane 矩阵，采用两阶段 reserve/commit 准入。
-    /// 启用时，生产者在分离源租约之前先在目标 lane 上
-    /// 预留槽位——若该 lane 已满，生产者不会
-    /// 分离，从而实现源端反压而非先分离再回滚。
-    /// 禁用时，仍有界 MPSC 邮箱作为兜底。
-    /// 注意：分阶段预算执行与本开关相互独立。
-    rx_spsc: bool = true,
     /// 每条 SPSC RX lane 的容量（必须为 2 的幂）。
     /// 默认 16384，用于在高并发下吸收突发流量并保持内存有界。
     rx_spsc_capacity: usize = 16384,
@@ -154,6 +145,20 @@ pub const Config = struct {
     flow_table_capacity: usize = 65536,
     /// App-to-QueueOwner TX 描述符投递队列深度
     app_tx_mailbox_capacity: usize = 2048,
+    /// Typed TX per-App 字节 DRR 的量子、deficit 上限和单轮突发上限。
+    app_tx_quantum_bytes: u32 = 4096,
+    app_tx_deficit_cap_bytes: u32 = 16384,
+    app_tx_max_burst_bytes: u32 = 8192,
+    /// Typed TX 默认相对权重。注册后可由 owner API 调整单个 App 权重。
+    app_tx_default_weight: u16 = 1,
+    /// 为控制、reclaim 和 lent TX 保留的 QueueOwner 单轮额度。
+    /// 数据型 TX 不得消耗这些包数或字节数。
+    app_tx_control_reserved_packets: u32 = 8,
+    app_tx_control_reserved_bytes: u32 = 16 * 1024,
+    app_tx_reclaim_reserved_packets: u32 = 8,
+    app_tx_reclaim_reserved_bytes: u32 = 16 * 1024,
+    app_tx_lent_reserved_packets: u32 = 8,
+    app_tx_lent_reserved_bytes: u32 = 16 * 1024,
     /// UMEM 借出 TX 投递队列深度
     lent_tx_mailbox_capacity: usize = 16384,
     /// IngressRouter 监听器哈希表容量（开放寻址，1024 槽位满足 >500 监听器，节省 ~17.5MB 内存）
@@ -181,12 +186,6 @@ pub const Config = struct {
     typed_tx_descriptor: bool = true,
     /// 处理工作线程总数（第 2 层），0 表示自动。
     processing_workers: u16 = 0,
-    /// 自适应阈值：低负载 QPS（低于此值直接处理）。
-    adaptive_low_load_qps: u32 = 10000,
-    /// 自适应阈值：高负载 QPS（高于此值启用分发）。
-    adaptive_high_load_qps: u32 = 50000,
-    /// 自适应采样间隔（毫秒）。
-    adaptive_sample_interval_ms: u32 = 100,
     /// 显式启用新流的压力感知放置。即使启用，
     /// 能力/健康门禁仍然强制生效。
     /// 已有流永不迁移。
@@ -215,6 +214,17 @@ pub const Config = struct {
     worker_idle_sleep_med_us: u32 = 1000,
     /// App worker 三级空闲 (完全无流量) 深度休眠时长 (毫秒)
     worker_idle_sleep_max_ms: u32 = 10,
+    /// pull-only 模式短暂空闲的定时退避上限（微秒）。
+    rx_pull_short_idle_us: u32 = 250,
+    /// pull-only 模式深度空闲的定时退避上限（毫秒）。
+    /// 1ms 降低低载首包尾延迟，高载时不会进入该档位。
+    rx_pull_deep_idle_ms: u32 = 1,
+    /// AppShard 空轮中完整 engine 探针的间隔。廉价工作信号出现时仍立即探针。
+    app_shard_engine_probe_interval_rounds: u32 = 8,
+    /// App worker 进入中度空闲退避前，除自旋轮数外增加的空轮数。
+    worker_idle_medium_rounds: u32 = 16,
+    /// App worker 进入深度空闲退避前，除自旋轮数外增加的空轮数。
+    worker_idle_deep_rounds: u32 = 64,
 
     /// 管理用 Unix Domain Socket 路径。
     mgmt_path: []const u8 = DEFAULT_MGMT_PATH,
@@ -244,7 +254,6 @@ pub const Config = struct {
     explicit_iface_mac: bool = false,
     explicit_iface_mtu: bool = false,
     explicit_iface_gateway: bool = false,
-    explicit_iface_ipv6: bool = false,
     /// zlink 引擎中的乱序报文处理模式。
     ooo_mode: @import("zlink").config.OooMode = .list,
 
@@ -275,11 +284,22 @@ pub const Config = struct {
     af_xdp_use_need_wakeup: bool = false,
     /// AF_XDP：TX 触发批量阈值（默认 32）。
     af_xdp_tx_kick_threshold: u32 = 32,
+    /// AF_XDP IO worker 是否周期性让出 CPU以协助 NAPI/softirq。
+    af_xdp_sched_yield_enabled: bool = true,
+    /// RX ring 静默达到该轮数后使用 quiet yield 间隔。
+    af_xdp_sched_yield_quiet_streak: u32 = 64,
+    /// RX 静默时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。
+    af_xdp_sched_yield_quiet_interval: u32 = 256,
+    /// RX 活跃时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。
+    af_xdp_sched_yield_active_interval: u32 = 1024,
+    /// NAPI kick 的候选 poll 轮间隔，0 表示关闭候选 kick。
+    af_xdp_napi_kick_interval_rounds: u32 = 32,
+    /// NAPI kick 两次 sendto 之间的最小时间间隔，单位微秒。
+    af_xdp_napi_kick_min_interval_us: u32 = 1000,
+    /// 阻塞态 NAPI 安全网唤醒间隔，单位微秒。
+    af_xdp_idle_wakeup_interval_us: u32 = 100000,
     af_xdp_fake_xsk: bool = false,
-    af_xdp_try_xsk: bool = false,
-    af_xdp_bind_try: bool = false,
     af_xdp_pin_cores: bool = true,
-    af_xdp_poll_fd: bool = true,
     /// AF_XDP：在 BPF 文件系统中固定 XSKMAP 的路径。
     af_xdp_xskmap_pin: ?[]const u8 = null,
     /// AF_XDP：在 BPF 文件系统中固定 ports map 的路径。
@@ -291,8 +311,6 @@ pub const Config = struct {
     /// AF_XDP：启用 AF_XDP 逻辑（总开关）。
     enable_af_xdp: bool = true,
     af_xdp_software_rss: bool = true,
-    /// AF_XDP：加载器模式（"plugin" 或 "standalone"）。
-    af_xdp_mode: ?[]const u8 = null,
     /// AF_XDP 零拷贝策略：require、prefer、allow_copy。
     /// - require：必须使用 XDP_ZEROCOPY 绑定。若内核返回 EBUSY/EOPNOTSUPP，拒绝回退到 XDP_COPY 并以 fail-closed 退出。
     /// - prefer：优先尝试 XDP_ZEROCOPY，不支持/繁忙时回退到 XDP_COPY（记录警告日志）。
@@ -350,11 +368,19 @@ pub const Config = struct {
     /// 不得继承同一个共享的无界服务配额。
     rx_poll_budget: u32 = 256,
     rx_route_budget: u32 = 256,
+    /// RX 源属主命令单轮数量预算；耗尽后保留 pending 并在下一轮继续。
+    rx_owner_command_budget: u32 = 64,
     protocol_ingest_budget: u32 = 512,
     engine_event_budget: u32 = 128,
     timer_budget: u32 = 128,
     shm_delivery_budget: u32 = 256,
     tx_submit_budget: u32 = 256,
+    /// Shard-Direct copy TX 单轮字节预算（D2.6/D3.7；0 表示不额外限制）。
+    tx_submit_budget_bytes: u32 = 256 * 1024,
+    /// Shard-Direct copy TX 单轮时间预算（微秒；0 表示不额外限制）。
+    tx_submit_budget_time_us: u32 = 200,
+    /// Shard-Direct pending 重试退避（微秒；0 按 1us 处理）。
+    shard_direct_pending_retry_us: u32 = 50,
     reclaim_budget: u32 = 256,
     advance_time_budget_us: u32 = 50,
     /// App worker 全量兜底回收间隔（毫秒）。
@@ -411,10 +437,20 @@ pub const Config = struct {
     heap_trim_interval_ms: u32 = 15000,
     /// IO worker 深空闲判定阈值（毫秒），超过后使用深空闲阻塞 poll。
     io_idle_deep_block_ms: u32 = 5000,
-    /// IO worker 常规空闲阻塞 poll 超时（秒）。
+    /// IO worker 常规空闲阻塞 poll 超时（注意：历史命名为 _s，实际以毫秒传给
+    /// poll()；µs 粒度见 io_idle_poll_timeout_us）。
     io_idle_poll_timeout_s: u32 = 1,
-    /// IO worker 深空闲阻塞 poll 超时（秒），同时作为非 AF_XDP 后端的超时上限。
+    /// IO worker 深空闲阻塞 poll 超时（同上，毫秒语义），同时作为非 AF_XDP
+    /// 后端的超时上限。
     io_idle_deep_poll_timeout_s: u32 = 5,
+    /// AF_XDP 常规空闲阻塞 poll 的 µs 超时（ppoll）。实测内核 zero-copy 路径
+    /// poll(xsk_fd) 不按包早唤醒，睡眠唤醒靠超时；µs 档把低中载首包延迟从
+    /// ~0.5-1ms 压到 ≤250µs。被毫秒档钳制（只提前不推迟）；0=禁用回退毫秒档。
+    io_idle_poll_timeout_us: u32 = 250,
+    /// AF_XDP 深空闲阻塞 poll 的 µs 超时（ppoll）；0=沿用 5ms 深档。
+    /// 默认禁用：深空闲在 5s 之后，每 µs 级唤醒仍要走一整轮 poll 簿记
+    /// （实测空闲 IO worker 8-19% CPU/线程 @1ms），冷启动 5ms 首包延迟可接受。
+    io_idle_deep_poll_timeout_us: u32 = 0,
     /// IO worker 已关闭连接清理间隔（毫秒）。
     io_cleanup_interval_ms: u32 = 100,
     /// processing worker 已关闭连接清理间隔（毫秒）。
@@ -508,6 +544,9 @@ pub const Config = struct {
     tcp_enable_sack: bool = true,
     tcp_enable_nagle: bool = false,
     tcp_enable_delayed_ack: bool = true,
+    /// 强化捎带确认：抑制"TX 环空即立即发独立纯 ACK"启发式（跨进程部署专用）。
+    /// 详见 zlink config.tcp.defer_pure_ack。env: ZLSTACK_TCP_DEFER_PURE_ACK。
+    tcp_defer_pure_ack: bool = false,
     tcp_max_retrans: u8 = 5,
     tcp_default_ctrl_window: u16 = 65535,
     /// TCP 最大接收窗口上限（字节），默认 1MB (1048576)，解耦于 max_rx_frames_per_conn
@@ -550,6 +589,21 @@ pub const Config = struct {
     tcp_syn_cookie_slot_sec: u64 = 64,
     tcp_syn_cookie_accepted_slots: u32 = 2,
 
+    // ZLink DoS 防护（映射到 zlink Config.dos）：
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_syn_per_sec: u32 = 200_000,
+    // allow-hardcoded: 镜像 zlink RateLimitConfig 默认阈值
+    dos_max_udp_per_sec: u32 = 100_000,
+    // allow-hardcoded: 镜像 zlink RateLimitConfig 默认阈值
+    dos_max_icmp_per_sec: u32 = 10_000,
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_half_open_connections: u32 = 1024,
+    // allow-hardcoded: 镜像 zlink DosProtectionConfig 默认阈值
+    dos_max_connections_per_ip: u32 = 100,
+    dos_enable_syn_cookie: bool = true,
+    dos_enable_udp_limit: bool = true,
+    dos_enable_icmp_limit: bool = true,
+
     queues: ?[]const QueueConfig = null,
     apps: ?[]const AppConfig = null,
 
@@ -561,6 +615,33 @@ pub const Config = struct {
     /// 这些字段不在 worker 热路径中直接读取（仅在 init 阶段拷贝到 worker 本地配置）
     rt_max_tcp_conn: std.atomic.Value(u32) = .init(16384),
     rt_tcp_msl_ms: std.atomic.Value(u32) = .init(100),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_stats_sample_interval_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_stats_idle_sleep_us: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_heap_trim_interval_ms: std.atomic.Value(u32) = .init(15000),
+    rt_flow_ctrl_enabled: std.atomic.Value(u8) = .init(1),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_flow_ctrl_sample_interval_ms: std.atomic.Value(u32) = .init(10),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_gc_budget: std.atomic.Value(u32) = .init(512),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_gc_scan_limit: std.atomic.Value(u32) = .init(4096),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_terminal_timeout_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_reclaim_closed_force_timeout_ms: std.atomic.Value(u32) = .init(2000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_time_wait_reclaim_timeout_ms: std.atomic.Value(u32) = .init(1000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_ingress_pressure_idle_ms: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_ingress_pressure_expire_budget: std.atomic.Value(u32) = .init(128),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_cid_route_idle_ms: std.atomic.Value(u32) = .init(10000),
+    // allow-hardcoded: 运行时原子镜像默认值，与字段默认值保持一致
+    rt_cid_route_expire_budget: std.atomic.Value(u32) = .init(128),
 
     /// 提取结构化后端配置
     pub fn getBackendConfig(self: Config) BackendConfig {
@@ -602,7 +683,6 @@ pub const Config = struct {
             .affinity = self.affinity,
             .worker_mode = self.worker_mode,
             .rx_workers_per_queue = self.rx_workers_per_queue,
-            .rx_spsc = self.rx_spsc,
             .app_shard_protocol_owner = self.app_shard_protocol_owner,
             .app_shard_count = self.app_shard_count,
             .typed_tx_descriptor = self.typed_tx_descriptor,
@@ -611,9 +691,6 @@ pub const Config = struct {
             .worker_idle_sleep_min_us = self.worker_idle_sleep_min_us,
             .worker_idle_sleep_med_us = self.worker_idle_sleep_med_us,
             .worker_idle_sleep_max_ms = self.worker_idle_sleep_max_ms,
-            .adaptive_low_load_qps = self.adaptive_low_load_qps,
-            .adaptive_high_load_qps = self.adaptive_high_load_qps,
-            .adaptive_sample_interval_ms = self.adaptive_sample_interval_ms,
             .pressure_aware_rebalance = self.pressure_aware_rebalance,
             .pressure_aware_production_enable = self.pressure_aware_production_enable,
             .pressure_aware_health_window_ms = self.pressure_aware_health_window_ms,

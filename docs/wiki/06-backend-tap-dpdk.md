@@ -54,7 +54,7 @@ README 明确：DPDK「已实现（af_packet vdev），`rte_eth` 硬件路径待
 | `rx.zig` / `tx.zig` | `rte_eth_rx_burst` / `rte_eth_tx_burst` 路径 |
 | `numa.zig` | NUMA 感知 |
 | `packet_bridge.zig` | 报文桥接 |
-| `engine_driver.zig` / `counters.zig` / `debug.zig` / `types.zig` / `config.zig` | 引擎驱动 / 计数 / 调试 / 类型 / 配置 |
+| `counters.zig` / `debug.zig` / `types.zig` / `config.zig` | 计数 / 调试 / 类型 / 配置（原 `engine_driver.zig` 已随 NicQueueEngine 退役，2026-12-21） |
 
 ### 3. vdev 类型
 

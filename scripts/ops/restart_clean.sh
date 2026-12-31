@@ -10,6 +10,12 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
 fi
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ZLSTACK_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/build_common.sh
+source "${ZLSTACK_ROOT}/scripts/lib/build_common.sh"
+require_min_stack_kb 8192 || exit 1
+
 echo "[*] 停止旧进程..."
 pkill -9 zlwebserver || true
 pkill -9 zlstackd || true
@@ -30,7 +36,6 @@ export ZLSTACK_CONFIG_FILE="${ZLSTACK_ROOT}/zlstack.toml"
 export ZLSTACK_DAEMON=1
 export ZLSTACK_BACKEND=af_xdp
 export ZLSTACK_AF_XDP_SIM=false
-export ZLSTACK_RX_SPSC=true
 export ZLSTACK_APP_SHARD_PROTOCOL_OWNER=true
 export ZLSTACK_TYPED_TX_DESCRIPTOR=true
 export ZLSTACK_ADAPTIVE_POLL_WAKE="${ZLSTACK_ADAPTIVE_POLL_WAKE:-1}"

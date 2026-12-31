@@ -9,6 +9,7 @@ const mpsc_queue = @import("../runtime/core/mpsc_queue.zig");
 const object_identity = @import("../runtime/core/object_identity.zig");
 const app_tx_copy = @import("app_tx_copy.zig");
 const zlink = @import("zlink");
+const swallowed = @import("../common/swallowed.zig");
 
 pub const MAX_PAYLOAD_BYTES: usize = app_tx_copy.MAX_PAYLOAD_BYTES;
 pub const MAILBOX_CAPACITY: usize = app_tx_copy.MAILBOX_CAPACITY;
@@ -101,12 +102,31 @@ pub const Mailbox = struct {
     }
 
     pub fn push(self: *Mailbox, descriptor: TypedTxDescriptor) bool {
-        if (!self.queue.push(descriptor)) {
-            _ = self.dropped_full.fetchAdd(1, .monotonic);
-            return false;
+        // pushDetailed 的 .contended 是瞬时自旋锁竞争，不代表队列已满；
+        // 直接按失败丢弃会把响应包交给 TCP/QUIC 重传放大尾延迟。竞争时让出后重试。
+        var retries: usize = 0;
+        while (true) {
+            switch (self.queue.pushDetailed(descriptor)) {
+                .ok => {
+                    _ = self.enqueued.fetchAdd(1, .monotonic);
+                    return true;
+                },
+                .full => {
+                    _ = self.dropped_full.fetchAdd(1, .monotonic);
+                    return false;
+                },
+                .contended => {
+                    retries += 1;
+                    if (retries < 8) {
+                        std.atomic.spinLoopHint();
+                    } else {
+                        std.Thread.yield() catch {
+                            swallowed.note(.thread_yield);
+                        };
+                    }
+                },
+            }
         }
-        _ = self.enqueued.fetchAdd(1, .monotonic);
-        return true;
     }
 
     pub fn popBatch(self: *Mailbox, out: []TypedTxDescriptor) usize {

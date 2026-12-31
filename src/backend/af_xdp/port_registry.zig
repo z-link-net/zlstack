@@ -572,7 +572,6 @@ test "port_registry: failed UDP release restores both maps and can retry" {
     try std.testing.expect(registry.debugRef(18953) == null);
 }
 
-
 test "port_registry: failed shared UDP release restores TCP and UDP mask" {
     var fault = FailReleaseOps{ .maps = TestMapOps.init(std.testing.allocator) };
     defer fault.maps.deinit();
@@ -590,7 +589,6 @@ test "port_registry: failed shared UDP release restores TCP and UDP mask" {
     try std.testing.expectEqual(PortProtocol.tcp.mask(), try fault.maps.redirectEntry(18954));
     try registry.releaseProtocol(18954, .listen, .tcp);
 }
-
 
 test "port_registry: failed rollback is reported and retains the reference" {
     var fault = FailReleaseOps{ .maps = TestMapOps.init(std.testing.allocator) };
@@ -651,7 +649,6 @@ test "port_registry: first claim preserves an orphan redirect" {
     try std.testing.expect(registry.debugRef(18958) == null);
 }
 
-
 test "port_registry: failed first-claim rollback never deletes foreign redirect" {
     var fault = FailReleaseOps{ .maps = TestMapOps.init(std.testing.allocator) };
     defer fault.maps.deinit();
@@ -707,7 +704,6 @@ test "port_registry: two registries do not overwrite an active owner" {
     try second.acquireProtocol(18961, .listen, .udp);
     try second.releaseProtocol(18961, .listen, .udp);
 }
-
 
 test "port_registry: incomplete stale claim cannot delete an existing redirect" {
     var maps = TestMapOps.init(std.testing.allocator);

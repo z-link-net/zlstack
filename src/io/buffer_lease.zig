@@ -246,6 +246,28 @@ test "buffer_lease: buffer lease rejects completion before TX and after reclaim"
     try std.testing.expectError(error.AlreadyReleased, lease.release(6));
 }
 
+test "buffer_lease: delayed DMA completion and duplicate completion are fail-closed" {
+    var lease = BufferLease.init(18);
+    var authority = lease_state.CompletionClaimAuthority.init();
+    const claim = authority.handle();
+    try lease.attachCompletionClaimAuthority(claim);
+    try lease.transfer(.free, .rx, 1);
+    try lease.transfer(.rx, .protocol, 2);
+    try lease.transfer(.protocol, .tx, 3);
+    // App may release its producer reference while DMA still owns the TX lease.
+    try lease.transfer(.tx, .completion, 4);
+    try claim.claim(lease.lease_id);
+    try std.testing.expectError(error.DuplicateCompletion, claim.claim(lease.lease_id));
+    try lease.releaseAfterCompletion(lease.lease_id);
+    try std.testing.expectEqual(Owner.free, lease.owner);
+    try std.testing.expectError(error.DuplicateCompletion, claim.claim(lease.lease_id));
+    try std.testing.expectError(error.AlreadyReleased, lease.release(6));
+    // A reused lease has a new generation and cannot accept the delayed old claim.
+    try lease.transfer(.free, .rx, lease.lease_id);
+    try std.testing.expect(lease.generation > 0);
+    try std.testing.expectError(error.DuplicateCompletion, claim.claim(lease.lease_id - 1));
+}
+
 test "buffer_lease: buffer lease RX handoff preserves generation and physical owner" {
     var lease = BufferLease.init(9);
     lease.owner_queue = 3;

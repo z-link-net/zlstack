@@ -1913,7 +1913,7 @@ if [[ "$DO_BUILD" == "true" ]]; then
     log_info "zlstack 构建成功"
 
     echo "  [2/2] Building zlwebserver..."
-    if ! (cd "$ZLWEB_DIR" && zig build $BUILD_OPTIMIZE -Denable-zlstack=true -Dhttp3=true -Dtrace=true 2>&1 | tail -5); then
+    if ! (cd "$ZLWEB_DIR" && zig build $BUILD_OPTIMIZE -Denable-zlstack=true -Dhttp3=true 2>&1 | tail -5); then
         log_error "zlwebserver 构建失败"
         exit 1
     fi

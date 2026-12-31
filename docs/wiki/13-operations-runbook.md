@@ -10,7 +10,7 @@
 - **systemd**：模板 [scripts/zlstack.service.example](../../scripts/zlstack.service.example) / [zlwebserver/scripts/zlwebserver.service.example](../../../zlwebserver/scripts/zlwebserver.service.example)，安装脚本 [scripts/ops/install_systemd.sh](../../scripts/ops/install_systemd.sh)
   - **XDP 挂载与非 root 隔离**：`zlstack.service` 通过带 `+` 前缀的 `ExecStartPre=+` 以 root 执行网卡队列/环初始化（读取 `/etc/zlstack/zlstack.env` 的 `ZLSTACK_IFACE`、`ZLSTACK_QUEUES`、`ZLSTACK_RING_ENTRIES`）与 `build_bpf.sh mount $ZLSTACK_IFACE plugin`，随后以非 root 用户 `zlstack`（配合 `AmbientCapabilities` + `LimitMEMLOCK=infinity`）运行 `zlstackd`；停止时由 `ExecStopPost=+` 卸载 XDP。
   - **应用层热重启**：`zlwebserver` 与 `zlstackd` 通过 `/run/zlstack/zlstack.sock` 解耦，升级应用层或调整 `zlwebserver.toml` 时直接 `systemctl restart zlwebserver` 即可，**无需重启 `zlstackd` 或重挂 XDP**。
-  - **数据面动态调参 vs 重启**：`runtime` 参数（如 `zlink.tcp_msl_ms`、`log.level`、`zlink.max_tcp_conn` 缩容）可通过 `zlstack-cli sysctl` 在线调整；拓扑/UMEM/队列类参数（`restart_required`）需修改 `zlstack.toml` 后 `systemctl restart zlstack`。
+  - **数据面动态调参 vs 重启**：`runtime` 参数（如 `zlink.tcp_msl_ms`、`log.level`、`zlink.max_tcp_conn` 缩容，以及 `stats.*` / `zlink.flow_ctrl_*` / `global.reclaim_*` / `global.ingress_pressure_*` / `global.cid_route_*` 等热路径原子旋钮）可通过 `zlstack-cli sysctl` 在线调整；拓扑/UMEM/队列类参数（`restart_required`）需修改 `zlstack.toml` 后 `systemctl restart zlstack`。
 
 ## 2. 常用启停
 

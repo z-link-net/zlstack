@@ -187,6 +187,12 @@ pub const Queue = struct {
         return n;
     }
 
+    /// 只判断队列是否有待处理事件（无锁）。供每轮热路径门控使用，
+    /// 避免 len() 在非空时获取互斥锁的开销。
+    pub fn hasPending(self: *const Queue) bool {
+        return @as(*const volatile usize, &self.head).* != @as(*const volatile usize, &self.tail).*;
+    }
+
     // 获取队列中待处理事件的数量
     pub fn len(self: *const Queue) usize {
         if (@as(*const volatile usize, &self.head).* == @as(*const volatile usize, &self.tail).*) return 0;

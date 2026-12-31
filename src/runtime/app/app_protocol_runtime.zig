@@ -3,6 +3,7 @@
 //! 本类型有意不拥有任何物理 Queue、AppIoLane、XSK、UMEM、后端上下文或环。
 //! 物理 TX 通过后续的 TxEnvelope sink 消费；协议状态保持在本 AppRuntime 本地。
 const std = @import("std");
+const bootstrap = @import("../core/bootstrap.zig");
 const config = @import("../../config.zig");
 const util = @import("../../common/util.zig");
 const completion = @import("../../core/completion.zig");
@@ -202,7 +203,7 @@ threadlocal var protocol_lock_acquired_caller: ?lock_metrics.Caller = null;
 pub const AppProtocolRuntime = struct {
     app: AppRuntimeHandle,
     /// 创建时的配置快照。绑定到本实例，使运行时及其拆出的 I/O 模块
-    /// 永不直接读取 `config.global`。
+    /// 永不直接读取 `bootstrap.config()`。
     cfg: config.Config,
     /// AppRuntime 内的 AppShard 索引。并入不透明 ABI 对象绑定，
     /// 使每分片会话/连接槽永不碰撞。
@@ -220,6 +221,9 @@ pub const AppProtocolRuntime = struct {
     completion_user_data: ?*anyopaque = null,
     reclaim_conn_fn: ?ReclaimConnFn = null,
     reclaim_conn_user_data: ?*anyopaque = null,
+    /// D3.6: close 命令 barrier；返回 true 时暂不执行该连接 close，等待前序 TX 消费。
+    close_barrier_fn: ?*const fn (user_data: ?*anyopaque, shard_index: u16, conn_id: u64) bool = null,
+    close_barrier_user_data: ?*anyopaque = null,
     protocol_lock: std.atomic.Mutex = .unlocked,
     lock_stats: lock_metrics.LockMetrics = .{},
     /// 同步命令在完成前由调用方以值方式拥有；有界队列只转移指针，
@@ -271,6 +275,7 @@ pub const AppProtocolRuntime = struct {
             .command_lane = command_lane,
             .arp_probes = try ArpProbeTable.init(@intFromPtr(self), @as(u64, cfg.arp_probe_timeout_ms) * std.time.ns_per_ms),
         };
+        self.owned_packets.cfg = &self.cfg;
         // 预分配建立突发事件积压哈希表
         try self.deferred_events.ensureTotalCapacity(@max(cfg.deferred_event_capacity, 1));
         return self;
@@ -401,6 +406,22 @@ pub const AppProtocolRuntime = struct {
         const zconn = session.zlink_conn orelse return true;
         const engine = self.context.protocolEngine() orelse return true;
         return engine.hasReadablePackets(zconn);
+    }
+
+    pub fn connPeerInfo(self: *AppProtocolRuntime, handle: u64) @import("../../core/conn.zig").PeerInfo {
+        self.lockProtocol();
+        defer self.unlockProtocol();
+        const conn_id = self.decodeObject(handle, .conn) catch return .{};
+        const session = self.context.sessions.getConn(conn_id) orelse return .{};
+        var info = @import("../../core/conn.zig").PeerInfo{ .generation = session.generation };
+        if (session.zlink_conn) |zconn| {
+            if (self.context.protocolEngine()) |engine| {
+                if (engine.getPeerAddr(zconn)) |pn| {
+                    info = @import("../../core/conn.zig").peerInfoFromZlinkAddr(pn.family, pn.ip4, pn.ip6, pn.port, session.generation);
+                } else |_| {}
+            }
+        }
+        return info;
     }
 
     pub fn connConnectedAt(self: *AppProtocolRuntime, handle: u64) ?u64 {
@@ -554,6 +575,10 @@ pub const AppProtocolRuntime = struct {
         return app_protocol_send.sendLocked(self, handle, data);
     }
 
+    pub fn sendResolvedLocked(self: *AppProtocolRuntime, conn_id: u64, data: []const u8) !usize {
+        return app_protocol_send.sendResolvedLocked(self, conn_id, data);
+    }
+
     pub fn sendTo(self: *AppProtocolRuntime, handle_or_port: u64, dst_ip: u32, dst_port: u16, data: []const u8) !usize {
         return app_protocol_send.sendTo(self, handle_or_port, dst_ip, dst_port, data);
     }
@@ -620,6 +645,25 @@ pub const AppProtocolRuntime = struct {
     /// producer 引用，完成归还时由 LentTxMailbox 归还路径 release。
     pub fn sendLentLocked(self: *AppProtocolRuntime, app: *uds_app.App, handle: u64, chunk_idx: u32, generation: u32, data: []const u8) !SendLentResult {
         return app_protocol_io.sendLentLocked(self, app, handle, chunk_idx, generation, data);
+    }
+
+    pub fn sendLentResolvedLocked(self: *AppProtocolRuntime, app: *uds_app.App, conn_id: u64, chunk_idx: u32, generation: u32, data: []const u8) !SendLentResult {
+        return app_protocol_io.sendLentResolvedLocked(self, app, conn_id, chunk_idx, generation, data);
+    }
+
+    /// 仅供 owner 内已校验 lend 分区和载荷切片的直消费路径使用；租约状态仍逐次核验。
+    pub fn sendLentPreparedLocked(
+        self: *AppProtocolRuntime,
+        app: *uds_app.App,
+        conn_id: u64,
+        chunk_idx: u32,
+        generation: u32,
+        lend_queue: u32,
+        physical_queue: u32,
+        umem: []u8,
+        data: []const u8,
+    ) !SendLentResult {
+        return app_protocol_io.sendLentPreparedLocked(self, app, conn_id, chunk_idx, generation, lend_queue, physical_queue, umem, data);
     }
 
     /// 向 AppShard 属主提交一次同步发送。生产者保留输入切片直到本函数返回，
@@ -734,14 +778,19 @@ pub const AppProtocolRuntime = struct {
         return protocol_command_lane.drainProtocolCommands(self, budget);
     }
 
+    pub fn setCloseBarrier(
+        self: *AppProtocolRuntime,
+        barrier_fn: ?*const fn (user_data: ?*anyopaque, shard_index: u16, conn_id: u64) bool,
+        user_data: ?*anyopaque,
+    ) void {
+        self.close_barrier_fn = barrier_fn;
+        self.close_barrier_user_data = user_data;
+    }
+
     /// App worker 空闲路径使用的非阻塞探测，用于判断已注册的睡眠
     /// 是否仍可能存在未排空的命令边沿。
     pub fn hasPendingProtocolCommands(self: *AppProtocolRuntime) bool {
         return !self.command_lane.queue.isEmpty();
-    }
-
-    pub fn finishProtocolCommandWake(self: *AppProtocolRuntime) void {
-        protocol_command_lane.finishProtocolCommandWake(self);
     }
 
     pub fn rejectPendingProtocolCommands(self: *AppProtocolRuntime) void {
@@ -1122,10 +1171,15 @@ pub const AppProtocolRuntime = struct {
     }
 
     pub fn lockProtocol(self: *AppProtocolRuntime) void {
+        // 调用方角色在获取时一次读取（threadlocal），P0 诊断与既有锁统计共用同一角色。
+        const caller = lock_metrics.currentCaller();
+        // P0 诊断：记录未持有 execution owner 的协议锁路径（例如 IO/UDS/mgmt 读取），
+        // 仅做 TLS 读取与采样计数，不改变锁语义。
+        if (!self.context.executionHeldByCurrentThread()) {
+            self.context.noteLockWithoutExecution(@returnAddress(), @intFromEnum(caller));
+        }
         const sample_hold = (protocol_lock_sample_tick & PROTOCOL_LOCK_SAMPLE_MASK) == 0;
         protocol_lock_sample_tick +%= 1;
-        // 调用方角色在获取时一次读取（threadlocal），下面三类计数均按它落组。
-        const caller = lock_metrics.currentCaller();
         const caller_stats = &self.lock_stats.by_caller[@intFromEnum(caller)];
         if (!self.protocol_lock.tryLock()) {
             _ = self.lock_stats.contended_acquires.fetchAdd(1, .monotonic);
@@ -1199,3 +1253,33 @@ pub const AppProtocolRuntime = struct {
         };
     }
 };
+
+test "app_protocol_runtime: close barrier defers close until copy TX pending clears" {
+    const testing = std.testing;
+    const cfg = config.Config{ .backend = .tap };
+    const runtime = try AppProtocolRuntime.create(testing.allocator, try AppRuntimeHandle.init(0x8022, 1), 0, cfg);
+    defer runtime.deinit();
+    const Barrier = struct {
+        var block: bool = true;
+        fn check(_: ?*anyopaque, shard_index: u16, conn_id: u64) bool {
+            _ = shard_index;
+            _ = conn_id;
+            return block;
+        }
+    };
+    Barrier.block = true;
+    runtime.setCloseBarrier(Barrier.check, null);
+    runtime.enableProtocolCommandLane();
+    defer runtime.disableProtocolCommandLane();
+
+    var command = ProtocolCommand{ .kind = .close, .handle = 0x1234, .data = &.{} };
+    try runtime.enqueueProtocolCommand(&command);
+    try testing.expectEqual(@as(usize, 0), try runtime.drainProtocolCommands(8));
+    try testing.expect(!command.done.load(.acquire));
+    try testing.expect(runtime.hasPendingProtocolCommands());
+
+    Barrier.block = false;
+    try testing.expectEqual(@as(usize, 1), try runtime.drainProtocolCommands(8));
+    try testing.expect(command.done.load(.acquire));
+    try testing.expect(command.result_error != null);
+}

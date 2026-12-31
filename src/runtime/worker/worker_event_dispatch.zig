@@ -119,9 +119,9 @@ pub fn processSingleEvent(self: *AppRuntimeWorker, ev: zlink.Event) !?completion
                         session_conn.noteTerminal(.closed);
                         const has_app = blk: {
                             if (self.shard_idx < uds_state.MAX_SHARDS and id < uds_state.MAX_CONNS_PER_SHARD) {
-                                conn_state.conn_apps_locks[self.shard_idx].lock();
-                                defer conn_state.conn_apps_locks[self.shard_idx].unlock();
-                                break :blk conn_state.conn_apps[self.shard_idx][id] != null;
+                                conn_state.tables.conn_apps_locks[self.shard_idx].lock();
+                                defer conn_state.tables.conn_apps_locks[self.shard_idx].unlock();
+                                break :blk conn_state.tables.conn_apps[self.shard_idx][id] != null;
                             }
                             break :blk false;
                         };

@@ -95,7 +95,7 @@ pub const IoPlane = struct {
         while (self.is_running.load(.acquire)) {
             // 自适应休眠：交由内层 zig_api.waitOn 根据 shard.last_rx_ns 与 io_idle_block_us
             // 进行时间自适应衰减（MTL 活跃窗口）与分级退避，避免瞬时无包误入 1ms 内核阻塞。
-            _ = zig_api.waitOn(worker_id, 0) catch |err| {
+            _ = zig_api.waitOnNoCompletionDepth(worker_id, 0) catch |err| {
                 std.log.err("IO Plane worker {} waitOn failed: {any}", .{ worker_id, err });
                 os_compat.time.sleepMs(1);
                 continue;

@@ -23,10 +23,32 @@ test "config_defaults: stage budgets are independent bounded defaults" {
     const cfg = Config{};
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_poll_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.rx_route_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.rx_owner_command_budget);
     try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
     try std.testing.expectEqual(@as(u32, 256), cfg.tx_submit_budget);
+    try std.testing.expectEqual(@as(u32, 256 * 1024), cfg.tx_submit_budget_bytes);
+    try std.testing.expectEqual(@as(u32, 200), cfg.tx_submit_budget_time_us);
+    try std.testing.expectEqual(@as(u32, 50), cfg.shard_direct_pending_retry_us);
+    // D7.6 回滚默认：Shard-Direct 默认关闭，显式环境变量才启用。
     try std.testing.expectEqual(@as(u32, 256), cfg.reclaim_budget);
+    // D1.7 冻结的 per-owner 默认预算。
+    try std.testing.expectEqual(@as(u32, 32768), cfg.worker_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.rx_poll_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.rx_route_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.rx_owner_command_budget);
+    try std.testing.expectEqual(@as(u32, 512), cfg.protocol_ingest_budget);
+    try std.testing.expectEqual(@as(u32, 128), cfg.engine_event_budget);
+    try std.testing.expectEqual(@as(u32, 128), cfg.timer_budget);
+    try std.testing.expectEqual(@as(u32, 256), cfg.shm_delivery_budget);
+    try std.testing.expectEqual(@as(u32, 50), cfg.advance_time_budget_us);
+    try std.testing.expectEqual(@as(u32, 64), cfg.reclaim_micro_budget);
+    try std.testing.expectEqual(@as(u32, 4096), cfg.reclaim_full_budget);
+    try std.testing.expectEqual(@as(u32, 512), cfg.reclaim_gc_budget);
+    try std.testing.expectEqual(@as(u32, 500), cfg.app_rx_drain_budget_us);
+    try std.testing.expectEqual(@as(u32, 1024), cfg.completion_scan_budget);
+    try std.testing.expectEqual(@as(u32, 64), cfg.adaptive_min_budget);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.adaptive_max_budget);
     try std.testing.expect(cfg.advance_time_budget_us > 0);
 }
 
@@ -34,10 +56,11 @@ test "config_defaults: stage budgets load from global TOML" {
     var cfg = Config{};
     try parseToml(
         std.testing.allocator,
-        "[global]\nrx_poll_budget = 17\nprotocol_ingest_budget = 23\nadvance_time_budget_us = 7\n",
+        "[global]\nrx_poll_budget = 17\nrx_owner_command_budget = 19\nprotocol_ingest_budget = 23\nadvance_time_budget_us = 7\n",
         &cfg,
     );
     try std.testing.expectEqual(@as(u32, 17), cfg.rx_poll_budget);
+    try std.testing.expectEqual(@as(u32, 19), cfg.rx_owner_command_budget);
     try std.testing.expectEqual(@as(u32, 23), cfg.protocol_ingest_budget);
     try std.testing.expectEqual(@as(u32, 7), cfg.advance_time_budget_us);
 }
@@ -103,11 +126,102 @@ test "config_defaults: runtime timeout and backoff knobs are configurable" {
     try std.testing.expectEqual(@as(u32, 30000), cfg.heap_trim_interval_ms);
 }
 
+test "config_defaults: pull-only idle bounds are configurable" {
+    const defaults = Config{};
+    try std.testing.expectEqual(@as(u32, 250), defaults.rx_pull_short_idle_us);
+    try std.testing.expectEqual(@as(u32, 1), defaults.rx_pull_deep_idle_ms);
+    try std.testing.expectEqual(@as(u32, 8), defaults.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 16), defaults.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 64), defaults.worker_idle_deep_rounds);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[global]\nrx_pull_short_idle_us = 125\nrx_pull_deep_idle_ms = 3\n",
+        &cfg,
+    );
+    try std.testing.expectEqual(@as(u32, 125), cfg.rx_pull_short_idle_us);
+    try std.testing.expectEqual(@as(u32, 3), cfg.rx_pull_deep_idle_ms);
+
+    var tuned = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[global]\napp_shard_engine_probe_interval_rounds = 4\nworker_idle_medium_rounds = 8\nworker_idle_deep_rounds = 32\n",
+        &tuned,
+    );
+    try std.testing.expectEqual(@as(u32, 4), tuned.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 8), tuned.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 32), tuned.worker_idle_deep_rounds);
+}
+
+test "config_defaults: af_xdp scheduling knobs are configurable" {
+    const defaults = Config{};
+    try std.testing.expect(defaults.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 64), defaults.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 256), defaults.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 1024), defaults.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 32), defaults.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 1000), defaults.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 100000), defaults.af_xdp_idle_wakeup_interval_us);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[af_xdp]\nsched_yield_enabled = false\nsched_yield_quiet_streak = 128\nsched_yield_quiet_interval = 512\nsched_yield_active_interval = 2048\nnapi_kick_interval_rounds = 64\nnapi_kick_min_interval_us = 2000\nidle_wakeup_interval_us = 200000\n",
+        &cfg,
+    );
+    try std.testing.expect(!cfg.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 128), cfg.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 512), cfg.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 64), cfg.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 200000), cfg.af_xdp_idle_wakeup_interval_us);
+}
+
+test "config_defaults: hot path knobs load from environment" {
+    _ = setenv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS", "12", 1);
+    _ = setenv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS", "24", 1);
+    _ = setenv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS", "96", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED", "false", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK", "96", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL", "512", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL", "2048", 1);
+    _ = setenv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS", "64", 1);
+    _ = setenv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US", "2000", 1);
+    _ = setenv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US", "200000", 1);
+    defer {
+        _ = unsetenv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS");
+        _ = unsetenv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS");
+        _ = unsetenv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL");
+        _ = unsetenv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS");
+        _ = unsetenv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US");
+        _ = unsetenv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US");
+    }
+    const cfg = load(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 12), cfg.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 24), cfg.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 96), cfg.worker_idle_deep_rounds);
+    try std.testing.expect(!cfg.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 96), cfg.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 512), cfg.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 64), cfg.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 200000), cfg.af_xdp_idle_wakeup_interval_us);
+}
+
 test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
     const cfg_default = Config{};
     try std.testing.expectEqual(@as(u32, 5000), cfg_default.io_idle_deep_block_ms);
     try std.testing.expectEqual(@as(u32, 1), cfg_default.io_idle_poll_timeout_s);
     try std.testing.expectEqual(@as(u32, 5), cfg_default.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 250), cfg_default.io_idle_poll_timeout_us);
+    try std.testing.expectEqual(@as(u32, 0), cfg_default.io_idle_deep_poll_timeout_us);
     try std.testing.expectEqual(@as(u32, 100), cfg_default.io_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 5), cfg_default.processing_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 1000), cfg_default.processing_idle_sleep_us);
@@ -124,6 +238,8 @@ test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
         \\io_idle_deep_block_ms = 3000
         \\io_idle_poll_timeout_s = 2
         \\io_idle_deep_poll_timeout_s = 4
+        \\io_idle_poll_timeout_us = 300
+        \\io_idle_deep_poll_timeout_us = 0
         \\io_cleanup_interval_ms = 50
         \\processing_cleanup_interval_ms = 8
         \\processing_idle_sleep_us = 500
@@ -144,6 +260,8 @@ test "config_defaults: io/mgmt/queue runtime knobs are configurable" {
     try std.testing.expectEqual(@as(u32, 3000), cfg.io_idle_deep_block_ms);
     try std.testing.expectEqual(@as(u32, 2), cfg.io_idle_poll_timeout_s);
     try std.testing.expectEqual(@as(u32, 4), cfg.io_idle_deep_poll_timeout_s);
+    try std.testing.expectEqual(@as(u32, 300), cfg.io_idle_poll_timeout_us);
+    try std.testing.expectEqual(@as(u32, 0), cfg.io_idle_deep_poll_timeout_us);
     try std.testing.expectEqual(@as(u32, 50), cfg.io_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 8), cfg.processing_cleanup_interval_ms);
     try std.testing.expectEqual(@as(u32, 500), cfg.processing_idle_sleep_us);
@@ -386,16 +504,25 @@ test "config_defaults: resource capacity defaults and TOML parsing" {
     const cfg_default = Config{};
     try std.testing.expectEqual(@as(usize, 65536), cfg_default.flow_table_capacity);
     try std.testing.expectEqual(@as(usize, 2048), cfg_default.app_tx_mailbox_capacity);
+    try std.testing.expectEqual(@as(u32, 4096), cfg_default.app_tx_quantum_bytes);
+    try std.testing.expectEqual(@as(u32, 16384), cfg_default.app_tx_deficit_cap_bytes);
+    try std.testing.expectEqual(@as(u32, 8192), cfg_default.app_tx_max_burst_bytes);
+    try std.testing.expectEqual(@as(u16, 1), cfg_default.app_tx_default_weight);
+    try std.testing.expectEqual(@as(u32, 8), cfg_default.app_tx_control_reserved_packets);
+    try std.testing.expectEqual(@as(u32, 16 * 1024), cfg_default.app_tx_control_reserved_bytes);
     try std.testing.expectEqual(@as(usize, 16384), cfg_default.lent_tx_mailbox_capacity);
 
     var cfg = Config{};
     try parseToml(
         std.testing.allocator,
-        "[global]\nflow_table_capacity = 32768\napp_tx_mailbox_capacity = 1024\nlent_tx_mailbox_capacity = 8192\n",
+        "[global]\nflow_table_capacity = 32768\napp_tx_mailbox_capacity = 1024\napp_tx_quantum_bytes = 2048\napp_tx_default_weight = 3\napp_tx_control_reserved_packets = 4\nlent_tx_mailbox_capacity = 8192\n",
         &cfg,
     );
     try std.testing.expectEqual(@as(usize, 32768), cfg.flow_table_capacity);
     try std.testing.expectEqual(@as(usize, 1024), cfg.app_tx_mailbox_capacity);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.app_tx_quantum_bytes);
+    try std.testing.expectEqual(@as(u16, 3), cfg.app_tx_default_weight);
+    try std.testing.expectEqual(@as(u32, 4), cfg.app_tx_control_reserved_packets);
     try std.testing.expectEqual(@as(usize, 8192), cfg.lent_tx_mailbox_capacity);
 }
 
@@ -656,4 +783,46 @@ test "config_defaults: af_xdp preflight validates queue count and ring power-of-
 
     cfg.af_xdp_fill_entries = 0;
     try std.testing.expectError(error.InvalidRingEntries, config.checkAfXdpRingBudget(cfg));
+}
+
+test "config_defaults: tcp_defer_pure_ack 默认关闭" {
+    // 默认必须 false：保持既有"TX 环为空即立即发独立纯 ACK"的行为不变。
+    const cfg_default = Config{};
+    try std.testing.expectEqual(false, cfg_default.tcp_defer_pure_ack);
+    try std.testing.expectEqual(true, cfg_default.tcp_enable_delayed_ack);
+}
+
+test "config_defaults: tcp_defer_pure_ack 可经 [zlink] TOML 双向设置" {
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        \\[zlink]
+        \\tcp_defer_pure_ack = true
+        \\
+    ,
+        &cfg,
+    );
+    try std.testing.expectEqual(true, cfg.tcp_defer_pure_ack);
+
+    // 也能显式关闭（覆盖先前已为 true 的值）。
+    var cfg_off = Config{};
+    cfg_off.tcp_defer_pure_ack = true;
+    try parseToml(
+        std.testing.allocator,
+        \\[zlink]
+        \\tcp_defer_pure_ack = false
+        \\
+    ,
+        &cfg_off,
+    );
+    try std.testing.expectEqual(false, cfg_off.tcp_defer_pure_ack);
+}
+
+test "config_defaults: tcp_defer_pure_ack 可经 ZLSTACK_TCP_DEFER_PURE_ACK 覆盖" {
+    // 环境变量优先级高于 TOML：applyEnvFieldOverrides 按字段名程序化拼出
+    // ZLSTACK_<字段名大写>，因此新增字段无需手写 env 解析即自动可覆盖。
+    _ = setenv("ZLSTACK_TCP_DEFER_PURE_ACK", "1", 1);
+    defer _ = unsetenv("ZLSTACK_TCP_DEFER_PURE_ACK");
+    const cfg_env = load(std.testing.allocator);
+    try std.testing.expectEqual(true, cfg_env.tcp_defer_pure_ack);
 }

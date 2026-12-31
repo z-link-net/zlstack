@@ -289,6 +289,41 @@ EOF
     printf 'audit_app_ipc_deps self-test passed\n'
 }
 
+
+# ─── 配置直读边界（ServerContext 阶段 4 收尾）───
+# 数据面/控制面/ABI/可观测性不得直接调用 bootstrap.config()/configMut()/
+# serverContext()；统一经 src/config_access.zig（或 UDS 的 cfg_injection 转发）
+# 读取注入配置。仅允许 bootstrap.zig 定义与测试文件例外（fail-closed）。
+audit_config_boundary() {
+    local root="$1" violations="" file scan
+    while IFS= read -r file; do
+        [[ "$file" == "$SCRIPT_PATH" ]] && continue
+        scan="${file#"$root"/}"
+        case "$scan" in
+            src/runtime/core/bootstrap.zig|src/config_access.zig|src/ipc/uds/cfg_injection.zig|*_test.zig|src/tests/*) continue ;;
+        esac
+        while IFS= read -r hit; do
+            [[ -z "$hit" ]] && continue
+            # 跳过纯注释行（注释中的说明不算直读）
+            local body
+            body="${hit#*:*:}"
+            body="${body#"${body%%[![:space:]]*}"}"
+            case "$body" in
+                //*|*"///"*|"*"*) continue ;;
+            esac
+            violations+="${hit}"$'\n'
+        done < <(grep -nE 'bootstrap\.config\(\)|bootstrap\.configMut\(\)|serverContext\(\)' "$file" 2>/dev/null || true)
+    done < <(find "$root/src" -type f -name '*.zig' -print | sort)
+    printf '\n[config_boundary] direct bootstrap.config/configMut/serverContext in non-boundary files\n'
+    if [[ -z "$violations" ]]; then
+        printf '  status: clean (all config reads go through config_access / cfg_injection)\n'
+        return 0
+    fi
+    printf '%s' "$violations" | sed "s|^$root/||"
+    printf '  status: VIOLATION -> inject cfg or use config_access.get()/getMut()\n' >&2
+    return 1
+}
+
 main() {
     local strict=false
     case "${1:-}" in
@@ -319,6 +354,8 @@ main() {
     audit_zlink_boundary "$ROOT_DIR"
     # 数据面禁 std.Io.Future：fail-closed 固化双层并发模型边界。
     audit_data_plane_no_future "$ROOT_DIR"
+    # 配置直读边界（ServerContext 阶段 4）：非边界文件不得直读 bootstrap 配置。
+    audit_config_boundary "$ROOT_DIR"
 }
 
 main "$@"

@@ -13,6 +13,19 @@ const rx_spsc = @import("../../io/rx_spsc_lane.zig");
 const LaneMutex = @import("../../ipc/uds/app.zig").Mutex;
 const swallowed = @import("../../common/swallowed.zig");
 
+/// §12.73: 绑定索引/游标推进不用 `% binding_count`（runtime 除数触发硬件
+/// div，app worker RX 排空热循环内每次扫描与弹出各执行一次）。入口已归一化
+/// 且 offset < binding_count，单次比较减法即可等价取模。
+inline fn bindingIndex(cursor: usize, offset: usize, binding_count: usize) usize {
+    const sum = cursor + offset;
+    return if (sum >= binding_count) sum - binding_count else sum;
+}
+
+inline fn nextBindingCursor(index: usize, binding_count: usize) usize {
+    const next = index + 1;
+    return if (next >= binding_count) next - binding_count else next;
+}
+
 pub const LaneError = error{
     OwnerUnavailable,
     OwnerContextMismatch,
@@ -20,9 +33,9 @@ pub const LaneError = error{
     LaneNotBound,
     QueueMismatch,
     RuntimeMismatch,
+    LaneFull,
     MailboxFull,
     InvalidEnvelope,
-    SpscDisabled,
     LaneBusy,
 };
 
@@ -53,6 +66,7 @@ pub const AppRuntimeBackendBindings = struct {
 
     pub const SpscPop = struct {
         source: *queue_runtime_mod.AppIoLane,
+        // 值存储：pop 后 SPSC 槽即被释放/可复用，绝不能持指针。
         envelope: rx_envelope.RxEnvelope,
     };
 
@@ -87,11 +101,12 @@ pub const AppRuntimeBackendBindings = struct {
     stable_bindings: std.ArrayList(*Binding),
     bindings: [MAX_BINDINGS]?*Binding = [_]?*Binding{null} ** MAX_BINDINGS,
     binding_count: std.atomic.Value(usize) = .init(0),
-    rx_spsc_enabled: bool = false,
     rx_spsc_capacity: usize = 2048,
     rx_spsc_shard_count: usize = 1,
-    /// 聚合的 reserved/committed/canceled SPSC 槽位计数，
-    /// 仅用作空轮检查的 O(1) 调度提示。
+    /// 每个 shard 的 reserved/committed/canceled SPSC 槽位计数，
+    /// 仅用作空轮检查的调度提示。聚合深度在诊断读取时按 shard 求和，
+    /// 避免每个 RX reserve/pop 都额外争用一个全局 cache line。
+    /// `init` 的无 shard slice 兼容构造仍使用 legacy 聚合槽位。
     rx_spsc_ready_depth: std.atomic.Value(usize) = .init(0),
     rx_spsc_ready_depth_by_shard: []std.atomic.Value(usize) = &.{},
     rx_schedule_rounds: std.atomic.Value(u64) = .init(0),
@@ -107,30 +122,17 @@ pub const AppRuntimeBackendBindings = struct {
         };
     }
 
-    pub fn initWithRxSpsc(
-        allocator: std.mem.Allocator,
-        target: app_handle.AppRuntimeHandle,
-        enabled: bool,
-        capacity: usize,
-    ) Self {
-        return initWithRxSpscForShards(allocator, target, enabled, capacity, 1);
-    }
-
     pub fn initWithRxSpscForShards(
         allocator: std.mem.Allocator,
         target: app_handle.AppRuntimeHandle,
-        enabled: bool,
         capacity: usize,
         shard_count: usize,
     ) Self {
         var result = init(allocator, target);
-        result.rx_spsc_enabled = enabled;
         result.rx_spsc_capacity = capacity;
         result.rx_spsc_shard_count = @max(shard_count, 1);
-        if (enabled) {
-            result.rx_spsc_ready_depth_by_shard = allocator.alloc(std.atomic.Value(usize), result.rx_spsc_shard_count) catch &.{};
-            for (result.rx_spsc_ready_depth_by_shard) |*depth| depth.* = .init(0);
-        }
+        result.rx_spsc_ready_depth_by_shard = allocator.alloc(std.atomic.Value(usize), result.rx_spsc_shard_count) catch &.{};
+        for (result.rx_spsc_ready_depth_by_shard) |*depth| depth.* = .init(0);
         return result;
     }
 
@@ -187,20 +189,18 @@ pub const AppRuntimeBackendBindings = struct {
             .owner_context = owner_context,
             .identity = identity,
         };
-        if (self.rx_spsc_enabled) {
-            stable.rx_lanes = self.allocator.alloc(?*rx_spsc.RxSpscLane, self.rx_spsc_shard_count) catch return error.OwnerUnavailable;
-            @memset(stable.rx_lanes, null);
-            errdefer self.allocator.free(stable.rx_lanes);
-            for (stable.rx_lanes, 0..) |*slot, shard_index| {
-                const lane = self.allocator.create(rx_spsc.RxSpscLane) catch return error.OwnerUnavailable;
-                errdefer self.allocator.destroy(lane);
-                lane.* = rx_spsc.RxSpscLane.init(
-                    self.allocator,
-                    self.laneId(identity) ^ (@as(u64, @intCast(shard_index)) << 48),
-                    self.rx_spsc_capacity,
-                ) catch return error.OwnerUnavailable;
-                slot.* = lane;
-            }
+        stable.rx_lanes = self.allocator.alloc(?*rx_spsc.RxSpscLane, self.rx_spsc_shard_count) catch return error.OwnerUnavailable;
+        @memset(stable.rx_lanes, null);
+        errdefer self.allocator.free(stable.rx_lanes);
+        for (stable.rx_lanes, 0..) |*slot, shard_index| {
+            const lane = self.allocator.create(rx_spsc.RxSpscLane) catch return error.OwnerUnavailable;
+            errdefer self.allocator.destroy(lane);
+            lane.* = rx_spsc.RxSpscLane.init(
+                self.allocator,
+                self.laneId(identity) ^ (@as(u64, @intCast(shard_index)) << 48),
+                self.rx_spsc_capacity,
+            ) catch return error.OwnerUnavailable;
+            slot.* = lane;
         }
         const idx = self.stable_bindings.items.len;
         self.stable_bindings.append(self.allocator, stable) catch return error.OwnerUnavailable;
@@ -273,8 +273,7 @@ pub const AppRuntimeBackendBindings = struct {
         return error.LaneNotBound;
     }
 
-    /// 仅在 typed envelope 已进入
-    /// mailbox 后使用的恢复查找。即使源的
+    /// 仅在 typed envelope 已进入 lane 后使用的恢复查找。即使源的
     /// 代际/状态已变化，它也有意返回借用的源，
     /// 使调用方可以尝试显式 abort 而不是泄漏待处理的源 handoff。
     pub fn sourceForBackendQueueAny(self: *const Self, queue_id: u32) ?*queue_runtime_mod.AppIoLane {
@@ -304,38 +303,68 @@ pub const AppRuntimeBackendBindings = struct {
         return identity.slot ^ (@as(u64, identity.generation) << 32) ^ self.target.slot;
     }
 
-    pub fn rxSpscEnabled(self: *const Self) bool {
-        return self.rx_spsc_enabled;
-    }
-
     /// 所有活跃 SPSC RX lane 的 reserved/committed 深度总和。
-    /// 消费者（App worker）将其作为真实排空积压；
-    /// 在 SPSC 路径上 RuntimeContext mailbox 深度恒为零，
-    /// 无法在此驱动排空调度。
+    /// 消费者（App worker）将其作为真实排空积压。
     pub fn rxSpscReadyDepth(self: *const Self) usize {
-        if (!self.rx_spsc_enabled) return 0;
-        return self.rx_spsc_ready_depth.load(.acquire);
+        if (self.rx_spsc_ready_depth_by_shard.len == 0) return self.rx_spsc_ready_depth.load(.acquire);
+        var total: usize = 0;
+        for (self.rx_spsc_ready_depth_by_shard) |*depth| {
+            total +|= depth.load(.acquire);
+        }
+        return total;
     }
 
-    pub fn rxSpscReadyDepthForShard(self: *const Self, shard_index: usize) usize {
-        if (!self.rx_spsc_enabled) return 0;
+    pub inline fn rxSpscReadyDepthForShard(self: *const Self, shard_index: usize) usize {
         if (shard_index < self.rx_spsc_ready_depth_by_shard.len)
             return self.rx_spsc_ready_depth_by_shard[shard_index].load(.acquire);
         return self.rx_spsc_ready_depth.load(.acquire);
     }
 
+    /// 直接读取目标 shard 所属 lanes 的队头状态。
+    /// ready-depth 是 reserve 之后发布的保守提示。它可能因取消或失败路径
+    /// 暂时偏大，因此只能用于确认空轮，不能直接表示某个 lane 已就绪。
+    /// 深度为零时没有未完成 reservation，跳过每个 binding 的队头读取。
+    pub inline fn hasReadyRxForShard(self: *const Self, shard_index: usize) bool {
+        if (shard_index >= self.rx_spsc_shard_count) return false;
+        if (self.rxSpscReadyDepthForShard(shard_index) == 0) return false;
+        const binding_count = self.binding_count.load(.acquire);
+        for (self.bindings[0..binding_count]) |maybe_binding| {
+            const binding = maybe_binding orelse continue;
+            if (!binding.active or shard_index >= binding.rx_lanes.len) continue;
+            const lane = binding.rx_lanes[shard_index] orelse continue;
+            if (lane.isReady()) return true;
+        }
+        return false;
+    }
+
+    /// 返回目标 shard lanes 的直接槽位深度，仅用于批量循环的继续条件。
+    /// 它不参与是否开始消费的正确性判断。
+    pub inline fn rxSpscBacklogForShard(self: *const Self, shard_index: usize) usize {
+        if (shard_index >= self.rx_spsc_shard_count) return 0;
+        const binding_count = self.binding_count.load(.acquire);
+        var total: usize = 0;
+        for (self.bindings[0..binding_count]) |maybe_binding| {
+            const binding = maybe_binding orelse continue;
+            if (!binding.active or shard_index >= binding.rx_lanes.len) continue;
+            const lane = binding.rx_lanes[shard_index] orelse continue;
+            total +|= lane.len();
+        }
+        return total;
+    }
+
     fn addReadyDepth(self: *Self, shard_index: usize, delta: isize) void {
         if (shard_index < self.rx_spsc_ready_depth_by_shard.len) {
             if (delta > 0) {
-                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchAdd(@intCast(delta), .acq_rel);
+                // reserve 在 lane 的 enqueue_pos 发布之后到达这里。release
+                // 发布一个保守 hint，负向更新只承担提示维护，不需要反向同步。
+                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchAdd(@intCast(delta), .release);
             } else if (delta < 0) {
-                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchSub(@intCast(-delta), .acq_rel);
+                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchSub(@intCast(-delta), .monotonic);
             }
-        }
-        if (delta > 0) {
-            _ = self.rx_spsc_ready_depth.fetchAdd(@intCast(delta), .acq_rel);
+        } else if (delta > 0) {
+            _ = self.rx_spsc_ready_depth.fetchAdd(@intCast(delta), .release);
         } else if (delta < 0) {
-            _ = self.rx_spsc_ready_depth.fetchSub(@intCast(-delta), .acq_rel);
+            _ = self.rx_spsc_ready_depth.fetchSub(@intCast(-delta), .monotonic);
         }
     }
 
@@ -418,10 +447,9 @@ pub const AppRuntimeBackendBindings = struct {
     }
 
     pub fn reserveRxForShard(self: *Self, shard_index: usize, source: *queue_runtime_mod.AppIoLane) LaneError!?RxReservation {
-        if (!self.rx_spsc_enabled) return error.SpscDisabled;
-        if (shard_index >= self.rx_spsc_shard_count) return error.SpscDisabled;
+        if (shard_index >= self.rx_spsc_shard_count) return error.OwnerUnavailable;
         const binding = try self.bindingFor(source);
-        const lane = binding.rx_lanes[shard_index] orelse return error.SpscDisabled;
+        const lane = binding.rx_lanes[shard_index] orelse return error.OwnerUnavailable;
         const reservation = lane.reserve() orelse return null;
         self.addReadyDepth(shard_index, 1);
         var max_depth = binding.rx_max_depth.load(.monotonic);
@@ -434,22 +462,21 @@ pub const AppRuntimeBackendBindings = struct {
         return .{ .binding = binding, .shard_index = shard_index, .reservation = reservation };
     }
 
-    pub fn commitRx(self: *Self, ticket: RxReservation, envelope: rx_envelope.RxEnvelope) LaneError!void {
+    pub fn commitRx(self: *Self, ticket: RxReservation, envelope: *const rx_envelope.RxEnvelope) LaneError!void {
         _ = self;
-        if (ticket.shard_index >= ticket.binding.rx_lanes.len) return error.SpscDisabled;
-        const lane = ticket.binding.rx_lanes[ticket.shard_index] orelse return error.SpscDisabled;
+        if (ticket.shard_index >= ticket.binding.rx_lanes.len) return error.OwnerUnavailable;
+        const lane = ticket.binding.rx_lanes[ticket.shard_index] orelse return error.OwnerUnavailable;
         lane.commit(ticket.reservation, envelope) catch return error.InvalidEnvelope;
     }
 
     pub fn cancelRx(self: *Self, ticket: RxReservation) LaneError!void {
         _ = self;
-        if (ticket.shard_index >= ticket.binding.rx_lanes.len) return error.SpscDisabled;
-        const lane = ticket.binding.rx_lanes[ticket.shard_index] orelse return error.SpscDisabled;
+        if (ticket.shard_index >= ticket.binding.rx_lanes.len) return error.OwnerUnavailable;
+        const lane = ticket.binding.rx_lanes[ticket.shard_index] orelse return error.OwnerUnavailable;
         lane.cancel(ticket.reservation) catch return error.InvalidEnvelope;
     }
 
     pub fn cancelPendingRxSpscReservations(self: *Self) usize {
-        if (!self.rx_spsc_enabled) return 0;
         self.lock.lock();
         defer self.lock.unlock();
         var canceled: usize = 0;
@@ -498,10 +525,10 @@ pub const AppRuntimeBackendBindings = struct {
     }
 
     pub fn popRxSpscForShard(self: *Self, shard_index: usize, cursor: *usize) ?SpscPop {
-        if (!self.rx_spsc_enabled) return null;
         if (shard_index >= self.rx_spsc_shard_count) return null;
         const binding_count = self.binding_count.load(.acquire);
         if (binding_count == 0) return null;
+        if (cursor.* >= binding_count) cursor.* = 0;
         _ = self.rx_schedule_rounds.fetchAdd(1, .monotonic);
         for (0..binding_count) |i| {
             const binding = self.bindings[i] orelse continue;
@@ -532,7 +559,7 @@ pub const AppRuntimeBackendBindings = struct {
             }
         }
         for (0..binding_count) |offset| {
-            const index = (cursor.* + offset) % binding_count;
+            const index = bindingIndex(cursor.*, offset, binding_count);
             const binding = self.bindings[index] orelse continue;
             if (!binding.active) continue;
             const lane = if (shard_index < binding.rx_lanes.len) binding.rx_lanes[shard_index] else null;
@@ -541,13 +568,13 @@ pub const AppRuntimeBackendBindings = struct {
                 .empty => {},
                 .canceled => {
                     binding.rx_ready_wait_rounds.store(0, .monotonic);
-                    cursor.* = (index + 1) % binding_count;
+                    cursor.* = nextBindingCursor(index, binding_count);
                     self.addReadyDepth(shard_index, -1);
                     continue;
                 },
                 .item => |envelope| {
                     binding.rx_ready_wait_rounds.store(0, .monotonic);
-                    cursor.* = (index + 1) % binding_count;
+                    cursor.* = nextBindingCursor(index, binding_count);
                     self.addReadyDepth(shard_index, -1);
                     _ = binding.rx_pops.fetchAdd(1, .monotonic);
                     _ = self.rx_scheduled_picks.fetchAdd(1, .monotonic);
@@ -570,10 +597,11 @@ pub const AppRuntimeBackendBindings = struct {
     }
 
     pub fn popReservedRxBatchForShard(self: *Self, shard_index: usize, cursor: *usize, out: []SpscPop) usize {
-        if (!self.rx_spsc_enabled or out.len == 0) return 0;
+        if (out.len == 0) return 0;
         if (shard_index >= self.rx_spsc_shard_count) return 0;
         const binding_count = self.binding_count.load(.acquire);
         if (binding_count == 0) return 0;
+        if (cursor.* >= binding_count) cursor.* = 0;
         _ = self.rx_schedule_rounds.fetchAdd(1, .monotonic);
         for (0..binding_count) |i| {
             const binding = self.bindings[i] orelse continue;
@@ -604,27 +632,28 @@ pub const AppRuntimeBackendBindings = struct {
         while (popped < out.len) {
             var found = false;
             for (0..binding_count) |offset| {
-                const index = (cursor.* + offset) % binding_count;
+                const index = bindingIndex(cursor.*, offset, binding_count);
                 const binding = self.bindings[index] orelse continue;
                 if (!binding.active) continue;
                 const lane = if (shard_index < binding.rx_lanes.len) binding.rx_lanes[shard_index] else null;
                 const selected_lane = lane orelse continue;
-                switch (selected_lane.pop()) {
+                // 直接写入目标槽，省去 PopResult 中间值到 SpscPop 的 424B 拷贝。
+                switch (selected_lane.popInto(&out[popped].envelope)) {
                     .empty => {},
                     .canceled => {
                         binding.rx_ready_wait_rounds.store(0, .monotonic);
-                        cursor.* = (index + 1) % binding_count;
+                        cursor.* = nextBindingCursor(index, binding_count);
                         self.addReadyDepth(shard_index, -1);
                         continue;
                     },
-                    .item => |envelope| {
+                    .item => {
                         binding.rx_ready_wait_rounds.store(0, .monotonic);
-                        cursor.* = (index + 1) % binding_count;
+                        cursor.* = nextBindingCursor(index, binding_count);
                         self.addReadyDepth(shard_index, -1);
                         _ = binding.rx_pops.fetchAdd(1, .monotonic);
                         _ = self.rx_scheduled_picks.fetchAdd(1, .monotonic);
                         if (offset != 0) _ = self.rx_rotated_picks.fetchAdd(1, .monotonic);
-                        out[popped] = .{ .source = binding.source, .envelope = envelope };
+                        out[popped].source = binding.source;
                         popped += 1;
                         found = true;
                         break;
@@ -641,42 +670,26 @@ pub const AppRuntimeBackendBindings = struct {
     /// 使 typed handoff 无法静默回退到原始 PacketBuf 队列。
     pub fn submitRxTo(
         self: *Self,
-        target_context: *runtime_context_mod.RuntimeContext,
         source: *queue_runtime_mod.AppIoLane,
         envelope: @import("../../io/rx_envelope.zig").RxEnvelope,
     ) !void {
-        return self.submitRxToShard(0, target_context, source, envelope);
+        return self.submitRxToShard(0, source, envelope);
     }
 
     pub fn submitRxToShard(
         self: *Self,
         shard_index: usize,
-        target_context: *runtime_context_mod.RuntimeContext,
         source: *queue_runtime_mod.AppIoLane,
-        envelope: @import("../../io/rx_envelope.zig").RxEnvelope,
+        envelope: *const @import("../../io/rx_envelope.zig").RxEnvelope,
     ) !void {
-        // P3：per-source 有界 SPSC，采用两阶段 reserve/commit。
-        // 启用 rx_spsc 时，生产者在目标
-        // lane 上（分离源 lease 之前）预留槽位。若 lane 已满，
-        // 生产者不做分离（源背压），
-        // 避免先分离后失败再回滚。
-        //
-        // IMPORTANT：SPSC 路径绝不能同时推入 RuntimeContext
-        // mailbox。消费者（shardDrainTypedRxSpsc）排空的是 lane 而非
-        // mailbox；两者都推会在
-        // mailbox 留下陈旧 envelope，之后被当作已释放包排空（use-after-free）。
-        if (self.rx_spsc_enabled) {
-            const ticket = try self.reserveRxForShard(shard_index, source) orelse return error.MailboxFull;
-            errdefer self.cancelRx(ticket) catch {
-                swallowed.note(.runtime_best_effort);
-            };
-            try self.commitRx(ticket, envelope);
-            return;
-        }
-        self.lock.lock();
-        defer self.lock.unlock();
-        _ = try self.bindingFor(source);
-        try target_context.submitRxValidated(source, envelope);
+        // P3：per-source 有界 SPSC，采用两阶段 reserve/commit。生产者在目标
+        // lane 上（分离源 lease 之前）预留槽位。若 lane 已满，生产者不做分离，
+        // 直接形成源端背压，避免先分离后失败再回滚。
+        const ticket = try self.reserveRxForShard(shard_index, source) orelse return error.LaneFull;
+        errdefer self.cancelRx(ticket) catch {
+            swallowed.note(.runtime_best_effort);
+        };
+        try self.commitRx(ticket, envelope);
     }
 
     /// 入队前先校验。OwnerMailbox.push 非阻塞；
@@ -685,7 +698,7 @@ pub const AppRuntimeBackendBindings = struct {
         self: *Self,
         target_queue_id: u32,
         producer_owner_id: u64,
-        envelope: tx_envelope.TxEnvelope,
+        envelope: *const tx_envelope.TxEnvelope,
     ) !void {
         self.lock.lock();
         defer self.lock.unlock();

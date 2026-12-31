@@ -47,7 +47,6 @@
 
 | TOML 键 | 类型 | 默认 | 说明与调优 |
 |---------|------|------|-----------|
-| `rx_spsc` | bool | `true` | 每源 SPSC lane（两阶段 reserve/commit 准入）。开启时生产者先占目标 lane 槽再 detach 源租约，满则不 detach（源背压）；关闭回退有界 MPSC 邮箱 |
 | `rx_spsc_capacity` | usize | `16384` | 每条 SPSC lane 容量，**必须 2 的幂**。太小高并发溢出，太大驻留内存（每 lane 独立） |
 | `rx_ingress_deferred_capacity` | usize | `8192` | ingress 回退时非头部已准入描述符的最大扫描容量 |
 | `deferred_backlog_capacity` | usize | `16384` | 阶段回退/溢出队列容量，针对 50k+ 瞬发。注意 `[ipc].deferred_backlog_capacity` 会**同时写入**本字段和 `rx_ingress_deferred_capacity`（见 §8） |
@@ -92,6 +91,8 @@
 | `worker_idle_sleep_med_us` | `1000` | 二级空闲（请求稀疏）休眠 µs |
 | `worker_idle_sleep_max_ms` | `10` | 三级空闲（完全无流量）深度休眠 ms，彻底降低空闲 CPU |
 | `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景显著省 CPU |
+| `io_idle_poll_timeout_us` | `250` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）；`poll(xsk_fd)` 不按包唤醒，µs 档压低首包延迟；`0` 禁用回退毫秒档 |
+| `io_idle_deep_poll_timeout_us` | `0` | AF_XDP 深空闲 ppoll µs 超时；`0` 沿用 5ms 深档（默认禁用，避免空闲高频唤醒耗 CPU） |
 
 > 兼容别名键：`idle_streak_threshold` → `worker_idle_spin_count`，`idle_sleep_min_us` / `idle_sleep_med_us` / `idle_sleep_max_ms` → 对应 `worker_idle_*`（历史键名，新配置请用 `worker_idle_*`）。
 
@@ -141,16 +142,12 @@
 | `tx_kick_threshold` | `af_xdp_tx_kick_threshold` | `32` | 累积 N 个 TX 描述符再触发 poll+sendto 唤醒；降低小包场景系统调用次数（发行版黄金值 `16`） |
 | `software_rss` | `af_xdp_software_rss` | `true` | 软件 RSS（对称流哈希，大小序归一化 4 元组）多队列分发；硬件 RSS 因 `ctx->rx_queue_index` 与 XSK 绑定索引不一致会冻结，按网卡能力选择 |
 | `enable_af_xdp` | `enable_af_xdp` | `true` | AF_XDP 逻辑主开关，`false` 用于 TAP 联调 |
-| `mode` | `af_xdp_mode` | `null` | BPF 加载模式：`plugin`（挂载已有 XDP 插槽）/ `standalone`（独立加载） |
 | `zc_policy` | `af_xdp_zc_policy` | `prefer` | 零拷贝策略：`require`（绑定失败拒回退、fail-closed 退出）/ `prefer`（先试 zerocopy，不支持回退 copy 并告警）/ `allow_copy`（直接允许拷贝） |
 | `lend_chunks` | `af_xdp_lend_chunks` | `4096` | UMEM 直借池 chunk 数（4KB/chunk），从 queue-0 UMEM 顶部切分、位于 RX/TX 区之外，借出缓冲永不回收入 Fill Ring；`0` 禁用零拷贝 TX 借出路径（全部回退拷贝） |
 | `disable_checksum` | `af_xdp_disable_checksum` | `true` | 禁用硬件校验和卸载、软件不做 RX 校验；**必须与 `[zlink].offload_rx_checksum=true` 配对**，否则正常包被误判 checksum_fail 丢弃 |
 | `sim` | `af_xdp_sim` | `false` | 仿真模式（无需真实网卡），仅开发用 |
 | `fake_xsk` | `af_xdp_fake_xsk` | `false` | 测试夹具：伪造 XSK，生产禁用 |
-| `try_xsk` | `af_xdp_try_xsk` | `false` | 测试夹具：试探 XSK 可用性 |
-| `bind_try` | `af_xdp_bind_try` | `false` | 测试夹具：bind 失败不致命 |
 | `pin_cores` | `af_xdp_pin_cores` | `true` | worker 线程绑核 |
-| `poll_fd` | `af_xdp_poll_fd` | `true` | 用 poll 监听 XSK fd 事件 |
 | `xskmap_pin` | `af_xdp_xskmap_pin` | `null` | XSKMAP 在 BPF fs 的 pin 路径（如 `/sys/fs/bpf/zlstack/xsks_map`），**必须与外部 XDP 加载器一致** |
 | `portsmap_pin` | `af_xdp_portsmap_pin` | `null` | XDP_PORTSMAP pin 路径，同上 |
 | `port_owners_pin` | `af_xdp_port_owners_pin` | `null` | owner-state map pin 路径，同上 |
@@ -296,11 +293,13 @@ mempool_quota = 33554432  # 可选，该 App 的 SHM mempool 配额（字节）
 
 | 内部字段 | 默认 | 说明 |
 |----------|------|------|
-| `explicit_iface_ip` / `_netmask` / `_mac` / `_mtu` / `_gateway` / `_ipv6` | `false` | 网络参数是否显式配置的标记（TOML/env 写入 ip/mac 等会自动置位）；全部显式时跳过 auto-discovery。不建议手工设置 |
+| `explicit_iface_ip` / `_netmask` / `_mac` / `_mtu` / `_gateway` | `false` | 网络参数是否显式配置的标记（TOML/env 写入 ip/mac 等会自动置位）；全部显式时跳过 auto-discovery。不建议手工设置 |
 | `proc_path` | `/var/run/zlstack/` | 有 `[ipc].proc_path` TOML 键（§8），此处指无 `[global]` 键 |
 | `frozen` | `false`（原子） | init 完成后置 `true`，禁止再改热路径字段；管理面经 `runtimeMutable()` 写允许运行时变更的字段 |
 | `rt_max_tcp_conn` / `rt_tcp_msl_ms` | `16384` / `100`（原子） | 运行时可变投影：load 末尾从 `max_tcp_conn` / `tcp_msl_ms` 同步，worker 侧经原子读避免竞态 |
-| `af_xdp_port` | `null` | AF_XDP 仿真/特定绑定用本地端口 |
+| `rt_stats_*` / `rt_heap_trim_interval_ms` / `rt_flow_ctrl_*` | 与对应字段默认值一致（原子） | 采样/流控热路径运行时旋钮，`sysctl set` 经 `rtSetXxx()` 带范围校验写入 |
+| `rt_reclaim_*` / `rt_time_wait_reclaim_timeout_ms` / `rt_ingress_pressure_*` / `rt_cid_route_*` | 与对应字段默认值一致（原子） | 回收/ingress 热路径运行时旋钮；worker 热路径直接 `rt*()` 读取，不需要重建组件 |
+| 配置读取注入 | `config_access` | 主进程 `install(&cfg)` 注入；各域经 `config_access.get()/getMut()` 读取，不再直读 `bootstrap.config()`（CI 审计 `audit_config_boundary` 强制） |
 
 ## 13. 通用环境变量覆盖规则
 

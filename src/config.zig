@@ -104,6 +104,117 @@ pub fn rtSetTcpMslMs(v: u32) void {
     global.rt_tcp_msl_ms.store(v, .release);
 }
 
+pub fn rtStatsSampleIntervalMs() u32 {
+    return global.rt_stats_sample_interval_ms.load(.acquire);
+}
+pub fn rtSetStatsSampleIntervalMs(v: u32) bool {
+    if (v < 10 or v > 60_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_stats_sample_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtStatsIdleSleepUs() u32 {
+    return global.rt_stats_idle_sleep_us.load(.acquire);
+}
+pub fn rtSetStatsIdleSleepUs(v: u32) bool {
+    if (v < 100 or v > 1_000_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_stats_idle_sleep_us.store(v, .release);
+    return true;
+}
+pub fn rtHeapTrimIntervalMs() u32 {
+    return global.rt_heap_trim_interval_ms.load(.acquire);
+}
+pub fn rtSetHeapTrimIntervalMs(v: u32) bool {
+    if (v < 100 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_heap_trim_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtFlowCtrlEnabled() bool {
+    return global.rt_flow_ctrl_enabled.load(.acquire) != 0;
+}
+pub fn rtSetFlowCtrlEnabled(v: bool) void {
+    global.rt_flow_ctrl_enabled.store(if (v) 1 else 0, .release);
+}
+pub fn rtFlowCtrlSampleIntervalMs() u32 {
+    return global.rt_flow_ctrl_sample_interval_ms.load(.acquire);
+}
+pub fn rtSetFlowCtrlSampleIntervalMs(v: u32) bool {
+    if (v < 1 or v > 10_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_flow_ctrl_sample_interval_ms.store(v, .release);
+    return true;
+}
+pub fn rtReclaimGcBudget() u32 {
+    return global.rt_reclaim_gc_budget.load(.acquire);
+}
+pub fn rtSetReclaimGcBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_gc_budget.store(v, .release);
+    return true;
+}
+pub fn rtReclaimGcScanLimit() u32 {
+    return global.rt_reclaim_gc_scan_limit.load(.acquire);
+}
+pub fn rtSetReclaimGcScanLimit(v: u32) bool {
+    if (v < 1 or v > 1_000_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_gc_scan_limit.store(v, .release);
+    return true;
+}
+pub fn rtReclaimTerminalTimeoutMs() u32 {
+    return global.rt_reclaim_terminal_timeout_ms.load(.acquire);
+}
+pub fn rtSetReclaimTerminalTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_terminal_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtReclaimClosedForceTimeoutMs() u32 {
+    return global.rt_reclaim_closed_force_timeout_ms.load(.acquire);
+}
+pub fn rtSetReclaimClosedForceTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_reclaim_closed_force_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtTimeWaitReclaimTimeoutMs() u32 {
+    return global.rt_time_wait_reclaim_timeout_ms.load(.acquire);
+}
+pub fn rtSetTimeWaitReclaimTimeoutMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_time_wait_reclaim_timeout_ms.store(v, .release);
+    return true;
+}
+pub fn rtIngressPressureIdleMs() u32 {
+    return global.rt_ingress_pressure_idle_ms.load(.acquire);
+}
+pub fn rtSetIngressPressureIdleMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_ingress_pressure_idle_ms.store(v, .release);
+    return true;
+}
+pub fn rtIngressPressureExpireBudget() u32 {
+    return global.rt_ingress_pressure_expire_budget.load(.acquire);
+}
+pub fn rtSetIngressPressureExpireBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_ingress_pressure_expire_budget.store(v, .release);
+    return true;
+}
+pub fn rtCidRouteIdleMs() u32 {
+    return global.rt_cid_route_idle_ms.load(.acquire);
+}
+pub fn rtSetCidRouteIdleMs(v: u32) bool {
+    if (v < 10 or v > 600_000) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_cid_route_idle_ms.store(v, .release);
+    return true;
+}
+pub fn rtCidRouteExpireBudget() u32 {
+    return global.rt_cid_route_expire_budget.load(.acquire);
+}
+pub fn rtSetCidRouteExpireBudget(v: u32) bool {
+    if (v < 1 or v > 65_536) return false; // allow-hardcoded: mgmt sysctl 合法范围
+    global.rt_cid_route_expire_budget.store(v, .release);
+    return true;
+}
+
 // 解析布尔值字符串（1/true/yes 为真，0/false/no 为假）
 pub fn parseBool(v: []const u8, default: bool) bool {
     if (std.mem.eql(u8, v, "1") or std.ascii.eqlIgnoreCase(v, "true") or std.ascii.eqlIgnoreCase(v, "yes")) return true;
@@ -121,294 +232,8 @@ pub fn getEnv(name: [:0]const u8) ?[]const u8 {
     return std.mem.span(p);
 }
 
-// TOML 配置文件根结构（映射 [global]、[network]、[mem]、[af_xdp]、[dpdk]、[zlink] 等节）
-pub const TomlConfig = struct {
-    dns: ?Dns = null,
-    global: ?Global = null,
-    network: ?Network = null,
-    mem: ?Mem = null,
-    af_xdp: ?AfXdp = null,
-    dpdk: ?Dpdk = null,
-    zlink: ?Zlink = null,
-    ipc: ?Ipc = null,
-    // 历史配置分组：`[debug]` 承载 debug/pcap/Prometheus 开关。
-    // 该节长期未被 TomlConfig 声明，键值被静默丢弃；现显式承接。
-    debug: ?Debug = null,
-    queues: ?[]const QueueConfig = null,
-    apps: ?[]const AppConfig = null,
-
-    pub const Dns = struct {
-        servers: ?[]const []const u8 = null,
-        timeout_ms: ?u32 = null,
-        attempts: ?u8 = null,
-    };
-
-    pub const Global = struct {
-        enabled: ?bool = null,
-        workers: ?u16 = null,
-        max_apps: ?u16 = null,
-        batch_size: ?u32 = null,
-        debug: ?bool = null,
-        pcap: ?bool = null,
-        backend: ?[]const u8 = null,
-        af_xdp_port: ?u16 = null,
-        diag_path: ?[]const u8 = null,
-        af_xdp_fail_reason_path: ?[]const u8 = null,
-        fail_fast: ?bool = null,
-        prometheus_enabled: ?bool = null,
-        prometheus_bind: ?[]const u8 = null,
-        prometheus_port: ?u16 = null,
-        zero_copy: ?bool = null,
-        typed_rx_zero_copy: ?bool = null,
-        tx_zero_copy_mode: ?[]const u8 = null,
-        lend_high_watermark: ?u32 = null,
-        lend_low_watermark: ?u32 = null,
-        affinity: ?[]const u8 = null,
-        worker_mode: ?[]const u8 = null,
-        rx_workers_per_queue: ?u16 = null,
-        rx_spsc: ?bool = null,
-        rx_spsc_capacity: ?usize = null,
-        rx_ingress_deferred_capacity: ?usize = null,
-        deferred_backlog_capacity: ?usize = null,
-        flow_table_capacity: ?usize = null,
-        app_tx_mailbox_capacity: ?usize = null,
-        lent_tx_mailbox_capacity: ?usize = null,
-        listener_table_capacity: ?usize = null,
-        app_shard_protocol_owner: ?bool = null,
-        app_shard_count: ?u16 = null,
-        quic_dcid_len: ?u8 = null,
-        quic_new_conn_placement: ?[]const u8 = null,
-        typed_tx_descriptor: ?bool = null,
-        processing_workers: ?u16 = null,
-        adaptive_low_load_qps: ?u32 = null,
-        adaptive_high_load_qps: ?u32 = null,
-        adaptive_sample_interval_ms: ?u32 = null,
-        pressure_aware_rebalance: ?bool = null,
-        pressure_aware_production_enable: ?bool = null,
-        pressure_aware_health_window_ms: ?u32 = null,
-        app_descriptor_output: ?bool = null,
-        mgmt_path: ?[]const u8 = null,
-        ipc_path: ?[]const u8 = null,
-        proc_path: ?[]const u8 = null,
-        tx_flush_poll_interval: ?u32 = null,
-        completion_poll_interval: ?u32 = null,
-        rx_poll_budget: ?u32 = null,
-        rx_route_budget: ?u32 = null,
-        protocol_ingest_budget: ?u32 = null,
-        engine_event_budget: ?u32 = null,
-        timer_budget: ?u32 = null,
-        shm_delivery_budget: ?u32 = null,
-        tx_submit_budget: ?u32 = null,
-        reclaim_budget: ?u32 = null,
-        advance_time_budget_us: ?u32 = null,
-        reclaim_full_interval_ms: ?u32 = null,
-        reclaim_micro_interval_ms: ?u32 = null,
-        reclaim_micro_budget: ?u32 = null,
-        reclaim_full_budget: ?u32 = null,
-        reclaim_gc_budget: ?u32 = null,
-        reclaim_gc_scan_limit: ?u32 = null,
-        reclaim_terminal_timeout_ms: ?u32 = null,
-        reclaim_closed_force_timeout_ms: ?u32 = null,
-        reclaim_stale_conn_timeout_ms: ?u32 = null,
-        protocol_reclaim_terminal_drain_ms: ?u32 = null,
-        protocol_reclaim_stale_timeout_ms: ?u32 = null,
-        ingress_flow_expire_interval_ms: ?u32 = null,
-        ingress_flow_idle_ms: ?u32 = null,
-        ingress_flow_expire_budget: ?u32 = null,
-        ingress_pressure_idle_ms: ?u32 = null,
-        ingress_pressure_expire_budget: ?u32 = null,
-        cid_route_idle_ms: ?u32 = null,
-        cid_route_expire_budget: ?u32 = null,
-        app_rx_drain_max_passes: ?u32 = null,
-        app_rx_drain_budget_us: ?u32 = null,
-        udp_arp_retry_interval_ms: ?u32 = null,
-        udp_arp_retry_timeout_ms: ?u32 = null,
-        arp_probe_timeout_ms: ?u32 = null,
-        control_plane_tick_us: ?u32 = null,
-        stale_runtime_timeout_ms: ?u32 = null,
-        heap_trim_interval_ms: ?u32 = null,
-        io_idle_deep_block_ms: ?u32 = null,
-        io_idle_poll_timeout_s: ?u32 = null,
-        io_idle_deep_poll_timeout_s: ?u32 = null,
-        io_cleanup_interval_ms: ?u32 = null,
-        processing_cleanup_interval_ms: ?u32 = null,
-        processing_idle_sleep_us: ?u32 = null,
-        xsk_health_check_interval_calls: ?u32 = null,
-        mgmt_export_interval_ms: ?u32 = null,
-        mgmt_poll_timeout_ms: ?u32 = null,
-        mgmt_idle_sleep_ms: ?u32 = null,
-        uds_umem_ready_timeout_ms: ?u32 = null,
-        app_ingress_queue_capacity: ?u32 = null,
-        app_aux_queue_capacity: ?u32 = null,
-        udp_close_gate_timeout_ms: ?u32 = null,
-        protocol_command_wait_us: ?u32 = null,
-        worker_backoff_cap_us: ?u32 = null,
-        data_plane_ready_timeout_ms: ?u32 = null,
-        data_plane_ready_short_timeout_ms: ?u32 = null,
-        af_xdp_init_retry_cooldown_ms: ?u32 = null,
-        uds_control_poll_timeout_ms: ?u32 = null,
-        uds_retry_timer_interval_ms: ?u32 = null,
-        completion_scan_budget: ?u32 = null,
-        delivery_retry_sleep_us: ?u32 = null,
-        delivery_idle_sleep_us: ?u32 = null,
-        time_wait_reclaim_timeout_ms: ?u32 = null,
-        shutdown_tx_drain_budget_ms: ?u32 = null,
-        protocol_reclaim_budget_cap: ?u32 = null,
-        deferred_event_capacity: ?u32 = null,
-        stats_sample_interval_ms: ?u32 = null,
-        stats_idle_sleep_us: ?u32 = null,
-        tx_kick_interval_us_cap: ?u32 = null,
-        app_owned_packet_max_bytes: ?u32 = null,
-        adaptive_batching: ?bool = null,
-        adaptive_min_budget: ?u32 = null,
-        adaptive_max_budget: ?u32 = null,
-        adaptive_ewma_alpha: ?f32 = null,
-        max_listeners: ?u32 = null,
-        io_idle_block_us: ?u64 = null,
-        worker_idle_spin_count: ?u32 = null,
-        worker_idle_sleep_min_us: ?u32 = null,
-        worker_idle_sleep_med_us: ?u32 = null,
-        worker_idle_sleep_max_ms: ?u32 = null,
-        idle_streak_threshold: ?u32 = null,
-        idle_sleep_min_us: ?u32 = null,
-        idle_sleep_med_us: ?u32 = null,
-        idle_sleep_max_ms: ?u32 = null,
-    };
-    pub const Network = struct {
-        backend: ?[]const u8 = null,
-        ip: ?[]const u8 = null,
-        netmask: ?[]const u8 = null,
-        mac: ?[]const u8 = null,
-        interface: ?[]const u8 = null,
-        mtu: ?u16 = null,
-        gateway: ?[]const u8 = null,
-        ipv6: ?[]const u8 = null,
-    };
-    pub const Mem = struct {
-        umem_size_mb: ?usize = null,
-        zero_copy: ?bool = null,
-        typed_rx_zero_copy: ?bool = null,
-        packet_headroom: ?u16 = null,
-    };
-    pub const AfXdp = struct {
-        queue: ?u32 = null,
-        queue_count: ?u32 = null,
-        rx_entries: ?u32 = null,
-        tx_entries: ?u32 = null,
-        fill_entries: ?u32 = null,
-        comp_entries: ?u32 = null,
-        umem_headroom: ?u32 = null,
-        wakeup_us: ?u32 = null,
-        bind_flags: ?u16 = null,
-        hugepages: ?bool = null,
-        use_need_wakeup: ?bool = null,
-        tx_kick_threshold: ?u32 = null,
-        fake_xsk: ?bool = null,
-        try_xsk: ?bool = null,
-        bind_try: ?bool = null,
-        pin_cores: ?bool = null,
-        poll_fd: ?bool = null,
-        xskmap_pin: ?[]const u8 = null,
-        portsmap_pin: ?[]const u8 = null,
-        port_owners_pin: ?[]const u8 = null,
-        config_pin: ?[]const u8 = null,
-        enable_af_xdp: ?bool = null,
-        sim: ?bool = null,
-        disable_checksum: ?bool = null,
-        umem_bytes: ?usize = null,
-        software_rss: ?bool = null,
-        lend_chunks: ?u32 = null,
-        mode: ?[]const u8 = null,
-        zc_policy: ?[]const u8 = null,
-    };
-    pub const Dpdk = struct {
-        port: ?[]const u8 = null,
-        interface: ?[]const u8 = null,
-        queue_count: ?u32 = null,
-        mempool_size: ?u32 = null,
-        use_hugepages: ?bool = null,
-        auto_detect: ?bool = null,
-        use_vdev: ?bool = null,
-        vdev_type: ?[]const u8 = null,
-    };
-    pub const Zlink = struct {
-        max_tcp_conn: ?u32 = null,
-        max_pending_accepts: ?u32 = null,
-        max_udp_sessions: ?u32 = null,
-        max_listeners: ?u32 = null,
-        max_rx_frames_per_conn: ?u32 = null,
-        default_ring_capacity: ?u32 = null,
-        batch_size: ?u32 = null,
-        worker_budget: ?u32 = null,
-        ooo_mode: ?[]const u8 = null,
-        offload_rx_checksum: ?bool = null,
-        offload_tx_ip_checksum: ?bool = null,
-        offload_tx_tcp_checksum: ?bool = null,
-        offload_tx_udp_checksum: ?bool = null,
-        offload_tx_tso: ?bool = null,
-        offload_rx_gro: ?bool = null,
-        tcp_msl_ms: ?u32 = null,
-        tcp_tw_reuse: ?bool = null,
-        tcp_init_rto_ms: ?u32 = null,
-        arp_cache_timeout_ms: ?u32 = null,
-        ndp_cache_timeout_ms: ?u32 = null,
-        tcp_persist_interval_ms: ?u32 = null,
-        tcp_congestion_control: ?[]const u8 = null,
-        tcp_init_cwnd_segments: ?u32 = null,
-        tcp_rcv_wscale: ?u8 = null,
-        tcp_enable_sack: ?bool = null,
-        tcp_enable_nagle: ?bool = null,
-        tcp_enable_delayed_ack: ?bool = null,
-        tcp_max_retrans: ?u8 = null,
-        tcp_default_ctrl_window: ?u16 = null,
-        tcp_max_rx_window_bytes: ?u32 = null,
-        tcp_rx_fastpath_enabled: ?bool = null,
-        tcp_tx_inline_payload_cap: ?u16 = null,
-        tcp_icmp_rate_window_frames: ?u32 = null,
-        tcp_icmp_rate_budget_frames: ?u32 = null,
-        flow_ctrl_sample_interval_ms: ?u32 = null,
-        flow_ctrl_enabled: ?bool = null,
-        single_threaded: ?bool = null,
-        pool_size_2048: ?u32 = null,
-        pool_size_512: ?u32 = null,
-        pool_size_256: ?u32 = null,
-        packet_headroom: ?u16 = null,
-        max_arp_entries: ?u32 = null,
-        max_ndp_entries: ?u32 = null,
-        ipv4_reassembly_max: ?usize = null,
-        ipv4_reassembly_timeout_ms: ?u64 = null,
-        ipv6_reassembly_max: ?usize = null,
-        ipv6_reassembly_timeout_ms: ?u64 = null,
-        tcp_syn_cookie_slot_sec: ?u64 = null,
-        tcp_syn_cookie_accepted_slots: ?u32 = null,
-        timer_capacity: ?u32 = null,
-        max_events: ?u32 = null,
-        max_pending_tx: ?u32 = null,
-        tx_flush_poll_interval: ?u32 = null,
-        completion_poll_interval: ?u32 = null,
-        so_reuseport: ?bool = null,
-    };
-    pub const Debug = struct {
-        debug: ?bool = null,
-        pcap: ?bool = null,
-        prometheus_enabled: ?bool = null,
-        prometheus_bind: ?[]const u8 = null,
-        prometheus_port: ?u16 = null,
-    };
-    pub const Ipc = struct {
-        mgmt_path: ?[]const u8 = null,
-        ipc_path: ?[]const u8 = null,
-        proc_path: ?[]const u8 = null,
-        max_events: ?u32 = null,
-        max_pending_tx: ?u32 = null,
-        default_ring_capacity: ?u32 = null,
-        max_rx_frames_per_conn: ?u32 = null,
-        max_tcp_conn: ?u32 = null,
-        max_pending_accepts: ?u32 = null,
-        max_udp_sessions: ?u32 = null,
-        deferred_backlog_capacity: ?usize = null,
-    };
-};
+const toml_config = @import("config/toml_config.zig");
+pub const TomlConfig = toml_config.TomlConfig;
 
 const toml = @import("toml");
 const toml_validate = @import("config/toml_validate.zig");
@@ -528,7 +353,6 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.max_apps) |v| cfg.max_apps = clampMaxApps(v);
     if (g.debug) |v| cfg.debug = v;
     if (g.pcap) |v| cfg.pcap = v;
-    if (g.af_xdp_port) |v| cfg.af_xdp_port = v;
     if (g.diag_path) |v| cfg.diag_path = alloc.dupe(u8, v) catch cfg.diag_path;
     if (g.af_xdp_fail_reason_path) |v| cfg.af_xdp_fail_reason_path = alloc.dupe(u8, v) catch cfg.af_xdp_fail_reason_path;
     if (g.fail_fast) |v| cfg.fail_fast = v;
@@ -544,12 +368,26 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.lend_high_watermark) |v| cfg.lend_high_watermark = v;
     if (g.lend_low_watermark) |v| cfg.lend_low_watermark = v;
     if (g.rx_workers_per_queue) |v| cfg.rx_workers_per_queue = v;
-    if (g.rx_spsc) |v| cfg.rx_spsc = v;
     if (g.rx_spsc_capacity) |v| cfg.rx_spsc_capacity = v;
+    if (g.rx_pull_short_idle_us) |v| cfg.rx_pull_short_idle_us = v;
+    if (g.rx_pull_deep_idle_ms) |v| cfg.rx_pull_deep_idle_ms = v;
+    if (g.app_shard_engine_probe_interval_rounds) |v| cfg.app_shard_engine_probe_interval_rounds = v;
+    if (g.worker_idle_medium_rounds) |v| cfg.worker_idle_medium_rounds = v;
+    if (g.worker_idle_deep_rounds) |v| cfg.worker_idle_deep_rounds = v;
     if (g.rx_ingress_deferred_capacity) |v| cfg.rx_ingress_deferred_capacity = v;
     if (g.deferred_backlog_capacity) |v| cfg.deferred_backlog_capacity = v;
     if (g.flow_table_capacity) |v| cfg.flow_table_capacity = v;
     if (g.app_tx_mailbox_capacity) |v| cfg.app_tx_mailbox_capacity = v;
+    if (g.app_tx_quantum_bytes) |v| cfg.app_tx_quantum_bytes = v;
+    if (g.app_tx_deficit_cap_bytes) |v| cfg.app_tx_deficit_cap_bytes = v;
+    if (g.app_tx_max_burst_bytes) |v| cfg.app_tx_max_burst_bytes = v;
+    if (g.app_tx_default_weight) |v| cfg.app_tx_default_weight = v;
+    if (g.app_tx_control_reserved_packets) |v| cfg.app_tx_control_reserved_packets = v;
+    if (g.app_tx_control_reserved_bytes) |v| cfg.app_tx_control_reserved_bytes = v;
+    if (g.app_tx_reclaim_reserved_packets) |v| cfg.app_tx_reclaim_reserved_packets = v;
+    if (g.app_tx_reclaim_reserved_bytes) |v| cfg.app_tx_reclaim_reserved_bytes = v;
+    if (g.app_tx_lent_reserved_packets) |v| cfg.app_tx_lent_reserved_packets = v;
+    if (g.app_tx_lent_reserved_bytes) |v| cfg.app_tx_lent_reserved_bytes = v;
     if (g.lent_tx_mailbox_capacity) |v| cfg.lent_tx_mailbox_capacity = v;
     if (g.listener_table_capacity) |v| cfg.listener_table_capacity = v;
     if (g.app_shard_protocol_owner) |v| cfg.app_shard_protocol_owner = v;
@@ -568,9 +406,6 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     }
     if (g.typed_tx_descriptor) |v| cfg.typed_tx_descriptor = v;
     if (g.processing_workers) |v| cfg.processing_workers = v;
-    if (g.adaptive_low_load_qps) |v| cfg.adaptive_low_load_qps = v;
-    if (g.adaptive_high_load_qps) |v| cfg.adaptive_high_load_qps = v;
-    if (g.adaptive_sample_interval_ms) |v| cfg.adaptive_sample_interval_ms = v;
     if (g.pressure_aware_rebalance) |v| cfg.pressure_aware_rebalance = v;
     if (g.pressure_aware_production_enable) |v| cfg.pressure_aware_production_enable = v;
     if (g.pressure_aware_health_window_ms) |v| cfg.pressure_aware_health_window_ms = v;
@@ -582,11 +417,15 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.completion_poll_interval) |v| cfg.completion_poll_interval = v;
     if (g.rx_poll_budget) |v| cfg.rx_poll_budget = v;
     if (g.rx_route_budget) |v| cfg.rx_route_budget = v;
+    if (g.rx_owner_command_budget) |v| cfg.rx_owner_command_budget = v;
     if (g.protocol_ingest_budget) |v| cfg.protocol_ingest_budget = v;
     if (g.engine_event_budget) |v| cfg.engine_event_budget = v;
     if (g.timer_budget) |v| cfg.timer_budget = v;
     if (g.shm_delivery_budget) |v| cfg.shm_delivery_budget = v;
     if (g.tx_submit_budget) |v| cfg.tx_submit_budget = v;
+    if (g.tx_submit_budget_bytes) |v| cfg.tx_submit_budget_bytes = v;
+    if (g.tx_submit_budget_time_us) |v| cfg.tx_submit_budget_time_us = v;
+    if (g.shard_direct_pending_retry_us) |v| cfg.shard_direct_pending_retry_us = v;
     if (g.reclaim_budget) |v| cfg.reclaim_budget = v;
     if (g.advance_time_budget_us) |v| cfg.advance_time_budget_us = v;
     if (g.reclaim_full_interval_ms) |v| cfg.reclaim_full_interval_ms = v;
@@ -618,6 +457,8 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.io_idle_deep_block_ms) |v| cfg.io_idle_deep_block_ms = v;
     if (g.io_idle_poll_timeout_s) |v| cfg.io_idle_poll_timeout_s = v;
     if (g.io_idle_deep_poll_timeout_s) |v| cfg.io_idle_deep_poll_timeout_s = v;
+    if (g.io_idle_poll_timeout_us) |v| cfg.io_idle_poll_timeout_us = v;
+    if (g.io_idle_deep_poll_timeout_us) |v| cfg.io_idle_deep_poll_timeout_us = v;
     if (g.io_cleanup_interval_ms) |v| cfg.io_cleanup_interval_ms = v;
     if (g.processing_cleanup_interval_ms) |v| cfg.processing_cleanup_interval_ms = v;
     if (g.processing_idle_sleep_us) |v| cfg.processing_idle_sleep_us = v;
@@ -712,7 +553,6 @@ fn applyTomlNetwork(alloc: std.mem.Allocator, cfg: *Config, n: anytype) void {
     }
     if (n.ipv6) |v| {
         cfg.iface_ipv6 = alloc.dupe(u8, v) catch cfg.iface_ipv6;
-        cfg.explicit_iface_ipv6 = true;
     }
 }
 
@@ -738,11 +578,15 @@ fn applyTomlAfXdp(alloc: std.mem.Allocator, cfg: *Config, x: anytype) void {
     if (x.hugepages) |v| cfg.af_xdp_hugepages = v;
     if (x.use_need_wakeup) |v| cfg.af_xdp_use_need_wakeup = v;
     if (x.tx_kick_threshold) |v| cfg.af_xdp_tx_kick_threshold = v;
+    if (x.sched_yield_enabled) |v| cfg.af_xdp_sched_yield_enabled = v;
+    if (x.sched_yield_quiet_streak) |v| cfg.af_xdp_sched_yield_quiet_streak = v;
+    if (x.sched_yield_quiet_interval) |v| cfg.af_xdp_sched_yield_quiet_interval = v;
+    if (x.sched_yield_active_interval) |v| cfg.af_xdp_sched_yield_active_interval = v;
+    if (x.napi_kick_interval_rounds) |v| cfg.af_xdp_napi_kick_interval_rounds = v;
+    if (x.napi_kick_min_interval_us) |v| cfg.af_xdp_napi_kick_min_interval_us = v;
+    if (x.idle_wakeup_interval_us) |v| cfg.af_xdp_idle_wakeup_interval_us = v;
     if (x.fake_xsk) |v| cfg.af_xdp_fake_xsk = v;
-    if (x.try_xsk) |v| cfg.af_xdp_try_xsk = v;
-    if (x.bind_try) |v| cfg.af_xdp_bind_try = v;
     if (x.pin_cores) |v| cfg.af_xdp_pin_cores = v;
-    if (x.poll_fd) |v| cfg.af_xdp_poll_fd = v;
     if (x.xskmap_pin) |v| cfg.af_xdp_xskmap_pin = alloc.dupe(u8, v) catch cfg.af_xdp_xskmap_pin;
     if (x.portsmap_pin) |v| cfg.af_xdp_portsmap_pin = alloc.dupe(u8, v) catch cfg.af_xdp_portsmap_pin;
     if (x.port_owners_pin) |v| cfg.af_xdp_port_owners_pin = alloc.dupe(u8, v) catch cfg.af_xdp_port_owners_pin;
@@ -753,7 +597,6 @@ fn applyTomlAfXdp(alloc: std.mem.Allocator, cfg: *Config, x: anytype) void {
     if (x.umem_bytes) |v| cfg.af_xdp_umem_bytes = v;
     if (x.software_rss) |v| cfg.af_xdp_software_rss = v;
     if (x.lend_chunks) |v| cfg.af_xdp_lend_chunks = v;
-    if (x.mode) |v| cfg.af_xdp_mode = alloc.dupe(u8, v) catch cfg.af_xdp_mode;
     if (x.zc_policy) |v| {
         if (std.ascii.eqlIgnoreCase(v, "require")) cfg.af_xdp_zc_policy = .require;
         if (std.ascii.eqlIgnoreCase(v, "prefer")) cfg.af_xdp_zc_policy = .prefer;
@@ -818,6 +661,7 @@ fn applyTomlZlink(cfg: *Config, z: anytype) void {
     if (z.tcp_enable_sack) |v| cfg.tcp_enable_sack = v;
     if (z.tcp_enable_nagle) |v| cfg.tcp_enable_nagle = v;
     if (z.tcp_enable_delayed_ack) |v| cfg.tcp_enable_delayed_ack = v;
+    if (z.tcp_defer_pure_ack) |v| cfg.tcp_defer_pure_ack = v;
     if (z.tcp_max_retrans) |v| cfg.tcp_max_retrans = v;
     if (z.tcp_default_ctrl_window) |v| cfg.tcp_default_ctrl_window = v;
     if (z.tcp_max_rx_window_bytes) |v| cfg.tcp_max_rx_window_bytes = v;
@@ -825,6 +669,14 @@ fn applyTomlZlink(cfg: *Config, z: anytype) void {
     if (z.tcp_tx_inline_payload_cap) |v| cfg.tcp_tx_inline_payload_cap = v;
     if (z.tcp_icmp_rate_window_frames) |v| cfg.tcp_icmp_rate_window_frames = v;
     if (z.tcp_icmp_rate_budget_frames) |v| cfg.tcp_icmp_rate_budget_frames = v;
+    if (z.dos_max_syn_per_sec) |v| cfg.dos_max_syn_per_sec = v;
+    if (z.dos_max_udp_per_sec) |v| cfg.dos_max_udp_per_sec = v;
+    if (z.dos_max_icmp_per_sec) |v| cfg.dos_max_icmp_per_sec = v;
+    if (z.dos_max_half_open_connections) |v| cfg.dos_max_half_open_connections = v;
+    if (z.dos_max_connections_per_ip) |v| cfg.dos_max_connections_per_ip = v;
+    if (z.dos_enable_syn_cookie) |v| cfg.dos_enable_syn_cookie = v;
+    if (z.dos_enable_udp_limit) |v| cfg.dos_enable_udp_limit = v;
+    if (z.dos_enable_icmp_limit) |v| cfg.dos_enable_icmp_limit = v;
     if (z.flow_ctrl_sample_interval_ms) |v| cfg.flow_ctrl_sample_interval_ms = v;
     if (z.flow_ctrl_enabled) |v| cfg.flow_ctrl_enabled = v;
     if (z.single_threaded) |v| cfg.single_threaded = v;
@@ -889,7 +741,6 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_RX_WORKERS_PER_QUEUE")) |v| {
         cfg.rx_workers_per_queue = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.rx_workers_per_queue;
     }
-    if (getEnv("ZLSTACK_RX_SPSC")) |v| cfg.rx_spsc = parseBool(v, cfg.rx_spsc);
     if (getEnv("ZLSTACK_RX_SPSC_CAPACITY")) |v| {
         cfg.rx_spsc_capacity = std.fmt.parseUnsigned(usize, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.rx_spsc_capacity;
     }
@@ -898,6 +749,13 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     }
     if (getEnv("ZLSTACK_APP_TX_MAILBOX_CAPACITY")) |v| {
         cfg.app_tx_mailbox_capacity = std.fmt.parseUnsigned(usize, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_mailbox_capacity;
+    }
+    if (getEnv("ZLSTACK_APP_TX_QUANTUM_BYTES")) |v| cfg.app_tx_quantum_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_quantum_bytes;
+    if (getEnv("ZLSTACK_APP_TX_DEFICIT_CAP_BYTES")) |v| cfg.app_tx_deficit_cap_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_deficit_cap_bytes;
+    if (getEnv("ZLSTACK_APP_TX_MAX_BURST_BYTES")) |v| cfg.app_tx_max_burst_bytes = std.fmt.parseUnsigned(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_max_burst_bytes;
+    if (getEnv("ZLSTACK_APP_TX_DEFAULT_WEIGHT")) |v| cfg.app_tx_default_weight = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_tx_default_weight;
+    if (getEnv("ZLSTACK_APP_SHARD_COUNT")) |v| {
+        cfg.app_shard_count = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.app_shard_count;
     }
     if (getEnv("ZLSTACK_LENT_TX_MAILBOX_CAPACITY")) |v| {
         cfg.lent_tx_mailbox_capacity = std.fmt.parseUnsigned(usize, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.lent_tx_mailbox_capacity;
@@ -961,6 +819,22 @@ fn applyTestEnvOverrides(cfg: *Config) void {
         if (std.ascii.eqlIgnoreCase(v, "fast_slots")) cfg.ooo_mode = .fast_slots;
         if (std.ascii.eqlIgnoreCase(v, "bitmap_segmented")) cfg.ooo_mode = .bitmap_segmented;
     }
+    // 跨进程部署的强化捎带确认开关。生产路径由 applyEnvFieldOverrides 的通用
+    // 字段循环自动覆盖；但测试构建下 load() 会提前返回、只走本白名单，
+    // 因此必须在此显式登记，否则单测无法覆盖 env 优先级。
+    if (getEnv("ZLSTACK_TCP_DEFER_PURE_ACK")) |v| cfg.tcp_defer_pure_ack = parseBool(v, cfg.tcp_defer_pure_ack);
+    // 测试构建在这里提前返回，不能依赖生产路径的通用字段循环。
+    // 热路径调优字段仍需保留环境变量覆盖回归，避免测试默认值掩盖部署行为。
+    if (getEnv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS")) |v| cfg.app_shard_engine_probe_interval_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.app_shard_engine_probe_interval_rounds);
+    if (getEnv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS")) |v| cfg.worker_idle_medium_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.worker_idle_medium_rounds);
+    if (getEnv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS")) |v| cfg.worker_idle_deep_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.worker_idle_deep_rounds);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED")) |v| cfg.af_xdp_sched_yield_enabled = parseBool(v, cfg.af_xdp_sched_yield_enabled);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK")) |v| cfg.af_xdp_sched_yield_quiet_streak = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_quiet_streak);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL")) |v| cfg.af_xdp_sched_yield_quiet_interval = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_quiet_interval);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL")) |v| cfg.af_xdp_sched_yield_active_interval = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_active_interval);
+    if (getEnv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS")) |v| cfg.af_xdp_napi_kick_interval_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_napi_kick_interval_rounds);
+    if (getEnv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US")) |v| cfg.af_xdp_napi_kick_min_interval_us = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_napi_kick_min_interval_us);
+    if (getEnv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US")) |v| cfg.af_xdp_idle_wakeup_interval_us = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_idle_wakeup_interval_us);
     return;
 }
 
@@ -994,6 +868,7 @@ fn loadTomlFile(alloc: std.mem.Allocator, cfg: *Config) void {
 
 /// 由 load() 抽取：全部 Config 字段的环境变量覆盖循环（纯搬移）。
 fn applyEnvFieldOverrides(cfg: *Config) void {
+    if (getEnv("ZLSTACK_WORKER_IDLE_SPIN_COUNT")) |v| cfg.worker_idle_spin_count = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.worker_idle_spin_count;
     // 环境变量统一通过 inline for 加载（支持所有标量字段和枚举类型）
     // 优先级：环境变量 > TOML 文件 > 默认值
     inline for (std.meta.fields(Config)) |f| {
@@ -1015,7 +890,6 @@ fn applyEnvFieldOverrides(cfg: *Config) void {
             if (std.mem.eql(u8, f.name, "iface_netmask")) cfg.explicit_iface_netmask = true;
             if (std.mem.eql(u8, f.name, "iface_mtu")) cfg.explicit_iface_mtu = true;
             if (std.mem.eql(u8, f.name, "iface_gateway")) cfg.explicit_iface_gateway = true;
-            if (std.mem.eql(u8, f.name, "iface_ipv6")) cfg.explicit_iface_ipv6 = true;
 
             const trimmed = std.mem.trim(u8, v, " \t\r\n");
             if (f.type == bool) {
@@ -1410,6 +1284,20 @@ pub fn load(alloc: std.mem.Allocator) Config {
     // 同步运行时可变字段的初始值
     cfg.rt_max_tcp_conn = .init(cfg.max_tcp_conn);
     cfg.rt_tcp_msl_ms = .init(cfg.tcp_msl_ms);
+    cfg.rt_stats_sample_interval_ms = .init(cfg.stats_sample_interval_ms);
+    cfg.rt_stats_idle_sleep_us = .init(cfg.stats_idle_sleep_us);
+    cfg.rt_heap_trim_interval_ms = .init(cfg.heap_trim_interval_ms);
+    cfg.rt_flow_ctrl_enabled = .init(if (cfg.flow_ctrl_enabled) 1 else 0);
+    cfg.rt_flow_ctrl_sample_interval_ms = .init(cfg.flow_ctrl_sample_interval_ms);
+    cfg.rt_reclaim_gc_budget = .init(cfg.reclaim_gc_budget);
+    cfg.rt_reclaim_gc_scan_limit = .init(cfg.reclaim_gc_scan_limit);
+    cfg.rt_reclaim_terminal_timeout_ms = .init(cfg.reclaim_terminal_timeout_ms);
+    cfg.rt_reclaim_closed_force_timeout_ms = .init(cfg.reclaim_closed_force_timeout_ms);
+    cfg.rt_time_wait_reclaim_timeout_ms = .init(cfg.time_wait_reclaim_timeout_ms);
+    cfg.rt_ingress_pressure_idle_ms = .init(cfg.ingress_pressure_idle_ms);
+    cfg.rt_ingress_pressure_expire_budget = .init(cfg.ingress_pressure_expire_budget);
+    cfg.rt_cid_route_idle_ms = .init(cfg.cid_route_idle_ms);
+    cfg.rt_cid_route_expire_budget = .init(cfg.cid_route_expire_budget);
     global = cfg;
     return cfg;
 }

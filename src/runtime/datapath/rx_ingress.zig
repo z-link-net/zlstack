@@ -17,6 +17,7 @@ const AppRuntimeWorker = worker_mod.AppRuntimeWorker;
 const physical_rx_reclaim = @import("physical_rx_reclaim.zig");
 const runtime_tx = @import("../core/runtime_tx.zig");
 const rx_batch_mod = @import("rx_batch.zig");
+const rx_owner_command = @import("rx_owner_command.zig");
 const ingress_router_mod = @import("ingress_router.zig");
 const ingress_parser = @import("ingress_parser.zig");
 const trace = @import("../../observability/trace.zig");
@@ -52,7 +53,7 @@ pub fn consumeRxBudget(budget: usize, count: usize) !usize {
     return budget - count;
 }
 
-pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps) !usize {
+pub fn recvBackendRxBatch(self: *AppRuntimeWorker, engine: ?*zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps) !usize {
     const n = try ingestBackendRxIntoScratch(self, engine, backend, std.math.maxInt(usize));
     // mpsc_aggregate 路径：ingestBackendRx 会调用 incRxPackets，但本函数被
     // driveManyToMany 直接使用，必须在此补上计数器递增，否则 watchdog 看到的
@@ -109,7 +110,7 @@ pub fn mapHandoffReason(err: anyerror) rx_batch_mod.Reason {
         error.StaleGeneration => .stale_generation,
         error.StaleLease, error.InvalidLease => .lease_invalid,
         error.NotOwner => .wrong_owner,
-        error.MailboxFull => .mailbox_full,
+        error.LaneFull, error.MailboxFull => .mailbox_full,
         error.InvalidRuntime, error.RuntimeNotReady => .runtime_unavailable,
         error.OutOfMemory => .allocation_failed,
         else => .runtime_unavailable,
@@ -168,18 +169,18 @@ pub fn activeIngressRouter(self: *AppRuntimeWorker) ?*ingress_router_mod.Ingress
 
 pub fn expireIngressFlows(self: *AppRuntimeWorker, now_ns: u64) void {
     if (!self.is_io_worker) return;
-    if (now_ns < self.last_flow_expire_ns + @as(u64, self.cfg.ingress_flow_expire_interval_ms) * std.time.ns_per_ms) return;
+    if (now_ns < self.last_flow_expire_ns + @as(u64, self.cfg_hot.ingress_flow_expire_interval_ms) * std.time.ns_per_ms) return;
     self.last_flow_expire_ns = now_ns;
     const router = activeIngressRouter(
         self,
     ) orelse return;
     const expired = router.expireIdle(
         now_ns,
-        @as(u64, self.cfg.ingress_flow_idle_ms) * std.time.ns_per_ms,
-        self.cfg.ingress_flow_expire_budget,
+        @as(u64, self.cfg_hot.ingress_flow_idle_ms) * std.time.ns_per_ms,
+        self.cfg_hot.ingress_flow_expire_budget,
     );
     if (expired > 0) {
-        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, self.cfg.ingress_flow_expire_budget });
+        std.log.debug("IngressRouter expired {} idle flows queue={} budget={}", .{ expired, self.queue_id, self.cfg_hot.ingress_flow_expire_budget });
     }
 }
 
@@ -289,7 +290,6 @@ pub fn recordIngressPath(self: *AppRuntimeWorker, item: *rx_batch_mod.Item, reje
     // P0-PERF: 批量化到 pc_batch，避免每包 3 次 atomic fetchAdd。
     self.pc_batch.recordIngressPathBatch(
         owner == .queue_owner,
-        owner == .app_runtime,
         rejected,
     );
     item.path_recorded = true;
@@ -331,6 +331,10 @@ pub fn recordQueueOwnerTerminal(self: *AppRuntimeWorker, item: *rx_batch_mod.Ite
 /// 显式的无 listener 兼容候选），且不得在 Router 失败后
 /// 悄悄到达源 Engine。
 pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *rx_batch_mod.Item, now_ns: u64) TypedSubmitResult {
+    return submitTypedRxItemImpl(self, engine, item, now_ns, null);
+}
+
+fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *rx_batch_mod.Item, now_ns: u64) TypedSubmitResult {
     if (!self.is_io_worker) return .not_app;
     const packet = item.packet;
     const flow_key = extractIngressFlowKey(packet) orelse return .not_app;
@@ -434,7 +438,6 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         item.admitted = false;
         return .consumed;
     };
-    const direct = if (source.bindingSnapshot()) |snapshot| snapshot.affinity.direct() else false;
     // 方案 B（设计评审 20261105）：QUIC 分片归属由显式 CID 登记表决定，不再用
     // “DCID 最低 1 bit + 端口奇偶”的公式——该公式输入只有 2 bit，单监听端口可达
     // 分片恒 ≤ 2，且与握手 Initial 的五元组路由不同源，会把 1-RTT 送到并未持有
@@ -531,26 +534,16 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
             }
         }
     }
-    if (flow_key.src_port == 20003 or flow_key.dst_port == 20003 or flow_key.src_port == 20006 or flow_key.dst_port == 20006) {
-        std.log.warn("[PORT_TRACK] submitTypedRxItem port={} target_shard={} is_syn={}", .{
-            if (flow_key.src_port == 8080) flow_key.dst_port else flow_key.src_port,
-            target_shard,
-            isInitialTcpSyn(packet),
-        });
-    }
-    const spsc_reservation = if (!direct) blk: {
-        break :blk ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
-            if (err == error.SpscDisabled) break :blk null;
-            item.disposition = .rejected;
-            item.reason = mapHandoffReason(err);
-            self.rx_batch.recordFailureReason(item.reason);
-            ctx.recordFailureReason(item.reason);
-            releaseRejectedRxItem(self, item);
-            freeRejectedPacket(self, engine, packet);
-            return .consumed;
-        };
-    } else null;
-    if (!direct and ctx.stack_runtime.lanes.rxSpscEnabled() and spsc_reservation == null) {
+    const spsc_reservation = ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
+        item.disposition = .rejected;
+        item.reason = mapHandoffReason(err);
+        self.rx_batch.recordFailureReason(item.reason);
+        ctx.recordFailureReason(item.reason);
+        releaseRejectedRxItem(self, item);
+        freeRejectedPacket(self, engine, packet);
+        return .consumed;
+    };
+    const reservation = spsc_reservation orelse {
         item.disposition = .rejected;
         item.reason = .mailbox_full;
         self.rx_batch.recordFailureReason(.mailbox_full);
@@ -559,10 +552,10 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         releaseRejectedRxItem(self, item);
         freeRejectedPacket(self, engine, packet);
         return .consumed;
-    }
+    };
 
     if (!popAdmittedRxDescriptor(self, item)) {
-        if (spsc_reservation) |reservation| _ = ctx.stack_runtime.cancelReservedRx(reservation) catch {
+        _ = ctx.stack_runtime.cancelReservedRx(reservation) catch {
             swallowed.note(.runtime_best_effort);
         };
         item.disposition = .rejected;
@@ -575,7 +568,7 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         return .consumed;
     }
 
-    const envelope = source.detachRxLeaseWithHandleAndMetadata(
+    const envelope = source.detachRxLeaseWithHandleAndMetadataInto(
         self.worker_id,
         packet,
         target,
@@ -588,26 +581,24 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         };
         if (now_ns -| detach_diag.last_ns >= std.time.ns_per_s) {
             detach_diag.last_ns = now_ns;
-            std.log.warn("DETACH_DIAG queue={} shard={} err={s} buffer_id={} lease_id={}", .{
+            std.log.warn("DETACH_DIAG queue={} shard={} err={s} buffer_id={} lease_id={} pending={} cmd_depth={}", .{
                 self.queue_id,
                 target_shard,
                 @errorName(err),
                 item.descriptor.buffer_id,
                 item.descriptor.lease_id,
+                source.pending_rx_count(),
+                source.rxOwnerCommandDepth(),
             });
         }
-        if (spsc_reservation) |reservation| {
-            ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
-                ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(target_shard, source);
-                std.log.err("submitTypedRxItem: RX SPSC reservation cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
-            };
-        }
+        ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
+            ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(target_shard, source);
+            std.log.err("submitTypedRxItem: RX SPSC reservation cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
+        };
         source.releaseBuffer(self.worker_id, item.descriptor.buffer_id) catch {
             swallowed.note(.runtime_best_effort);
         };
-        if (spsc_reservation != null) {
-            ctx.stack_runtime.recordRxSpscSourceRestoreForShard(target_shard, source);
-        }
+        ctx.stack_runtime.recordRxSpscSourceRestoreForShard(target_shard, source);
         item.disposition = .rejected;
         const reason = mapHandoffReason(err);
         item.reason = reason;
@@ -621,83 +612,26 @@ pub fn submitTypedRxItem(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
     // 在任何直接或邮箱投递路径释放源移交前
     // 发布该新见证。
     physical_rx_reclaim.syncPhysicalRxWitness(self, packet);
-    if (spsc_reservation != null) ctx.stack_runtime.recordRxSpscSourceDetachForShard(target_shard, source);
+    ctx.stack_runtime.recordRxSpscSourceDetachForShard(target_shard, source);
     item.admitted = false;
-    if (direct) {
-        ctx.stack_runtime.ingestRxDirect(
-            target,
-            target_shard,
-            source,
-            self.worker_id,
-            envelope,
-            now_ns,
-        ) catch |err| {
-            _ = source.executeRxOwnerCommand(self.worker_id, .{ .abort_and_requeue = .{
-                .envelope = envelope,
-                .descriptor = envelope.descriptor,
-            } }) catch |rollback_err| {
-                source.requestRxReclaim(envelope) catch {
-                    swallowed.note(.runtime_best_effort);
-                };
-                rate_limit_log.warn("submitTypedRxItem: direct RX rollback deferred queue={} target={} err={}", .{ self.queue_id, target.slot, rollback_err });
-            };
-            item.disposition = .rejected;
-            const reason = mapHandoffReason(err);
-            item.reason = reason;
-            self.rx_batch.recordFailureReason(reason);
-            ctx.recordFailureReason(reason);
-            item.admitted = false;
-            return .consumed;
+    ctx.stack_runtime.commitReservedRx(reservation, envelope) catch |err| {
+        ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
+            ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(reservation.shard_index, source);
+            std.log.err("submitTypedRxItem: RX SPSC commit rollback cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
         };
-        item.disposition = .typed_app;
-        item.reason = .none;
-        handoff_committed = true;
-        return .accepted;
-    }
-
-    if (spsc_reservation) |reservation| {
-        ctx.stack_runtime.commitReservedRx(reservation, envelope) catch |err| {
-            ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
-                ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(reservation.shard_index, source);
-                std.log.err("submitTypedRxItem: RX SPSC commit rollback cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
-            };
-            if (!ctx.stack_runtime.rollbackTypedRx(source, envelope)) {
-                self.typed_rx_rollback_pressure +%= 1;
-            }
-            item.disposition = .rejected;
-            item.reason = mapHandoffReason(err);
-            self.rx_batch.recordFailureReason(item.reason);
-            ctx.recordFailureReason(item.reason);
-            item.admitted = false;
-            return .owner_pending;
-        };
-    } else ctx.stack_runtime.submitRxEnvelopeToShard(target_shard, source, envelope) catch |err| {
-        // 目标 AppRuntime 拥有回滚准入。若源
-        // 属主命令邮箱已满，它将此精确 envelope 保留为
-        // 残留；绕过该 API 会悄悄丢失租约。
         if (!ctx.stack_runtime.rollbackTypedRx(source, envelope)) {
             self.typed_rx_rollback_pressure +%= 1;
-            if (shouldReportPressure(self.typed_rx_rollback_pressure)) {
-                std.log.warn("submitTypedRxItem: App Runtime retained owner rollback residual queue={} target={} err={} pressure={}", .{ self.queue_id, target.slot, err, self.typed_rx_rollback_pressure });
-            }
         }
         item.disposition = .rejected;
-        const reason = mapHandoffReason(err);
-        item.reason = reason;
-        self.rx_batch.recordFailureReason(reason);
-        ctx.recordFailureReason(reason);
-        if (err == error.MailboxFull) execution_paths.recordLaneFull();
-        if (err == error.StaleGeneration) execution_paths.recordGenerationStale();
-        // detach 后源属主命令同时拥有描述符与包
-        // 终端动作。不要在此释放或裸回退。
+        item.reason = mapHandoffReason(err);
+        self.rx_batch.recordFailureReason(item.reason);
+        ctx.recordFailureReason(item.reason);
         item.admitted = false;
         return .owner_pending;
     };
 
-    // lane/邮箱现在拥有 envelope，但 shard worker 可能
-    // 停驻在空闲 futex：这是 typed RX 唯一的
-    // 生产者侧唤醒边沿，typed RX 绕过了 engine 完成回调。
-    ctx.wakeWorker(target_shard);
+    // Typed RX 的唯一数据面是 AppShard 主动拉取 SPSC lane。生产者只发布
+    // committed slot，不为业务 descriptor 触发逐包 worker 唤醒。
     item.disposition = .typed_app;
     item.reason = .none;
     handoff_committed = true;
@@ -733,7 +667,7 @@ pub fn ingestPacketBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, batch: 
             continue;
         }
 
-        const typed_result = submitTypedRxItem(self, engine, batch_item, now_ns);
+        const typed_result = submitTypedRxItemImpl(self, engine, batch_item, now_ns);
         switch (typed_result) {
             .owner_pending, .consumed => {
                 // SUBMIT_REJECT_DIAG: 每秒 dump 一个 submit 阶段拒绝项的原因。
@@ -844,7 +778,7 @@ pub fn ingestPacketBatch(self: *AppRuntimeWorker, engine: *zlink.Engine, batch: 
         }
     }
 
-    if (!self.cfg.zero_copy) {
+    if (!self.cfg_hot.zero_copy) {
         var copied: [config.GLOBAL_BATCH_SIZE]*zlink.buffer.PacketBuf = undefined;
         var copied_count: usize = 0;
         for (source_packets) |pkt| {
@@ -928,16 +862,20 @@ pub fn fastPathArpPackets(
     return batch.len();
 }
 
-pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
+pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: *const @import("../../backend/trait.zig").BackendOps, now_ns: u64) !usize {
     var total_count: usize = 0;
-    const cfg = self.cfg;
+    const cfg = self.cfg_hot;
     // 带 EWMA 自适应批处理的 RX 轮询与协议注入。
-    const q_depth = if (self.queue_runtime) |qr| qr.ingress.depth() else 0;
-    const adaptive_budget: usize = if (cfg.adaptive_batching)
-        self.adaptive_tuner.update(self.last_rx_count, q_depth)
-    else
-        cfg.protocol_ingest_budget;
-    self.current_adaptive_budget = adaptive_budget;
+    // 每 16 轮才读取跨核 ingress.depth() 并更新 EWMA，其余轮复用缓存预算
+    // （消费者侧 SPSC 索引缓存行弹跳是 ingestBackendRx 最大自采样来源）。
+    const adaptive_budget: usize = if (cfg.adaptive_batching) blk: {
+        if (self.adaptive_tuner.shouldSampleUpdate()) {
+            const q_depth = if (self.queue_runtime) |qr| qr.ingress.depth() else 0;
+            break :blk self.adaptive_tuner.update(self.drain_hot.last_rx_count, q_depth);
+        }
+        break :blk self.adaptive_tuner.budget();
+    } else cfg.protocol_ingest_budget;
+    self.runtime_context.exec_hot.current_adaptive_budget = adaptive_budget;
 
     var ingest_budget: usize = adaptive_budget;
     const poll_budget: usize = if (cfg.adaptive_batching)
@@ -971,18 +909,18 @@ pub fn ingestBackendRx(self: *AppRuntimeWorker, engine: *zlink.Engine, backend: 
             self.shard_stage_stats.rx_poll_yields += 1;
         }
     }
-    self.last_rx_count = total_count;
-    self.last_queue_depth = q_depth;
+    self.drain_hot.last_rx_count = total_count;
+    self.drain_hot.last_queue_depth = self.adaptive_tuner.cached_depth;
     return total_count;
 }
 
 pub fn ingestBackendRxIntoScratch(
     self: *AppRuntimeWorker,
     maybe_engine: ?*zlink.Engine,
-    backend: @import("../../backend/trait.zig").BackendOps,
+    backend: *const @import("../../backend/trait.zig").BackendOps,
     max_packets: usize,
 ) !usize {
-    const cfg = self.cfg;
+    const cfg = self.cfg_hot;
     const scratch_cap = self.rx_scratch_slices.len;
     const batch_limit = boundedRxBatchLimit(config.GLOBAL_BATCH_SIZE, cfg.batch_size, scratch_cap, max_packets);
     if (batch_limit == 0) return 0;
@@ -1010,6 +948,7 @@ pub fn ingestBackendRxIntoScratch(
         }
         for (0..n) |i| {
             self.rx_packets[i] = @ptrCast(@alignCast(self.rx_raw[i]));
+            @import("../../common/rx_retrans_trace.zig").observe(1, self.rx_packets[i].head());
             if (maybe_engine) |rx_engine| {
                 _ = physical_rx_reclaim.installPhysicalRxReclaim(self, rx_engine, self.rx_packets[i]);
             }

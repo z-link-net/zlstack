@@ -2,7 +2,7 @@
 //! 从 server.zig 拆分：AppRuntime 数据/完成事件扫描与消费、路径诊断、
 //! 数据包载荷边界校验。
 const std = @import("std");
-const config_mod = @import("../../config.zig");
+const cfg_injection = @import("cfg_injection.zig");
 const state = @import("state.zig");
 const state_obs = @import("state_observability.zig");
 const route_mod = @import("delivery_route.zig");
@@ -19,6 +19,8 @@ const AppContextAlias = @import("../../runtime/app/app_context.zig").AppContext;
 const DeliveryItemAlias = app_mod.DeliveryItem;
 
 pub fn emitAppRuntimePathDiag(app: *App, ctx: *@import("../../runtime/app/app_context.zig").AppContext, now_ns: u64) void {
+    // 周期路径诊断默认关闭，避免每秒在 UDS worker 上格式化多条大 warn 行。
+    if (!cfg_injection.get().debug) return;
     if (ctx.path_diag_last_ns != 0 and now_ns -% ctx.path_diag_last_ns < std.time.ns_per_s) return;
     ctx.path_diag_last_ns = now_ns;
     const handle = app.app_runtime_handle orelse return;
@@ -88,7 +90,7 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
     // 1024。高并发下，有界的 runtime-data 队列因此
     // 即使 SHM/TX 健康也达到了 4096 条上限。保持
     // 队列有界，但消费与完成事件路径相当的批次。
-    var budget: usize = @max(@as(usize, config_mod.global.completion_scan_budget), 1);
+    var budget: usize = @max(@as(usize, cfg_injection.get().completion_scan_budget), 1);
     while (budget > 0) : (budget -= 1) {
         const item = ctx.popRuntimeData() orelse break;
         _ = ctx.path_runtime_data_polled.fetchAdd(1, .monotonic);
@@ -98,7 +100,7 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
             ctx.releaseRuntimeLease(item.lease);
             continue;
         };
-        const rx_efd = app.runtimeRxEventFd(conn_id) orelse {
+        var rx_efd = app.runtimeRxEventFd(conn_id) orelse {
             if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id) == null) {
                 ctx.releaseRuntimeLease(item.lease);
                 continue;
@@ -106,6 +108,12 @@ pub fn drainAppRuntimeData(app: *App, ctx: *@import("../../runtime/app/app_conte
             ctx.deferRuntimeData(item);
             break;
         };
+        // Stage3-①: 共享通道 fd 直达 conn 归属 worker 的 per-worker efd。
+        if (rx_efd == app.rx_efd) {
+            if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id)) |binding| {
+                rx_efd = app.rxEfdForShard(binding.shard_index);
+            }
+        }
         const buf_idx = app.shm_pool.allocBuffer() orelse {
             ctx.deferRuntimeData(item);
             break;
@@ -189,7 +197,7 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
         _ = ctx.path_blocked_delivery_full.fetchAdd(1, .monotonic);
         return .blocked;
     }
-    const rx_efd = app.runtimeRxEventFd(conn_id) orelse {
+    var rx_efd = app.runtimeRxEventFd(conn_id) orelse {
         // accept_conn 可能与首个 recv/terminal 事件竞态。保留
         // 该事件，直到 App 安装好 eventfd 和 conn 映射。
         if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id) == null) {
@@ -199,11 +207,17 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
         _ = ctx.path_blocked_missing_eventfd.fetchAdd(1, .monotonic);
         return .blocked;
     };
+    // Stage3-①: 共享通道 fd 直达 conn 归属 worker 的 per-worker efd。
+    if (rx_efd == app.rx_efd) {
+        if (@import("../../runtime/app/app_handle.zig").global().resolve(conn_id)) |binding| {
+            rx_efd = app.rxEfdForShard(binding.shard_index);
+        }
+    }
     const route = route_mod.DeliveryRouteSidecarV1.appRuntime(
         ctx.stack_runtime.protocol.identity(),
         app.drain_shard,
     ) catch {
-        _ = state_obs.route_fallback_count.fetchAdd(1, .monotonic);
+        _ = state_obs.counters.route_fallback_count.fetchAdd(1, .monotonic);
         return .consumed;
     };
     var kind: app_mod.DeliveryKind = .recv_ready;
@@ -289,7 +303,7 @@ fn processAppRuntimeCompletion(app: *App, ctx: *@import("../../runtime/app/app_c
     return .consumed;
 }
 pub fn drainAppRuntimeCompletions(app: *App, ctx: *@import("../../runtime/app/app_context.zig").AppContext) void {
-    var budget: usize = @max(@as(usize, config_mod.global.completion_scan_budget), 1);
+    var budget: usize = @max(@as(usize, cfg_injection.get().completion_scan_budget), 1);
     // 暂时无法物化的事件不得阻止主队列的扫描。
     // 在本轮有界遍历中把阻塞事件保留在本地，然后
     // 按原始遇到顺序追加到延迟 FIFO。

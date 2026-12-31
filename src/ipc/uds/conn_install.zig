@@ -17,12 +17,12 @@ pub fn installConnAppState(app: *App, conn_id: u64, rx_efd: i32, tx_efd: i32) vo
 
     if (shard < state.MAX_SHARDS and local_id < state.MAX_CONNS_PER_SHARD) {
         // P0-fix: 使用 per-shard 锁保护 conn_apps 写入，与 retryConnDelivery 读取互斥。
-        conn_state.conn_apps_locks[shard].lock();
-        conn_state.conn_apps[shard][local_id] = app;
-        conn_state.conn_rx_eventfds[shard][local_id] = rx_efd;
-        conn_state.conn_tx_eventfds[shard][local_id] = tx_efd;
+        conn_state.tables.conn_apps_locks[shard].lock();
+        conn_state.tables.conn_apps[shard][local_id] = app;
+        conn_state.tables.conn_rx_eventfds[shard][local_id] = rx_efd;
+        conn_state.tables.conn_tx_eventfds[shard][local_id] = tx_efd;
         state.markTxEpollRegistryDirty();
-        conn_state.conn_apps_locks[shard].unlock();
+        conn_state.tables.conn_apps_locks[shard].unlock();
     }
     app.addConn(conn_id);
 }
