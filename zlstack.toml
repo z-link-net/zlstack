@@ -71,9 +71,6 @@ worker_mode = "many_to_many"
 app_shard_protocol_owner = true
 # 新架构: 使用 Typed TX Descriptor 替代 AppTxCopy（P7 门禁）
 typed_tx_descriptor = true
-# 新架构: 启用 Shard-Direct 数据面 region（App <-> AppShard 直连 TX/RX lane）。
-# false 时回退旧 SHM ring / UDS delivery 路径；环境变量 ZLSTACK_SHARD_DIRECT 优先级更高。
-shard_direct_enabled = true
 # SPSC 队列容量（针对 30k~100k 高并发突发防溢出，优化为 16384，省下 768MB 内存并保持充裕突发缓冲）
 rx_spsc_capacity = 16384
 # Ingress 回退描述符扫描缓冲区容量（对齐科学默认值 8192，节省 ~14MB）

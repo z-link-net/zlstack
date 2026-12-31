@@ -584,59 +584,8 @@ fn stopDetachedAppWork(app: *App) void {
     // App 已撤销生产者准入。先让既有派发者退出，再由清理线程独占收割异步批次。
     state.wakeAllTxDispatch();
     app.waitForProducers();
-    @import("tx_drain_batch_async.zig").shutdownLentAsync(app);
     // 异步 slot 持有的 ingress 引用由收割释放，不能在收割前等待它们归零。
     if (app.app_context) |ctx| ctx.waitForIngress();
-}
-
-test "cleanup: rejected async TX releases ingress before detached App teardown waits" {
-    const testing = std.testing;
-    const context_mod = @import("../../runtime/app/app_context.zig");
-    const runtime_mod = @import("../../runtime/app/app_runtime.zig");
-    const lane_mod = @import("../../runtime/app/lent_async_lane.zig");
-    var cfg = @import("../../config.zig").global;
-    cfg.backend = .tap;
-    cfg.app_shard_count = 1;
-    const runtime = try runtime_mod.AppRuntime.create(testing.allocator, 833, 1033, cfg);
-    const ctx = try context_mod.AppContext.init(testing.allocator, 833, runtime);
-    defer ctx.deinit();
-    var lane = lane_mod.LentAsyncState{};
-    try lane.init(testing.allocator);
-    defer lane.deinit(testing.allocator);
-
-    var app: App = undefined;
-    app.app_id = 833;
-    app.app_context = ctx;
-    app.lent_async = &lane;
-    app.producer_refs = .init(0);
-    app.stopping = .init(false);
-    ctx.is_running.store(true, .release);
-    runtime.protocol.enableProtocolCommandLane();
-    const slot = lane.acquireSlot() orelse return error.TestUnexpectedResult;
-    slot.count = 0;
-    slot.gate_index = 0;
-    slot.submitted_ts_ns = 1;
-    try testing.expect(lane.tryGateAcquire(0, slot));
-    try testing.expect(ctx.retainIngress());
-    slot.ingress = ctx;
-    slot.command = .{
-        .kind = .send_lent_batch,
-        .handle = 0,
-        .data = &.{},
-        .async_done = true,
-        .done_queue = &lane.done.?,
-    };
-    runtime.protocol.enqueueProtocolCommand(&slot.command) catch |err| {
-        ctx.releaseIngress();
-        return err;
-    };
-    lane.pending = 1;
-    lane.noteSubmitted(1, 0);
-    try testing.expect(app.beginStopping());
-    stopDetachedAppWork(&app);
-    try testing.expectEqual(@as(u32, 0), ctx.ingress_refs.load(.acquire));
-    try testing.expectEqual(@as(usize, 0), lane.pending);
-    try testing.expect(!slot.in_use);
 }
 
 fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_crash: bool) void {
@@ -681,7 +630,6 @@ fn cleanupDetachedApp(worker_id: u16, app: *App, publications_revoked: bool, is_
 
 fn completeTeardownApp(worker_id: u16, app: *App, publications_revoked: bool, is_crash: bool) bool {
     var cleanup_failed = false;
-    if (!revokeShardDirectRoute(app)) cleanup_failed = true;
     // 在移除 Manager 可见性或释放运行时槽之前撤销
     // 权威路由。完整句柄防止过期的 App
     // 拆除撤销替换代际。

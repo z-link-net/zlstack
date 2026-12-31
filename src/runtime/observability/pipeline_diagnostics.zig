@@ -144,13 +144,12 @@ fn emitAppWorkerDiagnostics(rt: *runtime.StackRuntime) void {
             info.rx_ring_age_max_ns / std.time.ns_per_ms,
             info.rx_ring_age_samples,
         });
-        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_pending={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}|pull_rounds={d}|pull_empty={d}|pull_nonempty={d}|pull_lane_scans={d}|pull_items={d}|pull_wait_ms={d}|pull_wake_suppressed={d}", .{
+        std.log.warn("APP_BACKPRESSURE|app_id={d}|tx_retry={d}|tx_retry_exhausted={d}|tx_retry_stall={d}|tx_retry_oldest_ms={d}|lent_gate_bp={d}|lent_slot_bp={d}|lent_submitted={d}|lent_reaped={d}|lent_oldest_ms={d}|lent_inflight_bytes={d}|eff_drives={d}|timer_late_ms_max={d}|pull_rounds={d}|pull_empty={d}|pull_nonempty={d}|pull_lane_scans={d}|pull_items={d}|pull_wait_ms={d}|pull_wake_suppressed={d}", .{
             info.app_id,
             info.tx_retry_count,
             info.tx_retry_exhausted,
             info.tx_retry_stall_rounds,
             info.tx_retry_oldest_age_ns / std.time.ns_per_ms,
-            info.lent_async_pending,
             info.lent_gate_backpressure,
             info.lent_slot_backpressure,
             info.lent_submitted_batches,

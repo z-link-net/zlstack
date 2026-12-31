@@ -4,7 +4,7 @@
 > 不要手工编辑；改字段后运行 `python3 scripts/lib/gen_config_reference.py`，
 > `scripts/gate/ci_gate.sh` 会用 `--check` 校验是否过期。
 
-当前共 **278** 个 `Config` 字段。标量和枚举字段可用
+当前共 **276** 个 `Config` 字段。标量和枚举字段可用
 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级：环境变量 > TOML > 默认值）；`dns` 使用 TOML。
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
@@ -24,8 +24,6 @@
 | `prometheus_port` | `u16` | `9100` | `ZLSTACK_PROMETHEUS_PORT` | Prometheus HTTP 指标导出器监听端口。 |
 | `zero_copy` | `bool` | `true` | `ZLSTACK_ZERO_COPY` | 在支持时使用零拷贝 RX/TX。 |
 | `typed_rx_zero_copy` | `bool` | `true` | `ZLSTACK_TYPED_RX_ZERO_COPY` | 类型化 RX 零拷贝接管：把物理 QueueOwner 缓冲区直接交给 App 引擎，而不是将载荷复制到其池中。需要基础 零拷贝姿态；此时源提交仅关闭自身账本，由 缓冲区自身的物理回收回调将最终的 pool.free 路由 回 QueueOwner。零拷贝（true）是默认生产姿态。 |
-| `lent_async_tx` | `bool` | `true` | `ZLSTACK_LENT_TX_ASYNC` | Stage1 LENT TX 异步提交（SHM Ring Dataplane V2 方案）：true 时 send_lent_batch 提交即返回，结果经 App done 队列批量收割， 不再逐批 waitProtocolCommand 同步往返；false 回退既有同步路径。 仅 AF_XDP 后端生效；需重启生效。 环境变量 ZLSTACK_LENT_TX_ASYNC 可覆盖。 |
-| `shard_direct_enabled` | `bool` | `false` | `ZLSTACK_SHARD_DIRECT` | 独立 Shard-Direct 数据面 region：可在 TOML [global] 中配置 shard_direct_enabled（默认 false）；开启后 register_app 可回置 NEG_CAP_SHARD_DIRECT 并按 shard_direct_attach 分配 region。 环境变量 ZLSTACK_SHARD_DIRECT 优先级更高，可覆盖并回退旧路径（=0）。 |
 | `tx_zero_copy_mode` | `TxZeroCopyMode` | `.auto` | `ZLSTACK_TX_ZERO_COPY_MODE` | TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。 |
 | `lend_high_watermark` | `u32` | `75` | `ZLSTACK_LEND_HIGH_WATERMARK` | 直接 UMEM 块借出高水位百分比（0..100）。空闲块 >= high 时切换到 zero_copy。 |
 | `lend_low_watermark` | `u32` | `25` | `ZLSTACK_LEND_LOW_WATERMARK` | 直接 UMEM 块借出低水位百分比（0..100）。空闲块 <= low 时切换到复制。 |

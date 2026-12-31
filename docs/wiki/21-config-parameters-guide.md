@@ -30,7 +30,6 @@
 | `app_shard_count` | `app_shard_count` | u16 | `1` | 每 App 逻辑 AppShard 数，每 shard 独立 Engine/SessionTable/worker 线程；`>=2` 实测约 1.5-2x QPS。约束：`app_shard_count <= queue_count / app_count`，超出只会在同一 CPU 配额内互相抢占（加载时告警）；`0` 自动回 `1` |
 | `app_shard_protocol_owner` | `app_shard_protocol_owner` | bool | `true` | P5 架构门禁：开启后 QueueOwner 仅做物理 IO，typed App 流量由 AppShard worker 驱动 |
 | `typed_tx_descriptor` | `typed_tx_descriptor` | bool | `true` | P7 架构门禁：Typed TX 描述符替代 AppTxCopy 兼容路径 |
-| `shard_direct_enabled` | `shard_direct_enabled` | bool | `false`（`zlstack.toml` 设为 `true`） | Shard-Direct 数据面 region：App 与 AppShard 直连 TX/RX lane；关闭时回退旧 SHM ring/UDS delivery 路径。环境变量 `ZLSTACK_SHARD_DIRECT` 优先级更高 |
 | `app_descriptor_output` | `app_descriptor_output` | bool | `false` | 预留：App 描述符/租约跨进程输出，需消费方与崩溃恢复协议，保持关闭 |
 | `affinity` | `affinity` | 枚举 | `flow_hash` | worker CPU 亲和：`none`（不绑）/ `flow_hash`（按流哈希）/ `core_local`（核本地） |
 | `fail_fast` | `fail_fast` | bool | `true` | 启动/配置错误即退出。影响所有配置解析错误与校验失败的处理方式（退出 vs 告警+回默认） |

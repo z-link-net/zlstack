@@ -256,7 +256,6 @@ pub const DebugAppRuntimeInfo = struct {
     tx_retry_exhausted: u64 = 0,
     tx_retry_stall_rounds: u64 = 0,
     tx_retry_oldest_age_ns: u64 = 0,
-    lent_async_pending: u64 = 0,
     lent_gate_backpressure: u64 = 0,
     lent_slot_backpressure: u64 = 0,
     lent_submitted_batches: u64 = 0,

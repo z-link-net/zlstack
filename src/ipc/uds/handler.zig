@@ -53,9 +53,7 @@ fn handleMessage(worker_id: u16, fd: i32, record: io.IpcRecord) !void {
             var resp = zabi.ipc.ShardDirectAttachResp{};
             if (app_opt) |app| {
                 const cfg = cfg_injection.get();
-                if (!cfg.shard_direct_enabled or !app.shard_direct_negotiated) {
-                    resp.status = @intFromEnum(zabi.Error.NOT_SUPPORTED);
-                } else if (app.shard_direct_fd >= 0) {
+                if (app.shard_direct_fd >= 0) {
                     resp.status = @intFromEnum(zabi.Error.INVALID);
                 } else {
                     var shard_count: usize = @max(@as(usize, cfg.app_shard_count), 1);
@@ -341,27 +339,16 @@ test "handler: direct attach requires the capability granted at registration" {
             }
         }
     }
-    const cfg = cfg_injection.getMut();
-    const saved = cfg.shard_direct_enabled;
-    defer cfg.shard_direct_enabled = saved;
-
     const req = zabi.ipc.ShardDirectAttachReq{ .ring_capacity = 4 };
-    for ([_]struct { enabled: bool, granted: bool, expected: zabi.Error }{
-        .{ .enabled = false, .granted = true, .expected = .NOT_SUPPORTED },
-        .{ .enabled = true, .granted = false, .expected = .NOT_SUPPORTED },
-        .{ .enabled = true, .granted = true, .expected = .SUCCESS },
-        .{ .enabled = true, .granted = true, .expected = .INVALID },
-    }) |case| {
-        cfg.shard_direct_enabled = case.enabled;
-        app.shard_direct_negotiated = case.granted;
+    for ([_]zabi.Error{ .SUCCESS, .INVALID }) |expected| {
         const before_fd = app.shard_direct_fd;
         try fixture.sendRawUdsRecord(pair.client, .{ .msg_type = .shard_direct_attach, .len = @sizeOf(@TypeOf(req)) }, std.mem.asBytes(&req));
         try handleClientCommand(0, pair.server);
         var record = try io.recvResponseForTest(pair.client, .shard_direct_attach);
         defer record.closeFds();
         const response = try io.decodePayload(zabi.ipc.ShardDirectAttachResp, &record);
-        try std.testing.expectEqual(@intFromEnum(case.expected), response.status);
-        if (case.expected == .SUCCESS) {
+        try std.testing.expectEqual(@intFromEnum(expected), response.status);
+        if (expected == .SUCCESS) {
             try std.testing.expect(app.shard_direct_fd >= 0);
             try std.testing.expectEqual(@as(u8, 1), record.fd_count);
             const linux = std.os.linux;

@@ -438,9 +438,6 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         item.admitted = false;
         return .consumed;
     };
-    // Shard-direct 应用由 AppShard 消费 RX。物理亲和性只影响旧模式的入站路径。
-    const direct = !ctx.shard_direct_active.load(.acquire) and
-        if (source.bindingSnapshot()) |snapshot| snapshot.affinity.direct() else false;
     // 方案 B（设计评审 20261105）：QUIC 分片归属由显式 CID 登记表决定，不再用
     // “DCID 最低 1 bit + 端口奇偶”的公式——该公式输入只有 2 bit，单监听端口可达
     // 分片恒 ≤ 2，且与握手 Initial 的五元组路由不同源，会把 1-RTT 送到并未持有
@@ -537,18 +534,16 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
             }
         }
     }
-    const spsc_reservation = if (!direct) blk: {
-        break :blk ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
-            item.disposition = .rejected;
-            item.reason = mapHandoffReason(err);
-            self.rx_batch.recordFailureReason(item.reason);
-            ctx.recordFailureReason(item.reason);
-            releaseRejectedRxItem(self, item);
-            freeRejectedPacket(self, engine, packet);
-            return .consumed;
-        };
-    } else null;
-    if (!direct and spsc_reservation == null) {
+    const spsc_reservation = ctx.stack_runtime.reserveRxEnvelopeToShard(target_shard, source) catch |err| {
+        item.disposition = .rejected;
+        item.reason = mapHandoffReason(err);
+        self.rx_batch.recordFailureReason(item.reason);
+        ctx.recordFailureReason(item.reason);
+        releaseRejectedRxItem(self, item);
+        freeRejectedPacket(self, engine, packet);
+        return .consumed;
+    };
+    const reservation = spsc_reservation orelse {
         item.disposition = .rejected;
         item.reason = .mailbox_full;
         self.rx_batch.recordFailureReason(.mailbox_full);
@@ -557,10 +552,10 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
         releaseRejectedRxItem(self, item);
         freeRejectedPacket(self, engine, packet);
         return .consumed;
-    }
+    };
 
     if (!popAdmittedRxDescriptor(self, item)) {
-        if (spsc_reservation) |reservation| _ = ctx.stack_runtime.cancelReservedRx(reservation) catch {
+        _ = ctx.stack_runtime.cancelReservedRx(reservation) catch {
             swallowed.note(.runtime_best_effort);
         };
         item.disposition = .rejected;
@@ -596,18 +591,14 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
                 source.rxOwnerCommandDepth(),
             });
         }
-        if (spsc_reservation) |reservation| {
-            ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
-                ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(target_shard, source);
-                std.log.err("submitTypedRxItem: RX SPSC reservation cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
-            };
-        }
+        ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
+            ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(target_shard, source);
+            std.log.err("submitTypedRxItem: RX SPSC reservation cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
+        };
         source.releaseBuffer(self.worker_id, item.descriptor.buffer_id) catch {
             swallowed.note(.runtime_best_effort);
         };
-        if (spsc_reservation != null) {
-            ctx.stack_runtime.recordRxSpscSourceRestoreForShard(target_shard, source);
-        }
+        ctx.stack_runtime.recordRxSpscSourceRestoreForShard(target_shard, source);
         item.disposition = .rejected;
         const reason = mapHandoffReason(err);
         item.reason = reason;
@@ -621,72 +612,20 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
     // 在任何直接或邮箱投递路径释放源移交前
     // 发布该新见证。
     physical_rx_reclaim.syncPhysicalRxWitness(self, packet);
-    if (spsc_reservation != null) ctx.stack_runtime.recordRxSpscSourceDetachForShard(target_shard, source);
+    ctx.stack_runtime.recordRxSpscSourceDetachForShard(target_shard, source);
     item.admitted = false;
-    if (direct) {
-        ctx.stack_runtime.ingestRxDirect(
-            target,
-            target_shard,
-            source,
-            self.worker_id,
-            envelope,
-            now_ns,
-        ) catch |err| {
-            _ = source.executeRxOwnerCommand(self.worker_id, rx_owner_command.RxOwnerCommand.abortEnvelope(envelope, envelope.descriptor)) catch |rollback_err| {
-                source.requestRxReclaim(envelope) catch {
-                    swallowed.note(.runtime_best_effort);
-                };
-                rate_limit_log.warn("submitTypedRxItem: direct RX rollback deferred queue={} target={} err={}", .{ self.queue_id, target.slot, rollback_err });
-            };
-            item.disposition = .rejected;
-            const reason = mapHandoffReason(err);
-            item.reason = reason;
-            self.rx_batch.recordFailureReason(reason);
-            ctx.recordFailureReason(reason);
-            item.admitted = false;
-            return .consumed;
+    ctx.stack_runtime.commitReservedRx(reservation, envelope) catch |err| {
+        ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
+            ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(reservation.shard_index, source);
+            std.log.err("submitTypedRxItem: RX SPSC commit rollback cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
         };
-        item.disposition = .typed_app;
-        item.reason = .none;
-        handoff_committed = true;
-        return .accepted;
-    }
-
-    if (spsc_reservation) |reservation| {
-        ctx.stack_runtime.commitReservedRx(reservation, envelope) catch |err| {
-            ctx.stack_runtime.cancelReservedRx(reservation) catch |cancel_err| {
-                ctx.stack_runtime.recordRxSpscRecoveryRequiredForShard(reservation.shard_index, source);
-                std.log.err("submitTypedRxItem: RX SPSC commit rollback cancel failed queue={} err={}", .{ self.queue_id, cancel_err });
-            };
-            if (!ctx.stack_runtime.rollbackTypedRx(source, envelope)) {
-                self.typed_rx_rollback_pressure +%= 1;
-            }
-            item.disposition = .rejected;
-            item.reason = mapHandoffReason(err);
-            self.rx_batch.recordFailureReason(item.reason);
-            ctx.recordFailureReason(item.reason);
-            item.admitted = false;
-            return .owner_pending;
-        };
-    } else ctx.stack_runtime.submitRxEnvelopeToShard(target_shard, source, envelope) catch |err| {
-        // 目标 AppRuntime 拥有回滚准入。若源
-        // 属主命令邮箱已满，它将此精确 envelope 保留为
-        // 残留；绕过该 API 会悄悄丢失租约。
         if (!ctx.stack_runtime.rollbackTypedRx(source, envelope)) {
             self.typed_rx_rollback_pressure +%= 1;
-            if (shouldReportPressure(self.typed_rx_rollback_pressure)) {
-                std.log.warn("submitTypedRxItem: App Runtime retained owner rollback residual queue={} target={} err={} pressure={}", .{ self.queue_id, target.slot, err, self.typed_rx_rollback_pressure });
-            }
         }
         item.disposition = .rejected;
-        const reason = mapHandoffReason(err);
-        item.reason = reason;
-        self.rx_batch.recordFailureReason(reason);
-        ctx.recordFailureReason(reason);
-        if (err == error.LaneFull) execution_paths.recordLaneFull();
-        if (err == error.StaleGeneration) execution_paths.recordGenerationStale();
-        // detach 后源属主命令同时拥有描述符与包
-        // 终端动作。不要在此释放或裸回退。
+        item.reason = mapHandoffReason(err);
+        self.rx_batch.recordFailureReason(item.reason);
+        ctx.recordFailureReason(item.reason);
         item.admitted = false;
         return .owner_pending;
     };

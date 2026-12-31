@@ -647,7 +647,6 @@ pub const AppContext = struct {
         tx_retry_exhausted: u64 = 0,
         tx_retry_stall_rounds: u64 = 0,
         tx_retry_oldest_age_ns: u64 = 0,
-        lent_async_pending: u64 = 0,
         lent_gate_backpressure: u64 = 0,
         lent_slot_backpressure: u64 = 0,
         lent_submitted_batches: u64 = 0,
@@ -661,21 +660,12 @@ pub const AppContext = struct {
     pub fn txObservability(self: *AppContext, now_ns: u64) TxObservability {
         const opaque_ptr = self.app_opaque orelse return .{};
         const app: *App = @ptrCast(@alignCast(opaque_ptr));
-        var obs = TxObservability{
+        const obs = TxObservability{
             .tx_retry_count = @intCast(app.txRetryCount()),
             .tx_retry_exhausted = app.tx_retry_exhausted.load(.monotonic),
             .tx_retry_stall_rounds = app.tx_retry_stall_rounds.load(.monotonic),
             .tx_retry_oldest_age_ns = app.txRetryOldestAgeNs(now_ns),
         };
-        if (app.lent_async) |la| {
-            obs.lent_async_pending = la.pending_visible.load(.monotonic);
-            obs.lent_gate_backpressure = la.counters.gate_backpressure.load(.monotonic);
-            obs.lent_slot_backpressure = la.counters.slot_backpressure.load(.monotonic);
-            obs.lent_submitted_batches = la.counters.submitted_batches.load(.monotonic);
-            obs.lent_reaped_batches = la.counters.reaped_batches.load(.monotonic);
-            obs.lent_oldest_inflight_ns = la.oldestPendingAgeNs(now_ns);
-            obs.lent_inflight_bytes = la.inflight_bytes.load(.monotonic);
-        }
         return obs;
     }
 

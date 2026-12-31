@@ -139,6 +139,8 @@ fn publishApp(app: *App, fd: i32, publication: *Publication) !void {
 }
 
 fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !*App {
+    // 旧数据面已移除：客户端必须支持 Shard-Direct ABI。
+    if (req.requested_abi_version < zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT) return error.NotSupported;
     app_registry.registry.global_apps_lock.lock();
     if (util.findAppByFd(fd) != null) {
         app_registry.registry.global_apps_lock.unlock();
@@ -288,7 +290,6 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
         .worker_rx_efd_count = worker_rx_efd_count,
         .has_shm_pool = true,
         .peer_passthrough_v2 = req.requested_abi_version >= zabi.ipc.ABI_VERSION_REQUEST_PEER_PASSTHROUGH_V2,
-        .shard_direct_negotiated = shardDirectCapability(cfg_global.shard_direct_enabled, req.requested_abi_version) != 0,
         .shm_pool = pool,
         .conns = std.ArrayList(u64).empty,
         .runtime_conn_rx_eventfds = std.AutoHashMap(u64, i32).init(std.heap.c_allocator),
@@ -300,19 +301,6 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     app_initialized = true;
     pool_in_app = true;
     delivery_queue_in_app = true;
-
-    // Stage1:LENT 异步完成通道仅在 AF_XDP 后端且配置开启时创建;
-    // 分配失败保持 null,数据面自动退化到同步路径(fail-soft,不阻断注册)。
-    const cfg_now = cfg_injection.get();
-    if (cfg_now.lent_async_tx and cfg_now.backend == .af_xdp) {
-        if (std.heap.c_allocator.create(@import("../../runtime/app/lent_async_lane.zig").LentAsyncState)) |la| {
-            la.* = .{};
-            if (la.init(std.heap.c_allocator)) {
-                app.lent_async = la;
-                std.log.warn("Stage1 async TX lane enabled app_id={}", .{app_id});
-            } else |_| std.heap.c_allocator.destroy(la);
-        } else |_| {}
-    }
 
     // runtime 创建是注册的一部分，但不启动 IoPlane。
     // manager 拥有完整的 slot+generation 预留，工厂
@@ -331,7 +319,7 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
 
     // D2.2：注册完成后立即发布 worker、shard 和 drain queue 的不可变
     // 路由快照。publishApp 之前的任何失败都会由现有 errdefer 回滚。
-    if (app.shard_direct_negotiated) {
+    {
         const handle = app.app_runtime_handle orelse return error.RuntimeUnavailable;
         const route_specs = [_]route_mod.RouteKey{
             .{ .app_id = @intCast(app.app_id), .runtime_generation = handle.generation, .worker_index = app.client_worker_id, .shard_index = @intCast(app.app_shard_id), .kind = .app_tx_submit },
@@ -352,12 +340,6 @@ fn registerAppTransaction(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq)
     try publishApp(app, fd, &publication);
     state.syncDrainAppSleeping(app);
     return app;
-}
-
-/// D7.6 回滚/兼容门控：仅当配置启用且客户端 ABI 版本支持时才授予 SHARD_DIRECT 能力位。
-fn shardDirectCapability(enabled: bool, requested_abi_version: u32) u64 {
-    if (!enabled or requested_abi_version < zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT) return 0;
-    return zabi.ipc.NEG_CAP_SHARD_DIRECT;
 }
 
 pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) !void {
@@ -389,9 +371,9 @@ pub fn handleRegisterApp(worker_id: u16, fd: i32, req: zabi.ipc.RegisterAppReq) 
         .negotiated_abi_version = ctrl_ver,
         .negotiated_ring_capacity = ctrl_cap,
         .negotiated_capabilities = ctrl_caps | zabi.ipc.NEG_CAP_DNS_CONFIG | zabi.ipc.NEG_CAP_UDP_AUTO |
+            zabi.ipc.NEG_CAP_SHARD_DIRECT |
             (if (app.peer_passthrough_v2) zabi.ipc.NEG_CAP_PEER_PASSTHROUGH_V2 else 0) |
-            (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0) |
-            (if (app.shard_direct_negotiated) zabi.ipc.NEG_CAP_SHARD_DIRECT else 0),
+            (if (app.worker_rx_efd_count > 0) zabi.ipc.NEG_CAP_WORKER_RX_EFD else 0),
     };
     const path = app.shm_pool.hugepage_path;
     @memcpy(resp.hugepage_path[0..path.len], path);
@@ -627,10 +609,4 @@ test "register: pool suffix differs when app id is reused" {
     try std.testing.expect(first.len + "/dev/hugepages/".len < 128);
 }
 
-test "register: shard_direct capability is gated by config and requested ABI" {
-    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(false, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT));
-    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(false, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT + 99));
-    try std.testing.expectEqual(@as(u64, 0), shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT - 1));
-    try std.testing.expectEqual(zabi.ipc.NEG_CAP_SHARD_DIRECT, shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT));
-    try std.testing.expectEqual(zabi.ipc.NEG_CAP_SHARD_DIRECT, shardDirectCapability(true, zabi.ipc.ABI_VERSION_REQUEST_SHARD_DIRECT + 9));
-}
+

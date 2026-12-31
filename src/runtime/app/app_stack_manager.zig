@@ -427,11 +427,8 @@ pub const AppStackManager = struct {
         while (ctx.is_running.load(.acquire) and shard.is_running.load(.acquire)) {
             local_rounds += 1;
             ctx.drainRuntimeReleases();
-            // P3 D3.3/D3.7: Shard-Direct copy TX 由本 AppShard 在 owner 内直接消费。
-            const direct_tx_items: usize = if (ctx.shard_direct_active.load(.acquire))
-                shard_direct_consume.drainForShard(ctx, shard_index, @max(@as(usize, cfg.tx_submit_budget), 1))
-            else
-                0;
+            // P3 D3.3/D3.7: Shard-Direct TX 由本 AppShard 在 owner 内直接消费。
+            const direct_tx_items: usize = shard_direct_consume.drainForShard(ctx, shard_index, @max(@as(usize, cfg.tx_submit_budget), 1));
 
             local_tick +%= 1;
             // 优化：避免在自旋空转时每轮无谓读取 CLOCK_MONOTONIC 系统时钟（vDSO 开销）
@@ -1282,7 +1279,6 @@ pub const AppStackManager = struct {
             info.tx_retry_exhausted = tx_obs.tx_retry_exhausted;
             info.tx_retry_stall_rounds = tx_obs.tx_retry_stall_rounds;
             info.tx_retry_oldest_age_ns = tx_obs.tx_retry_oldest_age_ns;
-            info.lent_async_pending = tx_obs.lent_async_pending;
             info.lent_gate_backpressure = tx_obs.lent_gate_backpressure;
             info.lent_slot_backpressure = tx_obs.lent_slot_backpressure;
             info.lent_submitted_batches = tx_obs.lent_submitted_batches;

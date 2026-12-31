@@ -405,7 +405,6 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
         }
     }
     if (g.typed_tx_descriptor) |v| cfg.typed_tx_descriptor = v;
-    if (g.shard_direct_enabled) |v| cfg.shard_direct_enabled = v;
     if (g.processing_workers) |v| cfg.processing_workers = v;
     if (g.pressure_aware_rebalance) |v| cfg.pressure_aware_rebalance = v;
     if (g.pressure_aware_production_enable) |v| cfg.pressure_aware_production_enable = v;
@@ -767,7 +766,6 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     if (getEnv("ZLSTACK_TYPED_RX_ZERO_COPY")) |v| cfg.typed_rx_zero_copy = parseBool(v, cfg.typed_rx_zero_copy);
     if (getEnv("ZLSTACK_APP_SHARD_PROTOCOL_OWNER")) |v| cfg.app_shard_protocol_owner = parseBool(v, cfg.app_shard_protocol_owner);
     if (getEnv("ZLSTACK_TYPED_TX_DESCRIPTOR")) |v| cfg.typed_tx_descriptor = parseBool(v, cfg.typed_tx_descriptor);
-    if (getEnv("ZLSTACK_SHARD_DIRECT")) |v| cfg.shard_direct_enabled = parseBool(v, cfg.shard_direct_enabled);
     if (getEnv("ZLSTACK_PROCESSING_WORKERS")) |v| {
         cfg.processing_workers = std.fmt.parseUnsigned(u16, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.processing_workers;
     }
@@ -870,8 +868,6 @@ fn loadTomlFile(alloc: std.mem.Allocator, cfg: *Config) void {
 
 /// 由 load() 抽取：全部 Config 字段的环境变量覆盖循环（纯搬移）。
 fn applyEnvFieldOverrides(cfg: *Config) void {
-    if (getEnv("ZLSTACK_LENT_TX_ASYNC")) |v| cfg.lent_async_tx = parseBool(v, cfg.lent_async_tx);
-    if (getEnv("ZLSTACK_SHARD_DIRECT")) |v| cfg.shard_direct_enabled = parseBool(v, cfg.shard_direct_enabled);
     if (getEnv("ZLSTACK_WORKER_IDLE_SPIN_COUNT")) |v| cfg.worker_idle_spin_count = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t\r\n"), 10) catch cfg.worker_idle_spin_count;
     // 环境变量统一通过 inline for 加载（支持所有标量字段和枚举类型）
     // 优先级：环境变量 > TOML 文件 > 默认值

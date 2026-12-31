@@ -175,8 +175,6 @@ pub const App = struct {
     has_shm_pool: bool = false,
     /// 注册协商：客户端请求 ABI>=3 且 daemon 支持 peer passthrough v2。
     peer_passthrough_v2: bool = false,
-    /// 注册响应已为该 App 协商独立数据面 region。
-    shard_direct_negotiated: bool = false,
     shm_pool: shm_pool.ShmPool,
     conns: std.ArrayList(u64),
     conn_indices: std.AutoHashMapUnmanaged(u64, usize) = .{},
@@ -249,9 +247,6 @@ pub const App = struct {
     producer_refs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pool_closed: bool = false,
-    /// Stage1 LENT 异步完成通道状态(仅 AF_XDP + lent_async_tx 且注册期分配
-    /// 成功时非 null;分配失败保持 null 并自动退化同步路径)。
-    lent_async: ?*@import("../../runtime/app/lent_async_lane.zig").LentAsyncState = null,
     /// D1.5 Shard-Direct 独立 region（shard_direct_attach 分配；-1/null 表示未 attach）。
     shard_direct_fd: i32 = -1,
     shard_direct_mapping: ?[]align(4096) u8 = null,
@@ -746,15 +741,6 @@ pub const App = struct {
             self.shard_direct_fd = -1;
         }
         self.shard_direct_layout = null;
-        if (self.lent_async) |la| {
-            // 全部在途 slot 已收割才释放池与 done 队列;残留(执行器仍可能
-            // 迟发 push)时刻意保留内存,由 chunk quarantine 兜底回收。
-            if (la.pending == 0) {
-                la.deinit(std.heap.c_allocator);
-                std.heap.c_allocator.destroy(la);
-                self.lent_async = null;
-            }
-        }
         self.delivery_queue.deinit(std.heap.c_allocator);
         self.conns.deinit(std.heap.c_allocator);
         self.conn_indices.deinit(std.heap.c_allocator);
