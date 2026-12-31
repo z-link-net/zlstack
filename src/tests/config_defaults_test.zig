@@ -131,6 +131,9 @@ test "config_defaults: pull-only idle bounds are configurable" {
     const defaults = Config{};
     try std.testing.expectEqual(@as(u32, 250), defaults.rx_pull_short_idle_us);
     try std.testing.expectEqual(@as(u32, 1), defaults.rx_pull_deep_idle_ms);
+    try std.testing.expectEqual(@as(u32, 8), defaults.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 16), defaults.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 64), defaults.worker_idle_deep_rounds);
 
     var cfg = Config{};
     try parseToml(
@@ -140,6 +143,77 @@ test "config_defaults: pull-only idle bounds are configurable" {
     );
     try std.testing.expectEqual(@as(u32, 125), cfg.rx_pull_short_idle_us);
     try std.testing.expectEqual(@as(u32, 3), cfg.rx_pull_deep_idle_ms);
+
+    var tuned = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[global]\napp_shard_engine_probe_interval_rounds = 4\nworker_idle_medium_rounds = 8\nworker_idle_deep_rounds = 32\n",
+        &tuned,
+    );
+    try std.testing.expectEqual(@as(u32, 4), tuned.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 8), tuned.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 32), tuned.worker_idle_deep_rounds);
+}
+
+test "config_defaults: af_xdp scheduling knobs are configurable" {
+    const defaults = Config{};
+    try std.testing.expect(defaults.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 64), defaults.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 256), defaults.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 1024), defaults.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 32), defaults.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 1000), defaults.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 100000), defaults.af_xdp_idle_wakeup_interval_us);
+
+    var cfg = Config{};
+    try parseToml(
+        std.testing.allocator,
+        "[af_xdp]\nsched_yield_enabled = false\nsched_yield_quiet_streak = 128\nsched_yield_quiet_interval = 512\nsched_yield_active_interval = 2048\nnapi_kick_interval_rounds = 64\nnapi_kick_min_interval_us = 2000\nidle_wakeup_interval_us = 200000\n",
+        &cfg,
+    );
+    try std.testing.expect(!cfg.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 128), cfg.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 512), cfg.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 64), cfg.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 200000), cfg.af_xdp_idle_wakeup_interval_us);
+}
+
+test "config_defaults: hot path knobs load from environment" {
+    _ = setenv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS", "12", 1);
+    _ = setenv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS", "24", 1);
+    _ = setenv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS", "96", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED", "false", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK", "96", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL", "512", 1);
+    _ = setenv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL", "2048", 1);
+    _ = setenv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS", "64", 1);
+    _ = setenv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US", "2000", 1);
+    _ = setenv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US", "200000", 1);
+    defer {
+        _ = unsetenv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS");
+        _ = unsetenv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS");
+        _ = unsetenv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL");
+        _ = unsetenv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL");
+        _ = unsetenv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS");
+        _ = unsetenv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US");
+        _ = unsetenv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US");
+    }
+    const cfg = load(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 12), cfg.app_shard_engine_probe_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 24), cfg.worker_idle_medium_rounds);
+    try std.testing.expectEqual(@as(u32, 96), cfg.worker_idle_deep_rounds);
+    try std.testing.expect(!cfg.af_xdp_sched_yield_enabled);
+    try std.testing.expectEqual(@as(u32, 96), cfg.af_xdp_sched_yield_quiet_streak);
+    try std.testing.expectEqual(@as(u32, 512), cfg.af_xdp_sched_yield_quiet_interval);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.af_xdp_sched_yield_active_interval);
+    try std.testing.expectEqual(@as(u32, 64), cfg.af_xdp_napi_kick_interval_rounds);
+    try std.testing.expectEqual(@as(u32, 2000), cfg.af_xdp_napi_kick_min_interval_us);
+    try std.testing.expectEqual(@as(u32, 200000), cfg.af_xdp_idle_wakeup_interval_us);
 }
 
 test "config_defaults: io/mgmt/queue runtime knobs are configurable" {

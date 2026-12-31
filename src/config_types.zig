@@ -229,6 +229,12 @@ pub const Config = struct {
     /// pull-only 模式深度空闲的定时退避上限（毫秒）。
     /// 1ms 降低低载首包尾延迟，高载时不会进入该档位。
     rx_pull_deep_idle_ms: u32 = 1,
+    /// AppShard 空轮中完整 engine 探针的间隔。廉价工作信号出现时仍立即探针。
+    app_shard_engine_probe_interval_rounds: u32 = 8,
+    /// App worker 进入中度空闲退避前，除自旋轮数外增加的空轮数。
+    worker_idle_medium_rounds: u32 = 16,
+    /// App worker 进入深度空闲退避前，除自旋轮数外增加的空轮数。
+    worker_idle_deep_rounds: u32 = 64,
 
     /// 管理用 Unix Domain Socket 路径。
     mgmt_path: []const u8 = DEFAULT_MGMT_PATH,
@@ -288,6 +294,20 @@ pub const Config = struct {
     af_xdp_use_need_wakeup: bool = false,
     /// AF_XDP：TX 触发批量阈值（默认 32）。
     af_xdp_tx_kick_threshold: u32 = 32,
+    /// AF_XDP IO worker 是否周期性让出 CPU以协助 NAPI/softirq。
+    af_xdp_sched_yield_enabled: bool = true,
+    /// RX ring 静默达到该轮数后使用 quiet yield 间隔。
+    af_xdp_sched_yield_quiet_streak: u32 = 64,
+    /// RX 静默时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。
+    af_xdp_sched_yield_quiet_interval: u32 = 256,
+    /// RX 活跃时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。
+    af_xdp_sched_yield_active_interval: u32 = 1024,
+    /// NAPI kick 的候选 poll 轮间隔，0 表示关闭候选 kick。
+    af_xdp_napi_kick_interval_rounds: u32 = 32,
+    /// NAPI kick 两次 sendto 之间的最小时间间隔，单位微秒。
+    af_xdp_napi_kick_min_interval_us: u32 = 1000,
+    /// 阻塞态 NAPI 安全网唤醒间隔，单位微秒。
+    af_xdp_idle_wakeup_interval_us: u32 = 100000,
     af_xdp_fake_xsk: bool = false,
     af_xdp_pin_cores: bool = true,
     /// AF_XDP：在 BPF 文件系统中固定 XSKMAP 的路径。

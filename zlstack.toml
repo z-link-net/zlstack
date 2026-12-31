@@ -102,6 +102,11 @@ worker_idle_sleep_min_us = 100
 worker_idle_sleep_med_us = 1000
 # 三级空闲 (完全无流量) 深度休眠时长 (毫秒, 默认 10ms, 彻底降低空闲 CPU 与功耗)
 worker_idle_sleep_max_ms = 10
+# AppShard 完整 engine 探针的空轮间隔。廉价工作信号出现时仍立即探针。
+app_shard_engine_probe_interval_rounds = 8
+# 自旋轮数之后进入中度/深度空闲退避的额外空轮数。
+worker_idle_medium_rounds = 16
+worker_idle_deep_rounds = 64
 # IO Worker 空闲阻塞检测阈值 (微秒, 默认 1000µs, 0=纯忙轮询)
 io_idle_block_us = 1000
 
@@ -337,6 +342,15 @@ use_need_wakeup = false
 # 减少 need_wakeup 模式下的系统调用次数，提升小包发送性能
 # TX kick 批量阈值（黄金值 16，自适应机制兼顾小包即时与大并发系统调用聚合）
 tx_kick_threshold = 16
+# NAPI/softirq 协作让出策略。默认值保持当前稳定策略，可用环境变量覆盖。
+sched_yield_enabled = true
+sched_yield_quiet_streak = 64
+sched_yield_quiet_interval = 256
+sched_yield_active_interval = 1024
+# NAPI kick 候选周期和时间下限。0 可关闭对应安全网，需配合停滞回归验证。
+napi_kick_interval_rounds = 32
+napi_kick_min_interval_us = 1000
+idle_wakeup_interval_us = 100000
 # 空闲时的休眠间隔 (微秒)：10 = 无包时短暂让出 CPU，彻底消除无谓忙轮询
 wakeup_us = 10
 # XSKMAP 固定路径 (必须与外部 XDP 程序加载器一致)

@@ -371,6 +371,9 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
     if (g.rx_spsc_capacity) |v| cfg.rx_spsc_capacity = v;
     if (g.rx_pull_short_idle_us) |v| cfg.rx_pull_short_idle_us = v;
     if (g.rx_pull_deep_idle_ms) |v| cfg.rx_pull_deep_idle_ms = v;
+    if (g.app_shard_engine_probe_interval_rounds) |v| cfg.app_shard_engine_probe_interval_rounds = v;
+    if (g.worker_idle_medium_rounds) |v| cfg.worker_idle_medium_rounds = v;
+    if (g.worker_idle_deep_rounds) |v| cfg.worker_idle_deep_rounds = v;
     if (g.rx_ingress_deferred_capacity) |v| cfg.rx_ingress_deferred_capacity = v;
     if (g.deferred_backlog_capacity) |v| cfg.deferred_backlog_capacity = v;
     if (g.flow_table_capacity) |v| cfg.flow_table_capacity = v;
@@ -575,6 +578,13 @@ fn applyTomlAfXdp(alloc: std.mem.Allocator, cfg: *Config, x: anytype) void {
     if (x.hugepages) |v| cfg.af_xdp_hugepages = v;
     if (x.use_need_wakeup) |v| cfg.af_xdp_use_need_wakeup = v;
     if (x.tx_kick_threshold) |v| cfg.af_xdp_tx_kick_threshold = v;
+    if (x.sched_yield_enabled) |v| cfg.af_xdp_sched_yield_enabled = v;
+    if (x.sched_yield_quiet_streak) |v| cfg.af_xdp_sched_yield_quiet_streak = v;
+    if (x.sched_yield_quiet_interval) |v| cfg.af_xdp_sched_yield_quiet_interval = v;
+    if (x.sched_yield_active_interval) |v| cfg.af_xdp_sched_yield_active_interval = v;
+    if (x.napi_kick_interval_rounds) |v| cfg.af_xdp_napi_kick_interval_rounds = v;
+    if (x.napi_kick_min_interval_us) |v| cfg.af_xdp_napi_kick_min_interval_us = v;
+    if (x.idle_wakeup_interval_us) |v| cfg.af_xdp_idle_wakeup_interval_us = v;
     if (x.fake_xsk) |v| cfg.af_xdp_fake_xsk = v;
     if (x.pin_cores) |v| cfg.af_xdp_pin_cores = v;
     if (x.xskmap_pin) |v| cfg.af_xdp_xskmap_pin = alloc.dupe(u8, v) catch cfg.af_xdp_xskmap_pin;
@@ -814,6 +824,18 @@ fn applyTestEnvOverrides(cfg: *Config) void {
     // 字段循环自动覆盖；但测试构建下 load() 会提前返回、只走本白名单，
     // 因此必须在此显式登记，否则单测无法覆盖 env 优先级。
     if (getEnv("ZLSTACK_TCP_DEFER_PURE_ACK")) |v| cfg.tcp_defer_pure_ack = parseBool(v, cfg.tcp_defer_pure_ack);
+    // 测试构建在这里提前返回，不能依赖生产路径的通用字段循环。
+    // 热路径调优字段仍需保留环境变量覆盖回归，避免测试默认值掩盖部署行为。
+    if (getEnv("ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS")) |v| cfg.app_shard_engine_probe_interval_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.app_shard_engine_probe_interval_rounds);
+    if (getEnv("ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS")) |v| cfg.worker_idle_medium_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.worker_idle_medium_rounds);
+    if (getEnv("ZLSTACK_WORKER_IDLE_DEEP_ROUNDS")) |v| cfg.worker_idle_deep_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.worker_idle_deep_rounds);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED")) |v| cfg.af_xdp_sched_yield_enabled = parseBool(v, cfg.af_xdp_sched_yield_enabled);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK")) |v| cfg.af_xdp_sched_yield_quiet_streak = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_quiet_streak);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL")) |v| cfg.af_xdp_sched_yield_quiet_interval = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_quiet_interval);
+    if (getEnv("ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL")) |v| cfg.af_xdp_sched_yield_active_interval = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_sched_yield_active_interval);
+    if (getEnv("ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS")) |v| cfg.af_xdp_napi_kick_interval_rounds = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_napi_kick_interval_rounds);
+    if (getEnv("ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US")) |v| cfg.af_xdp_napi_kick_min_interval_us = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_napi_kick_min_interval_us);
+    if (getEnv("ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US")) |v| cfg.af_xdp_idle_wakeup_interval_us = parseUnsignedOrDefault(std.mem.trim(u8, v, " \t\r\n"), cfg.af_xdp_idle_wakeup_interval_us);
     return;
 }
 

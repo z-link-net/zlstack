@@ -4,7 +4,7 @@
 > 不要手工编辑；改字段后运行 `python3 scripts/lib/gen_config_reference.py`，
 > `scripts/gate/ci_gate.sh` 会用 `--check` 校验是否过期。
 
-当前共 **256** 个 `Config` 字段。标量和枚举字段可用
+当前共 **278** 个 `Config` 字段。标量和枚举字段可用
 `ZLSTACK_<字段名大写>` 环境变量覆盖（优先级：环境变量 > TOML > 默认值）；`dns` 使用 TOML。
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
@@ -33,12 +33,20 @@
 | `worker_mode` | `WorkerMode` | `.one_to_one` | `ZLSTACK_WORKER_MODE` | 队列到工作线程映射的工作模式。 |
 | `rx_workers_per_queue` | `u16` | `1` | `ZLSTACK_RX_WORKERS_PER_QUEUE` | 每个队列的 Rx 工作线程数（第 1 层）。 |
 | `rx_spsc_capacity` | `usize` | `16384` | `ZLSTACK_RX_SPSC_CAPACITY` | 每条 SPSC RX lane 的容量（必须为 2 的幂）。 默认 16384，用于在高并发下吸收突发流量并保持内存有界。 |
-| `rx_pull_short_idle_us` | `u32` | `250` | `ZLSTACK_RX_PULL_SHORT_IDLE_US` | pull-only 短暂空闲定时退避上限。 |
-| `rx_pull_deep_idle_ms` | `u32` | `1` | `ZLSTACK_RX_PULL_DEEP_IDLE_MS` | pull-only 深度空闲定时退避上限。 |
 | `rx_ingress_deferred_capacity` | `usize` | `8192` | `ZLSTACK_RX_INGRESS_DEFERRED_CAPACITY` | popAdmittedRxDescriptor 兜底路径中恢复非队首已准入 RX 描述符的最大扫描容量。 在 zlstack.toml [global] rx_ingress_deferred_capacity 中配置。 |
 | `deferred_backlog_capacity` | `usize` | `16384` | `ZLSTACK_DEFERRED_BACKLOG_CAPACITY` | 阶段回退/溢出队列容量（针对 50k+ 瞬发），默认 16384 |
 | `flow_table_capacity` | `usize` | `65536` | `ZLSTACK_FLOW_TABLE_CAPACITY` | IngressRouter 流表总容量（32 shards 均分；65536 满足 48k~50k 并发，装载率 ~75%） |
 | `app_tx_mailbox_capacity` | `usize` | `2048` | `ZLSTACK_APP_TX_MAILBOX_CAPACITY` | App-to-QueueOwner TX 描述符投递队列深度 |
+| `app_tx_quantum_bytes` | `u32` | `4096` | `ZLSTACK_APP_TX_QUANTUM_BYTES` | Typed TX per-App 字节 DRR 的量子、deficit 上限和单轮突发上限。 |
+| `app_tx_deficit_cap_bytes` | `u32` | `16384` | `ZLSTACK_APP_TX_DEFICIT_CAP_BYTES` |  |
+| `app_tx_max_burst_bytes` | `u32` | `8192` | `ZLSTACK_APP_TX_MAX_BURST_BYTES` |  |
+| `app_tx_default_weight` | `u16` | `1` | `ZLSTACK_APP_TX_DEFAULT_WEIGHT` | Typed TX 默认相对权重。注册后可由 owner API 调整单个 App 权重。 |
+| `app_tx_control_reserved_packets` | `u32` | `8` | `ZLSTACK_APP_TX_CONTROL_RESERVED_PACKETS` | 为控制、reclaim 和 lent TX 保留的 QueueOwner 单轮额度。 数据型 TX 不得消耗这些包数或字节数。 |
+| `app_tx_control_reserved_bytes` | `u32` | `16 * 1024` | `ZLSTACK_APP_TX_CONTROL_RESERVED_BYTES` |  |
+| `app_tx_reclaim_reserved_packets` | `u32` | `8` | `ZLSTACK_APP_TX_RECLAIM_RESERVED_PACKETS` |  |
+| `app_tx_reclaim_reserved_bytes` | `u32` | `16 * 1024` | `ZLSTACK_APP_TX_RECLAIM_RESERVED_BYTES` |  |
+| `app_tx_lent_reserved_packets` | `u32` | `8` | `ZLSTACK_APP_TX_LENT_RESERVED_PACKETS` |  |
+| `app_tx_lent_reserved_bytes` | `u32` | `16 * 1024` | `ZLSTACK_APP_TX_LENT_RESERVED_BYTES` |  |
 | `lent_tx_mailbox_capacity` | `usize` | `16384` | `ZLSTACK_LENT_TX_MAILBOX_CAPACITY` | UMEM 借出 TX 投递队列深度 |
 | `listener_table_capacity` | `usize` | `1024` | `ZLSTACK_LISTENER_TABLE_CAPACITY` | IngressRouter 监听器哈希表容量（开放寻址，1024 槽位满足 >500 监听器，节省 ~17.5MB 内存） |
 | `app_shard_protocol_owner` | `bool` | `true` | `ZLSTACK_APP_SHARD_PROTOCOL_OWNER` | 控制收敛后的协议 owner 边界。启用时，QueueOwner 仅驱动显式观测到的遗留流量；类型化 App 流量由 AppRuntime/AppShard 工作线程推进。 |
@@ -56,6 +64,11 @@
 | `worker_idle_sleep_min_us` | `u32` | `100` | `ZLSTACK_WORKER_IDLE_SLEEP_MIN_US` | App worker 一级空闲 (短间歇/轻突发) 微休眠时长 (微秒, 0=纯忙轮询) |
 | `worker_idle_sleep_med_us` | `u32` | `1000` | `ZLSTACK_WORKER_IDLE_SLEEP_MED_US` | App worker 二级空闲 (请求稀疏) 休眠时长 (微秒) |
 | `worker_idle_sleep_max_ms` | `u32` | `10` | `ZLSTACK_WORKER_IDLE_SLEEP_MAX_MS` | App worker 三级空闲 (完全无流量) 深度休眠时长 (毫秒) |
+| `rx_pull_short_idle_us` | `u32` | `250` | `ZLSTACK_RX_PULL_SHORT_IDLE_US` | pull-only 模式短暂空闲的定时退避上限（微秒）。 |
+| `rx_pull_deep_idle_ms` | `u32` | `1` | `ZLSTACK_RX_PULL_DEEP_IDLE_MS` | pull-only 模式深度空闲的定时退避上限（毫秒）。 1ms 降低低载首包尾延迟，高载时不会进入该档位。 |
+| `app_shard_engine_probe_interval_rounds` | `u32` | `8` | `ZLSTACK_APP_SHARD_ENGINE_PROBE_INTERVAL_ROUNDS` | AppShard 空轮中完整 engine 探针的间隔。廉价工作信号出现时仍立即探针。 |
+| `worker_idle_medium_rounds` | `u32` | `16` | `ZLSTACK_WORKER_IDLE_MEDIUM_ROUNDS` | App worker 进入中度空闲退避前，除自旋轮数外增加的空轮数。 |
+| `worker_idle_deep_rounds` | `u32` | `64` | `ZLSTACK_WORKER_IDLE_DEEP_ROUNDS` | App worker 进入深度空闲退避前，除自旋轮数外增加的空轮数。 |
 | `mgmt_path` | `[]const u8` | `DEFAULT_MGMT_PATH` | `ZLSTACK_MGMT_PATH` | 管理用 Unix Domain Socket 路径。 |
 | `ipc_path` | `[]const u8` | `DEFAULT_IPC_PATH` | `ZLSTACK_IPC_PATH` | 面向应用的 IPC UDS 路径。必须与客户端侧 （zlcore 中的 `ZLSTACK_IPC_PATH`）一致；systemd 单元会将其移至 `/run/zlstack/` 下，以便非 root 守护进程绑定。 |
 | `proc_path` | `[]const u8` | `DEFAULT_PROC_PATH` | `ZLSTACK_PROC_PATH` | 用于基于文件观测的虚拟 'proc' 目录路径。 |
@@ -85,6 +98,13 @@
 | `af_xdp_hugepages` | `bool` | `true` | `ZLSTACK_AF_XDP_HUGEPAGES` | AF_XDP：UMEM 使用大页。 |
 | `af_xdp_use_need_wakeup` | `bool` | `false` | `ZLSTACK_AF_XDP_USE_NEED_WAKEUP` |  |
 | `af_xdp_tx_kick_threshold` | `u32` | `32` | `ZLSTACK_AF_XDP_TX_KICK_THRESHOLD` | AF_XDP：TX 触发批量阈值（默认 32）。 |
+| `af_xdp_sched_yield_enabled` | `bool` | `true` | `ZLSTACK_AF_XDP_SCHED_YIELD_ENABLED` | AF_XDP IO worker 是否周期性让出 CPU以协助 NAPI/softirq。 |
+| `af_xdp_sched_yield_quiet_streak` | `u32` | `64` | `ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_STREAK` | RX ring 静默达到该轮数后使用 quiet yield 间隔。 |
+| `af_xdp_sched_yield_quiet_interval` | `u32` | `256` | `ZLSTACK_AF_XDP_SCHED_YIELD_QUIET_INTERVAL` | RX 静默时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。 |
+| `af_xdp_sched_yield_active_interval` | `u32` | `1024` | `ZLSTACK_AF_XDP_SCHED_YIELD_ACTIVE_INTERVAL` | RX 活跃时 sched_yield 的 poll 轮间隔，0 表示禁用该档位。 |
+| `af_xdp_napi_kick_interval_rounds` | `u32` | `32` | `ZLSTACK_AF_XDP_NAPI_KICK_INTERVAL_ROUNDS` | NAPI kick 的候选 poll 轮间隔，0 表示关闭候选 kick。 |
+| `af_xdp_napi_kick_min_interval_us` | `u32` | `1000` | `ZLSTACK_AF_XDP_NAPI_KICK_MIN_INTERVAL_US` | NAPI kick 两次 sendto 之间的最小时间间隔，单位微秒。 |
+| `af_xdp_idle_wakeup_interval_us` | `u32` | `100000` | `ZLSTACK_AF_XDP_IDLE_WAKEUP_INTERVAL_US` | 阻塞态 NAPI 安全网唤醒间隔，单位微秒。 |
 | `af_xdp_fake_xsk` | `bool` | `false` | `ZLSTACK_AF_XDP_FAKE_XSK` |  |
 | `af_xdp_pin_cores` | `bool` | `true` | `ZLSTACK_AF_XDP_PIN_CORES` |  |
 | `af_xdp_xskmap_pin` | `?[]const u8` | `null` | `ZLSTACK_AF_XDP_XSKMAP_PIN` | AF_XDP：在 BPF 文件系统中固定 XSKMAP 的路径。 |
@@ -115,6 +135,7 @@
 | `worker_budget` | `u32` | `32768` | `ZLSTACK_WORKER_BUDGET` | ZLink：每个工作线程循环迭代的最大报文处理预算。 |
 | `rx_poll_budget` | `u32` | `256` | `ZLSTACK_RX_POLL_BUDGET` | 独立的分阶段预算。热点 RX、事件、TX 或回收阶段 不得继承同一个共享的无界服务配额。 |
 | `rx_route_budget` | `u32` | `256` | `ZLSTACK_RX_ROUTE_BUDGET` |  |
+| `rx_owner_command_budget` | `u32` | `64` | `ZLSTACK_RX_OWNER_COMMAND_BUDGET` | RX 源属主命令单轮数量预算；耗尽后保留 pending 并在下一轮继续。 |
 | `protocol_ingest_budget` | `u32` | `512` | `ZLSTACK_PROTOCOL_INGEST_BUDGET` |  |
 | `engine_event_budget` | `u32` | `128` | `ZLSTACK_ENGINE_EVENT_BUDGET` |  |
 | `timer_budget` | `u32` | `128` | `ZLSTACK_TIMER_BUDGET` |  |

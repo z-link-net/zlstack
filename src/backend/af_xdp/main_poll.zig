@@ -19,6 +19,15 @@ const monotonicNowNs = @import("../../common/util.zig").monotonicNowNs;
 
 const zero_wakeup_buf = [_]u8{0};
 
+inline fn periodicPollTick(poll_count: u64, interval: u32) bool {
+    if (interval == 0) return false;
+    const interval_u64 = @as(u64, interval);
+    if ((interval_u64 & (interval_u64 - 1)) == 0) {
+        return (poll_count & (interval_u64 - 1)) == 0;
+    }
+    return poll_count % interval_u64 == 0;
+}
+
 const XDP_STATISTICS = 7;
 pub const xdp_statistics = extern struct {
     rx_dropped: u64,
@@ -376,10 +385,11 @@ noinline fn refillFillRingIfLow(ctx: *types_mod.RealCtx) void {
     }
 }
 
-/// 时间下限节流的 NAPI 救活 kick（每 32 轮 poll 才进入，独立于热路径栈帧）。
+/// 时间下限节流的 NAPI 救活 kick（候选轮次由配置决定，独立于热路径栈帧）。
 noinline fn maybeTimeThrottledKick(ctx: *types_mod.RealCtx) void {
     const now_ns_kick = monotonicNowNs();
-    if (now_ns_kick == 0 or now_ns_kick -% ctx.last_napi_kick_ns < 1_000_000) return;
+    const min_interval_ns = @as(u64, config_access.get().af_xdp_napi_kick_min_interval_us) * std.time.ns_per_us;
+    if (now_ns_kick == 0 or now_ns_kick -% ctx.last_napi_kick_ns < min_interval_ns) return;
     ctx.last_napi_kick_ns = now_ns_kick;
     counters.incPollNeedWakeup();
     if (ctx.xsk_fd) |fd| {
@@ -400,7 +410,9 @@ noinline fn idlePeriodicWakeup(ctx: *types_mod.RealCtx) void {
     if (now_ns == 0) return;
     const now_us: u64 = now_ns / std.time.ns_per_us;
     const last_wake = ctx.last_idle_wakeup_us.load(.monotonic);
-    if (now_us -% last_wake < 100_000) return;
+    const interval_us = @as(u64, config_access.get().af_xdp_idle_wakeup_interval_us);
+    if (interval_us == 0) return;
+    if (now_us -% last_wake < interval_us) return;
     _ = ctx.last_idle_wakeup_us.store(now_us, .monotonic);
     counters.incPollNeedWakeup();
     if (ctx.xsk_fd) |fd| {
@@ -434,11 +446,13 @@ pub fn poll(timeout_ms: i32) !usize {
         counters.incPollCalls();
         return error.BackendUnavailable;
     };
-    // 本函数内 poll_fd_calls 只由本轮递增；后续 32/64/1024/4096 周期检查
+    // 本函数内 poll_fd_calls 只由本轮递增；后续配置化周期检查
     // 全部复用 tick 短路，避免每轮重复掩码/配置读取。
     const poll_fd_calls = ctx.poll_fd_calls +% 1;
     ctx.poll_fd_calls = poll_fd_calls;
-    const tick32 = (poll_fd_calls & 31) == 0;
+    const cfg = config_access.get();
+    const napi_kick_interval = cfg.af_xdp_napi_kick_interval_rounds;
+    const napi_tick = periodicPollTick(poll_fd_calls, napi_kick_interval);
     const tick64 = (poll_fd_calls & 63) == 0;
     if (tick64) {
         // g_poll_calls 每 64 轮批量累加一次（原先每轮 TLS 读写占 poll 自采样 ~8%）。
@@ -454,7 +468,7 @@ pub fn poll(timeout_ms: i32) !usize {
     // 默认关闭：压测中每队列持续 getsockopt + 大行 warn 格式化会进入 5MB 级日志，
     // 明显消耗 CPU 并放大尾延迟；仅在 debug=true 时开启。先判轮次再读配置，
     // 避免每轮 config_access.get() 加载。
-    if (tick64 and (poll_fd_calls & 4095) == 0 and config_access.get().debug) {
+    if (tick64 and (poll_fd_calls & 4095) == 0 and cfg.debug) {
         logDebugStats(ctx);
     }
 
@@ -465,8 +479,7 @@ pub fn poll(timeout_ms: i32) !usize {
     // 让 NAPI 有机会被调度。
     //
     // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
-    // 活跃流量时（idle_count < 64）：每 1024 次 poll yield 一次（低开销，高吞吐）
-    // 空闲时（idle_count >= 64）：每 32 次 poll yield 一次（给 softirq 更多调度机会）
+    // 活跃和静默两档的阈值、周期均由 Config 控制，默认值保持既有策略。
     // 这解决了压测冷却期 NAPI 饥饿导致的 AF_XDP stall，同时不影响活跃期吞吐。
     // 同时降低空闲期 CPU 使用率（yield 让出 CPU 给其他任务）。
     var rx_nonempty = false;
@@ -483,22 +496,28 @@ pub fn poll(timeout_ms: i32) !usize {
         }
     }
     // P0-STALL-FIX 2026-08-01: 自适应 sched_yield 频率。
-    // 活跃流量时（rx_quiet_streak < 64）：每 1024 次 poll yield 一次；
-    // 空闲时（rx_quiet_streak >= 64）：原每 32 次。
-    // §12.68: 实测 c200 下批次间隙使 streak 常态 >=64，几乎全程按 32 轮
+    // 活跃和静默流量使用独立的配置周期。
+    // §12.68: 实测 c200 下批次间隙使 streak 常态达到 quiet 阈值，
     // yield（perf tracepoint: sched_yield 96k/s，99% 来自本调用；含
     // syscall+schedule+re-account）。静默间隔收紧为 256 轮（8x 降频），
     // active 1024 保留；softirq/NAPI 仍有 IRQ 返回路径、1ms 下界 kick 与
     // tick64 fill 救活兜底，出让周期上界 ~0.2ms。
-    if ((poll_fd_calls & 0xff) == 0 and (poll_tls.rx_quiet_streak >= 64 or (poll_fd_calls & 0x3ff) == 0)) {
-        _ = std.os.linux.sched_yield();
+    if (cfg.af_xdp_sched_yield_enabled) {
+        const quiet = poll_tls.rx_quiet_streak >= cfg.af_xdp_sched_yield_quiet_streak;
+        const interval = if (quiet)
+            cfg.af_xdp_sched_yield_quiet_interval
+        else
+            cfg.af_xdp_sched_yield_active_interval;
+        if (periodicPollTick(poll_fd_calls, interval)) {
+            _ = std.os.linux.sched_yield();
+        }
     }
     // §12.69: 移除 tick64 条件 NAPI 救活 kick。§12.67 的 streak>=64 门控仍
     // 在 c200 下高频成立：round 速率 ~1M/s/worker，streak>=64 仅 ≈64µs 无包，
     // 在 20k req/s/queue（平均间隔 50µs）的批次间隙里常态满足，实测仍占
     // sendto 的 ~66%（~60k/s/进程）。而 NAPI 停摆恢复已有更准确的
-    // maybeTimeThrottledKick（32 轮候选 + 1ms 时间下限，固定 sendto +
-    // poll(xsk_fd,0)）与 idlePeriodicWakeup（阻塞模式 100ms）兜底，
+    // maybeTimeThrottledKick（配置轮次候选 + 配置时间下限，固定 sendto +
+    // poll(xsk_fd,0)）与 idlePeriodicWakeup（阻塞模式配置间隔）兜底，
     // 恢复延迟上界 ≤1ms（§12.58 既定目标）。fill 低水位补充仍由
     // ingest 路径的 doRecvBatchPkt + tick64 refillFillRingIfLow 负责。
 
@@ -602,8 +621,8 @@ pub fn poll(timeout_ms: i32) !usize {
     // 两者互补：sendto 处理 fill ring 低水位场景，doSysPoll 处理 fill ring 满场景。
     if (timeout_ms <= 0) {
         // STAGE3(P0-STALL-FIX-3 2026-12-22): NAPI 救活 kick 时间下限节流；
-        // 仅在 32 轮候选时取钟/检查，避免每轮 clock_gettime 与阈值比较。
-        if (tick32) maybeTimeThrottledKick(ctx);
+        // 仅在配置的候选轮次取钟/检查，避免每轮 clock_gettime 与阈值比较。
+        if (napi_tick) maybeTimeThrottledKick(ctx);
     } else {
         idlePeriodicWakeup(ctx);
     }

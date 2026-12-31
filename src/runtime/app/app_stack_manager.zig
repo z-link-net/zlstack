@@ -467,7 +467,8 @@ pub const AppStackManager = struct {
             const runtime_rx_pending = ctx.runtimeRxEventDepthForShard(shard_index) != 0;
             const tx_ready_pending = shard.hasTxReadyPending();
             const cheap_work = command_count != 0 or typed_pending or ingress_pending or runtime_rx_pending or direct_tx_items != 0 or tx_ready_pending;
-            const engine_probe_now = cheap_work or idle_streak == 0 or (local_tick & 7) == 0;
+            const engine_probe_interval = @max(cfg.app_shard_engine_probe_interval_rounds, 1);
+            const engine_probe_now = cheap_work or idle_streak == 0 or (local_tick % engine_probe_interval) == 0;
             const configured_events = @max(@as(usize, cfg.max_events), 1);
             const event_high_watermark = @max((configured_events * 3) / 4, 1);
             const event_low_watermark = @max(configured_events / 2, 1);
@@ -717,8 +718,9 @@ pub const AppStackManager = struct {
                     // 2. spin_count + 16 <= idle_streak < spin_count + 64（中度空闲/请求稀疏）：休眠 worker_idle_sleep_med_us；
                     // 3. idle_streak >= spin_count + 64（长期完全无流量空闲期）：休眠 worker_idle_sleep_max_ms，大幅减少系统调用与功耗。
                     // 若休眠时长为 0 则纯忙轮询。当有新报文或命令到达时，生产者均会触发 futex 唤醒，0 延迟恢复。
-                    const min_thresh = cfg.worker_idle_spin_count + 16;
-                    const med_thresh = cfg.worker_idle_spin_count + 64;
+                    const min_thresh = cfg.worker_idle_spin_count +| cfg.worker_idle_medium_rounds;
+                    const med_extra = @max(cfg.worker_idle_deep_rounds, cfg.worker_idle_medium_rounds);
+                    const med_thresh = cfg.worker_idle_spin_count +| med_extra;
                     const pull_short_us = @min(cfg.worker_idle_sleep_min_us, cfg.rx_pull_short_idle_us);
                     const pull_med_us = @min(cfg.worker_idle_sleep_med_us, cfg.rx_pull_short_idle_us);
                     const pull_deep_ms = @min(cfg.worker_idle_sleep_max_ms, cfg.rx_pull_deep_idle_ms);
