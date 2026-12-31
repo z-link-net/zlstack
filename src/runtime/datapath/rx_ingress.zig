@@ -693,7 +693,6 @@ fn submitTypedRxItemImpl(self: *AppRuntimeWorker, engine: *zlink.Engine, item: *
 
     // Typed RX 的唯一数据面是 AppShard 主动拉取 SPSC lane。生产者只发布
     // committed slot，不为业务 descriptor 触发逐包 worker 唤醒。
-    ctx.notePullWakeSuppressed();
     item.disposition = .typed_app;
     item.reason = .none;
     handoff_committed = true;

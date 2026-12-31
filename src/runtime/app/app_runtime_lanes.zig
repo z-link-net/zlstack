@@ -103,8 +103,10 @@ pub const AppRuntimeBackendBindings = struct {
     binding_count: std.atomic.Value(usize) = .init(0),
     rx_spsc_capacity: usize = 2048,
     rx_spsc_shard_count: usize = 1,
-    /// 聚合的 reserved/committed/canceled SPSC 槽位计数，
-    /// 仅用作空轮检查的 O(1) 调度提示。
+    /// 每个 shard 的 reserved/committed/canceled SPSC 槽位计数，
+    /// 仅用作空轮检查的调度提示。聚合深度在诊断读取时按 shard 求和，
+    /// 避免每个 RX reserve/pop 都额外争用一个全局 cache line。
+    /// `init` 的无 shard slice 兼容构造仍使用 legacy 聚合槽位。
     rx_spsc_ready_depth: std.atomic.Value(usize) = .init(0),
     rx_spsc_ready_depth_by_shard: []std.atomic.Value(usize) = &.{},
     rx_schedule_rounds: std.atomic.Value(u64) = .init(0),
@@ -304,7 +306,12 @@ pub const AppRuntimeBackendBindings = struct {
     /// 所有活跃 SPSC RX lane 的 reserved/committed 深度总和。
     /// 消费者（App worker）将其作为真实排空积压。
     pub fn rxSpscReadyDepth(self: *const Self) usize {
-        return self.rx_spsc_ready_depth.load(.acquire);
+        if (self.rx_spsc_ready_depth_by_shard.len == 0) return self.rx_spsc_ready_depth.load(.acquire);
+        var total: usize = 0;
+        for (self.rx_spsc_ready_depth_by_shard) |*depth| {
+            total +|= depth.load(.acquire);
+        }
+        return total;
     }
 
     pub inline fn rxSpscReadyDepthForShard(self: *const Self, shard_index: usize) usize {
@@ -314,10 +321,12 @@ pub const AppRuntimeBackendBindings = struct {
     }
 
     /// 直接读取目标 shard 所属 lanes 的队头状态。
-    /// ready-depth 仅用于诊断，不能作为正确性条件，因为它是生产者和
-    /// 消费者之间的聚合提示，可能在队头 commit 与计数更新之间短暂滞后。
+    /// ready-depth 是 reserve 之后发布的保守提示。它可能因取消或失败路径
+    /// 暂时偏大，因此只能用于确认空轮，不能直接表示某个 lane 已就绪。
+    /// 深度为零时没有未完成 reservation，跳过每个 binding 的队头读取。
     pub inline fn hasReadyRxForShard(self: *const Self, shard_index: usize) bool {
         if (shard_index >= self.rx_spsc_shard_count) return false;
+        if (self.rxSpscReadyDepthForShard(shard_index) == 0) return false;
         const binding_count = self.binding_count.load(.acquire);
         for (self.bindings[0..binding_count]) |maybe_binding| {
             const binding = maybe_binding orelse continue;
@@ -346,15 +355,16 @@ pub const AppRuntimeBackendBindings = struct {
     fn addReadyDepth(self: *Self, shard_index: usize, delta: isize) void {
         if (shard_index < self.rx_spsc_ready_depth_by_shard.len) {
             if (delta > 0) {
-                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchAdd(@intCast(delta), .acq_rel);
+                // reserve 在 lane 的 enqueue_pos 发布之后到达这里。release
+                // 发布一个保守 hint，负向更新只承担提示维护，不需要反向同步。
+                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchAdd(@intCast(delta), .release);
             } else if (delta < 0) {
-                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchSub(@intCast(-delta), .acq_rel);
+                _ = self.rx_spsc_ready_depth_by_shard[shard_index].fetchSub(@intCast(-delta), .monotonic);
             }
-        }
-        if (delta > 0) {
-            _ = self.rx_spsc_ready_depth.fetchAdd(@intCast(delta), .acq_rel);
+        } else if (delta > 0) {
+            _ = self.rx_spsc_ready_depth.fetchAdd(@intCast(delta), .release);
         } else if (delta < 0) {
-            _ = self.rx_spsc_ready_depth.fetchSub(@intCast(-delta), .acq_rel);
+            _ = self.rx_spsc_ready_depth.fetchSub(@intCast(-delta), .monotonic);
         }
     }
 

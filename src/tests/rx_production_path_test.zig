@@ -614,7 +614,7 @@ test "rx_production_path: pull-only shard-direct RX publishes without worker wak
     queueLivePacket(packet);
 
     _ = try fixture.shard.driveAt(liveBackend(), 100);
-    try std.testing.expectEqual(@as(u64, 1), fixture.app_ctx.worker_pull_wake_suppressed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), fixture.app_ctx.stack_runtime.rxSpscAccounting().commit_ok);
     try std.testing.expect(fixture.app_ctx.stack_runtime.shardHasTypedRxPending(0));
     try std.testing.expectEqual(@as(usize, 1), try fixture.app_ctx.stack_runtime.shardDrainTypedRx(0, 101, 1));
     _ = try fixture.shard.driveAt(liveBackend(), 102);

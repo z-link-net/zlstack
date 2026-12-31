@@ -740,11 +740,14 @@ pub const AppStackManager = struct {
                         }
                         break :blk direct_deadline;
                     };
-                    const sleep_ns = worker_util.computeDeadlineCappedSleep(
-                        backoff_ns,
-                        next_deadline,
-                        runtime_tx.monotonicNowNs(),
-                    );
+                    // 空轮没有 timer/retry deadline 时复用本轮已采样的
+                    // local now，避免每次进入 futex 前再做一次 vDSO clock_gettime。
+                    // 有 deadline 时仍刷新时钟，保持 RTO/TLP/retry 不被陈旧时间拖后。
+                    const sleep_now_ns = if (next_deadline != null)
+                        runtime_tx.monotonicNowNs()
+                    else
+                        now_ns;
+                    const sleep_ns = worker_util.computeDeadlineCappedSleep(backoff_ns, next_deadline, sleep_now_ns);
                     if (sleep_ns != 0) local_pull_wait_ns +%= sleep_ns;
 
                     if (sleep_ns > 0) {
@@ -1214,7 +1217,10 @@ pub const AppStackManager = struct {
             info.worker_pull_lane_scans = ctx.worker_pull_lane_scans.load(.monotonic);
             info.worker_pull_items = ctx.worker_pull_items.load(.monotonic);
             info.worker_pull_wait_ns = ctx.worker_pull_wait_ns.load(.monotonic);
-            info.worker_pull_wake_suppressed = ctx.worker_pull_wake_suppressed.load(.monotonic);
+            // Pull-only RX has no per-descriptor wake path. Every committed SPSC
+            // descriptor therefore represents one suppressed wake without a
+            // second producer-side atomic counter.
+            info.worker_pull_wake_suppressed = spsc.commit_ok;
             info.direct_tx_consumed = ctx.direct_tx_consumed.load(.monotonic);
             info.direct_tx_bytes = ctx.direct_tx_bytes.load(.monotonic);
             info.direct_tx_dropped = ctx.direct_tx_dropped.load(.monotonic);

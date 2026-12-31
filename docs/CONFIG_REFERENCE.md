@@ -34,7 +34,7 @@
 | `rx_workers_per_queue` | `u16` | `1` | `ZLSTACK_RX_WORKERS_PER_QUEUE` | 每个队列的 Rx 工作线程数（第 1 层）。 |
 | `rx_spsc_capacity` | `usize` | `16384` | `ZLSTACK_RX_SPSC_CAPACITY` | 每条 SPSC RX lane 的容量（必须为 2 的幂）。 默认 16384，用于在高并发下吸收突发流量并保持内存有界。 |
 | `rx_pull_short_idle_us` | `u32` | `250` | `ZLSTACK_RX_PULL_SHORT_IDLE_US` | pull-only 短暂空闲定时退避上限。 |
-| `rx_pull_deep_idle_ms` | `u32` | `5` | `ZLSTACK_RX_PULL_DEEP_IDLE_MS` | pull-only 深度空闲定时退避上限。 |
+| `rx_pull_deep_idle_ms` | `u32` | `1` | `ZLSTACK_RX_PULL_DEEP_IDLE_MS` | pull-only 深度空闲定时退避上限。 |
 | `rx_ingress_deferred_capacity` | `usize` | `8192` | `ZLSTACK_RX_INGRESS_DEFERRED_CAPACITY` | popAdmittedRxDescriptor 兜底路径中恢复非队首已准入 RX 描述符的最大扫描容量。 在 zlstack.toml [global] rx_ingress_deferred_capacity 中配置。 |
 | `deferred_backlog_capacity` | `usize` | `16384` | `ZLSTACK_DEFERRED_BACKLOG_CAPACITY` | 阶段回退/溢出队列容量（针对 50k+ 瞬发），默认 16384 |
 | `flow_table_capacity` | `usize` | `65536` | `ZLSTACK_FLOW_TABLE_CAPACITY` | IngressRouter 流表总容量（32 shards 均分；65536 满足 48k~50k 并发，装载率 ~75%） |

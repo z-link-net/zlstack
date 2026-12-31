@@ -130,7 +130,7 @@ test "config_defaults: runtime timeout and backoff knobs are configurable" {
 test "config_defaults: pull-only idle bounds are configurable" {
     const defaults = Config{};
     try std.testing.expectEqual(@as(u32, 250), defaults.rx_pull_short_idle_us);
-    try std.testing.expectEqual(@as(u32, 5), defaults.rx_pull_deep_idle_ms);
+    try std.testing.expectEqual(@as(u32, 1), defaults.rx_pull_deep_idle_ms);
 
     var cfg = Config{};
     try parseToml(

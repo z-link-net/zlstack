@@ -258,7 +258,6 @@ pub const AppContext = struct {
     worker_pull_lane_scans: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_pull_items: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     worker_pull_wait_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    worker_pull_wake_suppressed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     // App worker 时钟节流，对应 IO worker 的 4 tick 刷新。
     // 由某 App 的所有分片 worker 共享，因此计数器是原子的。
     app_clock_tick: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -641,10 +640,6 @@ pub const AppContext = struct {
         while (late_ns > current) {
             current = self.worker_timer_late_max_ns.cmpxchgStrong(current, late_ns, .monotonic, .monotonic) orelse break;
         }
-    }
-
-    pub fn notePullWakeSuppressed(self: *AppContext) void {
-        _ = self.worker_pull_wake_suppressed.fetchAdd(1, .monotonic);
     }
 
     pub const TxObservability = struct {

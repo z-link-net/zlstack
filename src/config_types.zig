@@ -227,7 +227,8 @@ pub const Config = struct {
     /// pull-only 模式短暂空闲的定时退避上限（微秒）。
     rx_pull_short_idle_us: u32 = 250,
     /// pull-only 模式深度空闲的定时退避上限（毫秒）。
-    rx_pull_deep_idle_ms: u32 = 5,
+    /// 1ms 降低低载首包尾延迟，高载时不会进入该档位。
+    rx_pull_deep_idle_ms: u32 = 1,
 
     /// 管理用 Unix Domain Socket 路径。
     mgmt_path: []const u8 = DEFAULT_MGMT_PATH,
