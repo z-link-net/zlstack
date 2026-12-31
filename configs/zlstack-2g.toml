@@ -29,6 +29,7 @@ mgmt_path = "/var/run/zlstack-mgmt.sock"
 worker_mode = "many_to_many"
 app_shard_protocol_owner = true
 typed_tx_descriptor = true
+shard_direct_enabled = true
 
 rx_spsc_capacity = 4096
 rx_ingress_deferred_capacity = 2048

@@ -73,6 +73,7 @@ pub const TomlConfig = struct {
         quic_dcid_len: ?u8 = null,
         quic_new_conn_placement: ?[]const u8 = null,
         typed_tx_descriptor: ?bool = null,
+        shard_direct_enabled: ?bool = null,
         processing_workers: ?u16 = null,
         pressure_aware_rebalance: ?bool = null,
         pressure_aware_production_enable: ?bool = null,

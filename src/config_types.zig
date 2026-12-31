@@ -126,9 +126,10 @@ pub const Config = struct {
     /// 仅 AF_XDP 后端生效；需重启生效。
     /// 环境变量 ZLSTACK_LENT_TX_ASYNC 可覆盖。
     lent_async_tx: bool = true,
-    /// 独立 Shard-Direct 数据面 region（P1/P2 预实现）：默认关闭，开启后 register_app
-    /// 可回置 NEG_CAP_SHARD_DIRECT 并按 shard_direct_attach 分配 region。
-    /// 环境变量 ZLSTACK_SHARD_DIRECT 可覆盖。
+    /// 独立 Shard-Direct 数据面 region：可在 TOML [global] 中配置
+    /// shard_direct_enabled（默认 false）；开启后 register_app 可回置
+    /// NEG_CAP_SHARD_DIRECT 并按 shard_direct_attach 分配 region。
+    /// 环境变量 ZLSTACK_SHARD_DIRECT 优先级更高，可覆盖并回退旧路径（=0）。
     shard_direct_enabled: bool = false,
     /// TX 零拷贝混合模式：auto（基于水位的滞回）或 forced_off（纯复制）。
     tx_zero_copy_mode: TxZeroCopyMode = .auto,

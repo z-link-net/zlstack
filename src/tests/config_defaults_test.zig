@@ -834,3 +834,12 @@ test "config_defaults: ZLSTACK_SHARD_DIRECT enables shard_direct explicitly" {
     const cfg_env = load(std.testing.allocator);
     try std.testing.expect(cfg_env.shard_direct_enabled);
 }
+
+test "config_defaults: shard_direct_enabled 可由 TOML [global] 配置" {
+    var cfg_on = Config{};
+    try parseToml(std.testing.allocator, "[global]\nshard_direct_enabled = true\n", &cfg_on);
+    try std.testing.expect(cfg_on.shard_direct_enabled);
+    var cfg_off = Config{};
+    try parseToml(std.testing.allocator, "[global]\nshard_direct_enabled = false\n", &cfg_off);
+    try std.testing.expect(!cfg_off.shard_direct_enabled);
+}

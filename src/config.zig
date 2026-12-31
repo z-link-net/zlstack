@@ -405,6 +405,7 @@ fn applyTomlGlobal(alloc: std.mem.Allocator, cfg: *Config, g: anytype) void {
         }
     }
     if (g.typed_tx_descriptor) |v| cfg.typed_tx_descriptor = v;
+    if (g.shard_direct_enabled) |v| cfg.shard_direct_enabled = v;
     if (g.processing_workers) |v| cfg.processing_workers = v;
     if (g.pressure_aware_rebalance) |v| cfg.pressure_aware_rebalance = v;
     if (g.pressure_aware_production_enable) |v| cfg.pressure_aware_production_enable = v;
