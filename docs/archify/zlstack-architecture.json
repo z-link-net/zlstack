@@ -1,0 +1,361 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "zlstack 架构",
+    "locale": "zh-CN",
+    "output": "docs/archify/zlstack-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/z-link-net/zlstack",
+      "provider": "github",
+      "revision": "f88c736298d97b70cd02f086eea5f68485b4a727"
+    },
+    "views": [
+      {
+        "id": "data-path",
+        "label": "pull-only 数据面",
+        "focus": [
+          "app",
+          "shm",
+          "appshard",
+          "rx_lane",
+          "io_plane",
+          "backend",
+          "nic"
+        ],
+        "note": "AppShard 主动拉取 RxSpscLane 的唯一 RX 路径与 TX 拉取回程。"
+      },
+      {
+        "id": "control-plane",
+        "label": "控制面",
+        "focus": [
+          "app",
+          "abi",
+          "uds",
+          "appshard"
+        ],
+        "note": "App 经 UDS 完成注册、绑定与生命周期命令。"
+      },
+      {
+        "id": "ownership",
+        "label": "三个拥有域",
+        "focus": [
+          "uds",
+          "io_plane",
+          "appshard"
+        ],
+        "note": "控制面、全局 IO、每 App 协议运行时各自独占其资源。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "app",
+      "type": "external",
+      "label": "App 进程",
+      "sublabel": "zlwebserver · zlcore · SDK"
+    },
+    {
+      "id": "abi",
+      "type": "frontend",
+      "label": "ABI 层",
+      "sublabel": "zig_api · zstack_* C 导出",
+      "sources": [
+        {
+          "path": "src/abi/zig_api.zig",
+          "line": 29
+        }
+      ]
+    },
+    {
+      "id": "uds",
+      "type": "security",
+      "label": "UDS 控制面",
+      "sublabel": "/var/run/zlstack.sock",
+      "sources": [
+        {
+          "path": "src/ipc/uds/handler.zig",
+          "line": 88
+        }
+      ]
+    },
+    {
+      "id": "appshard",
+      "type": "backend",
+      "label": "AppShard",
+      "sublabel": "per-App Engine · SessionTable · SHM Pool",
+      "emphasis": true,
+      "sources": [
+        {
+          "path": "src/runtime/app/app_stack_manager.zig",
+          "line": 319
+        },
+        {
+          "path": "src/runtime/app/app_runtime_rx_drain.zig",
+          "line": 73
+        }
+      ]
+    },
+    {
+      "id": "rx_lane",
+      "type": "messagebus",
+      "label": "RxSpscLane",
+      "sublabel": "per App/AppShard/generation",
+      "sources": [
+        {
+          "path": "src/runtime/app/app_runtime_lanes.zig",
+          "line": 327
+        }
+      ]
+    },
+    {
+      "id": "io_plane",
+      "type": "backend",
+      "label": "Global IO Plane",
+      "sublabel": "QueueOwner · IO worker · ingress router",
+      "sources": [
+        {
+          "path": "src/runtime/core/io_plane.zig",
+          "line": 12
+        },
+        {
+          "path": "src/runtime/core/io_manager.zig",
+          "line": 29
+        },
+        {
+          "path": "src/runtime/datapath/rx_ingress.zig",
+          "line": 696
+        }
+      ]
+    },
+    {
+      "id": "backend",
+      "type": "backend",
+      "label": "AF_XDP 后端",
+      "sublabel": "DPDK · TAP 可选",
+      "sources": [
+        {
+          "path": "src/backend/af_xdp/main.zig",
+          "line": 58
+        }
+      ]
+    },
+    {
+      "id": "nic",
+      "type": "external",
+      "label": "Linux NIC",
+      "sublabel": "RSS 队列 · XDP"
+    },
+    {
+      "id": "shm",
+      "type": "messagebus",
+      "label": "SHM 数据面",
+      "sublabel": "App RX ring · TX lane · 描述符",
+      "sources": [
+        {
+          "path": "src/common/shm_ring.zig",
+          "line": 53
+        }
+      ]
+    },
+    {
+      "id": "obs",
+      "type": "backend",
+      "label": "可观测性",
+      "sublabel": "stats · pull 计数 · trace",
+      "sources": [
+        {
+          "path": "src/runtime/core/runtime_debug.zig",
+          "line": 209
+        }
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "zlstackd 守护进程",
+      "wraps": [
+        "abi",
+        "uds",
+        "appshard",
+        "io_plane",
+        "backend",
+        "shm",
+        "obs"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "Linux 内核",
+      "wraps": [
+        "nic"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "nic-backend",
+      "from": "nic",
+      "to": "backend",
+      "label": "XDP Frame",
+      "variant": "emphasis"
+    },
+    {
+      "id": "backend-io_plane",
+      "from": "backend",
+      "to": "io_plane",
+      "label": "BackendOps"
+    },
+    {
+      "id": "io_plane-rx_lane",
+      "from": "io_plane",
+      "to": "rx_lane",
+      "label": "发布 committed slot · 不唤醒",
+      "variant": "emphasis",
+      "detail": "生产者只发布 committed slot，不为业务 descriptor 触发逐包 worker 唤醒。",
+      "citations": [
+        {
+          "path": "src/runtime/datapath/rx_ingress.zig",
+          "line": 696
+        }
+      ]
+    },
+    {
+      "id": "rx_lane-appshard",
+      "from": "rx_lane",
+      "to": "appshard",
+      "label": "主动拉取 RxSpscLane",
+      "variant": "emphasis",
+      "detail": "AppShard 直接检查所属 lane 队头状态，按包数/字节/时间窗预算批量消费。",
+      "citations": [
+        {
+          "path": "src/runtime/app/app_runtime_lanes.zig",
+          "line": 327
+        }
+      ]
+    },
+    {
+      "id": "appshard-shm",
+      "from": "appshard",
+      "to": "shm",
+      "label": "drainRuntimeRxEvents"
+    },
+    {
+      "id": "shm-app",
+      "from": "shm",
+      "to": "app",
+      "label": "mmap 拉取 RX"
+    },
+    {
+      "id": "app-shm",
+      "from": "app",
+      "to": "shm",
+      "label": "写入 TX lane",
+      "variant": "dashed"
+    },
+    {
+      "id": "shm-appshard",
+      "from": "shm",
+      "to": "appshard",
+      "label": "主动消费 TX",
+      "variant": "dashed",
+      "detail": "AppShard 在 owner 内校验并消费提交，直接调用本分片协议发送；partial/WouldBlock 保留 pending 后续重试。",
+      "citations": [
+        {
+          "path": "src/runtime/app/shard_direct_consume.zig",
+          "line": 430
+        }
+      ]
+    },
+    {
+      "id": "appshard-io_plane",
+      "from": "appshard",
+      "to": "io_plane",
+      "label": "TX lane 主动拉取",
+      "variant": "dashed",
+      "detail": "IO Worker 主动检查 TX lane，批量提交 descriptor、completion、release 与 lent。",
+      "citations": [
+        {
+          "path": "src/runtime/worker/worker_loop.zig",
+          "line": 95
+        },
+        {
+          "path": "src/runtime/app/app_runtime_worker.zig",
+          "line": 1133
+        }
+      ]
+    },
+    {
+      "id": "io_plane-backend",
+      "from": "io_plane",
+      "to": "backend",
+      "label": "TX 提交 · flushKick"
+    },
+    {
+      "id": "app-abi",
+      "from": "app",
+      "to": "abi",
+      "label": "ABI 调用"
+    },
+    {
+      "id": "abi-uds",
+      "from": "abi",
+      "to": "uds",
+      "label": "register / bind / accept / close"
+    },
+    {
+      "id": "uds-appshard",
+      "from": "uds",
+      "to": "appshard",
+      "label": "生命周期 · 能力下发"
+    },
+    {
+      "id": "uds-io_plane",
+      "from": "uds",
+      "to": "io_plane",
+      "label": "IoManager.startIfNeeded",
+      "variant": "dashed"
+    },
+    {
+      "id": "appshard-obs",
+      "from": "appshard",
+      "to": "obs",
+      "label": "阶段统计",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "pull-only 数据面",
+      "items": [
+        "RX: IO Worker 只发布 committed slot，不触发逐包唤醒",
+        "AppShard 主动拉取自己的 RxSpscLane，按包数/字节/时间窗批量消费",
+        "空闲退避 spin → 短闲 250µs → 深闲 1–5ms，timer deadline 截断"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "所有权边界",
+      "items": [
+        "Global IO Plane 独占 XSK / UMEM / ring / physical reclaim",
+        "AppShard 独占 zlink Engine + SessionTable + SHM Pool",
+        "控制面仍用事件通知；RX/TX 业务数据不用逐包通知"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "约束",
+      "items": [
+        "Engine 单线程绑定，禁止跨 shard 共享",
+        "SPSC lane 承担 descriptor / lease / generation / 背压",
+        "多 App 之间队列、预算、回收、故障隔离"
+      ]
+    }
+  ]
+}

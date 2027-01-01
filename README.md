@@ -1,6 +1,6 @@
 # zlstack - 用户态网络栈
 
-> 文档导航：[**Wiki 首页**](docs/wiki/Home.md)
+> 文档导航：[**Wiki 首页**](docs/wiki/Home.md) · 架构图：[docs/archify/zlstack-architecture.html](docs/archify/zlstack-architecture.html)
 
 **zlstack** 是一个用 Zig 编写的用户态网络栈，基于 `zlink` 协议引擎构建。它**像内核协议栈一样作为用户态常驻服务运行**，多个用户态应用通过 UDS 控制面自动注册并共享同一数据面，经 ABI 契约与 SHM 数据面交互，支持三种后端（TAP、AF_XDP、DPDK）。
 
