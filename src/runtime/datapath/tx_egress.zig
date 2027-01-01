@@ -443,7 +443,7 @@ pub fn rerouteTerminalToPhysical(self: *AppRuntimeWorker, work: TxOwnerWork) boo
 
 /// 仅从 QueueOwner 执行循环排空终端动作。数值
 /// 属主 ID 不用于替代此分派器上下文。
-pub fn drainTxOwnerCommands(self: *AppRuntimeWorker, budget: usize) !usize {
+pub noinline fn drainTxOwnerCommands(self: *AppRuntimeWorker, budget: usize) !usize {
     var works: [64]TxOwnerWork = undefined;
     const limit = @min(budget, works.len);
     const count = try self.tx_owner_commands.popBatch(self.worker_id, works[0..limit]);
@@ -856,7 +856,7 @@ test "tx_egress: lent batch publication retains unique apps and rejects stopping
 /// 直接提交 packet_bufs[chunk_idx] 到本 engine TX ring（is_inside 零拷贝），
 /// 并安装归还回调。TX ring 满或几何校验失败时归还 chunk 并释放引用
 /// （数据未上送；TCP 丢帧由 sendExternal 的 rtx 镜像重传覆盖）。
-pub fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize) usize {
+pub noinline fn drainLentTx(self: *AppRuntimeWorker, engine: *zlink.Engine, budget: usize) usize {
     const af_xdp = @import("../../backend/af_xdp/main.zig");
     const queue_id = self.queue_id;
     const cfg = self.cfg;
