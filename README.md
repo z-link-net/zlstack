@@ -1,15 +1,16 @@
 # zlstack - 用户态网络栈
 
-> 文档导航：[**Wiki 首页**](docs/wiki/Home.md)
+> 文档导航：[**Wiki 首页**](docs/wiki/Home.md) · 架构图：[docs/archify/zlstack-architecture.html](docs/archify/zlstack-architecture.html)
 
 **zlstack** 是一个用 Zig 编写的用户态网络栈，基于 `zlink` 协议引擎构建。它**像内核协议栈一样作为用户态常驻服务运行**，多个用户态应用通过 UDS 控制面自动注册并共享同一数据面，经 ABI 契约与 SHM 数据面交互，支持三种后端（TAP、AF_XDP、DPDK）。
 
 ## 核心特性
 
 - **AF_XDP 数据面**：零拷贝（XDP_ZEROCOPY）批处理、per-source SPSC 无锁收发、typed RX/TX descriptor，绕过内核协议栈；有真实双机基准记录
+- **Shard-Direct 唯一数据面**：独立 `ZLSD` v1 region 承载 per-(worker, shard) 的 `app_tx_submit` / `app_result_release` SPSC lane（App→daemon TX 直连、futex 唤醒），RX 内部统一 pull-only SPSC；旧 `tx_drain*` / `rx_handoff` / `runtime_rx_mailbox` 与 `shard_direct_enabled`/`lent_async_tx` 配置已移除
 - **多后端**：TAP（开发/联调主路径）、AF_XDP（已验证）、DPDK（实验性，vdev 模式）
 - **Global IO Plane + 多 App Runtime**：单一 daemon 统一持有 NIC queue/XSK/UMEM，多 App 独立协议状态、Engine、Worker 与 SHM Pool，按端口/五元组路由
-- **单 owner 收敛架构**：Physical IO / Protocol Runtime / Process Boundary 三域职责分离，QueueOwner 只做物理 I/O，AppShard 独占协议处理
+- **单 owner 收敛架构**：Physical IO / Protocol Runtime / Process Boundary 三域职责分离，QueueOwner 只做物理 I/O，AppShard 独占协议处理；typed TX 采用 per-App 字节 DRR 公平调度
 - **多 App 隔离**：App 独立 SHM/socket/eventfd/conn 归属，teardown 不连坐
 - **协议覆盖**：TCP（BBR/NewReno 拥塞控制）、UDP；QUIC/HTTP3 由 zlcore/zlquic 侧承接，zlstack 提供 UDP/事件面
 - **守恒可验证**：连接/描述符生命周期全程守恒（`alloc == close == destroy`），fail-closed 门禁
@@ -25,22 +26,25 @@
 | DPDK 后端   | 实验性（af_packet vdev，rte_eth 硬件路径待验证）                                |
 | 多 App 隔离 | 已验证（App restart 不连坐其它 App）                                            |
 | TCP / UDP   | TCP 已实现（BBR/NewReno）；UDP 已支持                                           |
-| 代码规模    | `src/` 358 个 `.zig` 文件、101,343 行；顶层 899 个测试声明（894 命名 + 5 匿名） |
+| 代码规模    | `src/` 369 个 `.zig` 文件、109,105 行；顶层 946 个命名测试声明 + 5 个匿名块（共 951，2026-12-31 实测） |
 | 文档规模    | `docs/wiki/` 22 页（01-21 + Home）                                              |
 
-双机基准记录（真实 AF_XDP，详见 [docs/dual-host-benchmark.md](docs/dual-host-benchmark.md)；数值随机器与负载变化）：
+双机基准记录（真实 AF_XDP，详见 docs/dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；替代摘要见 [zh 12 性能](docs/wiki/12-performance.md)）；数值随机器与负载变化）：
 
 - **5k~30k 并发**：双机 2.6 万 ~ 3.7 万 QPS（30k 档峰值 3.68 万，错误率 ≤0.18%）
 - **纯饱和场景**（每档干净重启）：3.3 万 ~ 5.5 万 QPS
-- **50k 并发**：连接生命周期守恒、0 泄漏、Post-conn 100% 成功
+- **50k 并发（该基准口径）**：连接生命周期守恒、0 泄漏、Post-conn 成功率 100%（数值随机器与负载变化）
 
 ## 2026-12 变更
 
-- `[global].af_xdp_fail_reason_path`：AF_XDP 启动失败原因落盘（默认 `/tmp/af_xdp_fail_reason.txt`；配置值（TOML 或 `ZLSTACK_AF_XDP_FAIL_REASON_PATH`）> `ZLSTACK_XDP_FAIL_REASON_FILE` > 默认）
+- **Shard-Direct 唯一数据面（12-27~12-31）**：新增 `shard_direct_attach`（IPC 18）独立 region；App TX 经 `app_tx_submit` lane 直连 AppShard；删除 `shard_direct_enabled`/`lent_async_tx` 配置与 `tx_drain*`/`lent_async_lane`；注册强制 `requested_abi_version >= 5`
+- **RX pull-only SPSC（12-31）**：移除 `rx_spsc` 开关、`rx_handoff` 与 `runtime_rx_mailbox`；AppShard 主动拉取 typed RX，新增 `rx_pull_short_idle_us`/`rx_pull_deep_idle_ms`（deep 默认 1ms）
+- **公平调度与预算（12-30~12-31）**：per-App 字节 DRR（`app_tx_quantum_bytes`/`deficit_cap`/`max_burst`）、RX 属主命令预算 `rx_owner_command_budget`、Shard-Direct TX 预算与 pending 退避
+- **热路径参数化（12-31）**：AF_XDP `sched_yield_*`/`napi_kick_*`/`idle_wakeup_interval_us` 与 AppShard 探针/空闲档位改为配置项（`Config` 共 276 字段）
+- `[global].af_xdp_fail_reason_path`：AF_XDP 启动失败原因落盘（默认 `/tmp/af_xdp_fail_reason.txt`）
 - `ZLSTACK_SHM_FWD_BUDGET`：SHM 单轮转发预算，默认 512，进程内首次读取后原子缓存
 - DPDK 批量回收：`rte_pktmbuf_free_bulk` + `packet_free_hook`，按 `free_cb` 分组批量释放；`ZLSTACK_DISABLE_BULK_FREE=1` 回退逐包回收
 - `scripts/ops/start_dpdk.sh` 支持 `DPDK_QUEUES` / `APP_WORKERS` 覆盖
-- 默认配置常量集中定义，减少硬编码漂移
 
 ## 架构
 
@@ -49,8 +53,8 @@
 │              App A / App B / ... / App N               │
 │              (e.g. zlwebserver / 自定义应用)            │
 └───────────────┬───────────────────┬────────────────────┘
-      UDS 控制面（register/listen/accept/send/close）
-      SHM 数据面（事件回投 / RX/TX 缓冲）
+      UDS 控制面（register/listen/accept/close/shard_direct_attach）
+      SHM 数据面（App 池 v7：事件/UDP/生命周期；Shard-Direct `ZLSD` v1：TX 提交与唤醒）
 ┌───────────────▼───────────────────▼────────────────────┐
 │                 zlstackd（用户态常驻协议栈）              │
 │  ┌──────────────────────────────────────────────────┐  │
@@ -144,7 +148,7 @@ const listener_id = try zlstack.abi.zig_api.listen(8080);
 
 - [架构](docs/wiki/04-architecture.md) · [应用与 ABI](docs/wiki/08-abi-app-integration.md)
 - [配置体系](docs/wiki/10-configuration.md) · [参数说明](docs/wiki/21-config-parameters-guide.md)
-- [开发指南](docs/wiki/20-development-guide.md) · [双机压测规范](docs/dual-host-benchmark.md)
+- [开发指南](docs/wiki/20-development-guide.md) · 双机压测规范（`docs/dual-host-benchmark.md` 当前工作树缺失；替代摘要见 [zh 12 性能](docs/wiki/12-performance.md)）
 
 ## 仓库结构
 

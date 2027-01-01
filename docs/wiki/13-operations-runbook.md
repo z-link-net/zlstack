@@ -25,7 +25,7 @@
 | TAP（开发） | `ZLSTACK_BACKEND=tap ZLSTACK_ENABLE_AF_XDP=0 ./zig-out/bin/zlstackd` |
 | 驱动自检 | `./zig-out/bin/zlstackd --validate-driver-mode` |
 
-## 3. 一键诊断与采集
+## 3. 诊断与采集
 
 | 脚本 | 用途 |
 |------|------|

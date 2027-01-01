@@ -3,7 +3,7 @@
 > 本页对 `zlstack.toml` 中**可调整的参数逐项说明**：默认值、合法取值、作用与调优建议。
 > 三个互补文档的分工：[10 配置体系](10-configuration.md)（加载顺序与机制）、
 > [docs/CONFIG_REFERENCE.md](../CONFIG_REFERENCE.md)（内部字段自动生成表，`ZLSTACK_<字段大写>` 环境变量口径）、
-> 本页（**面向 TOML 键**的逐项详解）。默认值均对照 [src/config_types.zig](../../src/config_types.zig) 源码实测（CURRENT，2026-12-11）。
+> 本页（**面向 TOML 键**的逐项详解）。默认值均对照 [src/config_types.zig](../../src/config_types.zig) 源码实测（CURRENT，2026-12-31；`CONFIG_REFERENCE.md` 共 276 字段）。
 
 ## 0. 阅读约定
 
@@ -89,8 +89,8 @@
 | `worker_idle_spin_count` | `16` | App worker 休眠前自旋空转轮数：`0` 无工作立即休眠，`16~32` 平滑防抖，`>1000` 偏向忙轮询 |
 | `worker_idle_sleep_min_us` | `100` | 一级空闲（短间隙/轻突发）微休眠 µs，`0` = 纯忙轮询 |
 | `worker_idle_sleep_med_us` | `1000` | 二级空闲（请求稀疏）休眠 µs |
-| `worker_idle_sleep_max_ms` | `10` | 三级空闲（完全无流量）深度休眠 ms，彻底降低空闲 CPU |
-| `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景显著省 CPU |
+| `worker_idle_sleep_max_ms` | `10` | 三级空闲（无流量时）深度休眠 ms，降低空闲 CPU 占用 |
+| `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景降低 CPU 占用 |
 | `io_idle_poll_timeout_us` | `250` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）；`poll(xsk_fd)` 不按包唤醒，µs 档压低首包延迟；`0` 禁用回退毫秒档 |
 | `io_idle_deep_poll_timeout_us` | `0` | AF_XDP 深空闲 ppoll µs 超时；`0` 沿用 5ms 深档（默认禁用，避免空闲高频唤醒耗 CPU） |
 
@@ -198,8 +198,8 @@ TOML 键和上述环境变量名称保持不变。
 
 | TOML 键 | 默认 | 说明 |
 |---------|------|------|
-| `debug` | `false` | 高频追踪与诊断日志；开启会显著抢占 CPU，压测时保持关闭 |
-| `pcap` | `false` | PCAP 报文捕获（后端相关），性能开销极大，仅排障临时开启 |
+| `debug` | `false` | 高频追踪与诊断日志；开启会增加 CPU 开销，压测时保持关闭 |
+| `pcap` | `false` | PCAP 报文捕获（后端相关），有较高性能开销，仅排障临时开启 |
 | `prometheus_enabled` | `true` | 原生 Prometheus HTTP `/metrics` 导出器 |
 | `prometheus_bind` | `127.0.0.1` | 默认仅回环；对外抓取需显式 `"0.0.0.0"`（**端点无鉴权，慎用**） |
 | `prometheus_port` | `9100` | 端口占用即启动失败，不漂移 |
@@ -242,12 +242,13 @@ TOML 键和上述环境变量名称保持不变。
 | `tcp_tw_reuse` | `true` | TIME_WAIT 端口快速复用 |
 | `tcp_init_rto_ms` | `200` | 初始 RTO；数据中心建议 50ms 消除建连排队 P99 抖动 |
 | `tcp_persist_interval_ms` | `1000` | 零窗持续探测间隔 |
-| `tcp_congestion_control` | `bbr` | 拥塞控制算法：`bbr` / `bbr2` / `cubic` / `newreno` / `noop`（默认 `bbr` 微秒级 pacing 消除微突发；支持 RFC 8312 CUBIC 三次曲线） |
+| `tcp_congestion_control` | `bbr` | 拥塞控制算法：`bbr` / `bbr2` / `cubic` / `newreno` / `noop`（默认 `bbr`，微秒级 pacing 用于平滑微突发；支持 RFC 8312 CUBIC 三次曲线） |
 | `tcp_init_cwnd_segments` | `10` | 初始拥塞窗口（MSS 倍数） |
 | `tcp_rcv_wscale` | `7` | 接收窗口缩放因子 |
 | `tcp_enable_sack` | `true` | SACK 精确重传（弱网友好） |
 | `tcp_enable_nagle` | `false` | Nagle；关闭等价 TCP_NODELAY，低延迟场景保持关 |
 | `tcp_enable_delayed_ack` | `true` | 自适应延迟/捎带 ACK，可消除约 50% 纯 ACK 报文 |
+| `tcp_defer_pure_ack` | `false` | 强化捎带确认：跳过“TX 环空即立即纯 ACK”启发式（跨进程部署专用，映射 zlink `tcp.defer_pure_ack`；env `ZLSTACK_TCP_DEFER_PURE_ACK`） |
 | `tcp_max_retrans` | `5` | 最大重传次数（u8）；极端并发可提高（发行版 8） |
 | `tcp_default_ctrl_window` | `65535` | 控制报文（SYN/RST 等）通告窗口 |
 | `tcp_max_rx_window_bytes` | `1048576` | TCP 接收窗口上限（1MB），与 `max_rx_frames_per_conn` 解耦、按队列占用率动态缩放 |
@@ -269,6 +270,26 @@ TOML 键和上述环境变量名称保持不变。
 | `single_threaded` | `true` | 引擎单线程模式（移除 SpscRing 原子操作提速）；**workers > 1 时加载逻辑强制置 `false`**，无需手工改 |
 | `so_reuseport` | `true` | 见 §1，本节是其主推 TOML 位置 |
 | `shared_net_cache` / `shared_flow_cache` / `shared_session_table` | `true` | 跨组件共享缓存开关（Phase 1/2/3），无对应 TOML 节键，仅通用环境变量 `ZLSTACK_SHARED_*` 可调（见 §12） |
+
+### 10.4 Shard-Direct、公平调度与 RX/TX 预算（2026-12 新增）
+
+| TOML/字段键 | 默认 | 说明 |
+|-------------|------|------|
+| ~~`shard_direct_enabled`~~ / ~~`lent_async_tx`~~ | 已删除 | 2026-12-31 起 Shard-Direct 为唯一数据面；`ZLSTACK_SHARD_DIRECT` / `ZLSTACK_LENT_TX_ASYNC` 不再识别（严格模式按未知键拒绝） |
+| `shard_direct_pending_retry_us` | `50` | Shard-Direct pending 重试退避（微秒，0 按 1us 处理） |
+| `app_tx_quantum_bytes` / `app_tx_deficit_cap_bytes` / `app_tx_max_burst_bytes` | `4096` / `16384` / `8192` | per-App 字节 DRR 量子、deficit 上限、单轮突发上限 |
+| `app_tx_default_weight` | `1` | Typed TX 默认相对权重（注册后可由 owner API 调整单 App 权重） |
+| `app_tx_{control,reclaim,lent}_reserved_{packets,bytes}` | `8` / `16384` | QueueOwner 单轮控制/reclaim/lent 保留额度；数据型 TX 不得消耗 |
+| `tx_submit_budget` / `tx_submit_budget_bytes` / `tx_submit_budget_time_us` | `256` / `262144` / `200` | Shard-Direct copy TX 单轮数量/字节/时间预算（0 表示不额外限制） |
+| `rx_owner_command_budget` | `64` | RX 源属主命令单轮数量预算；耗尽保留 pending 下一轮继续 |
+| `rx_pull_short_idle_us` / `rx_pull_deep_idle_ms` | `250` / `1` | pull-only RX 空闲退避；deep 由 5ms 降为 1ms 降低低载首包尾延迟 |
+| `app_shard_engine_probe_interval_rounds` | `8` | AppShard 空轮中完整 engine 探针间隔 |
+| `worker_idle_medium_rounds` / `worker_idle_deep_rounds` | `16` / `64` | app worker 进入中度/深度空闲退避前增加的空轮数 |
+| `af_xdp_sched_yield_enabled` / `af_xdp_sched_yield_quiet_streak` / `af_xdp_sched_yield_quiet_interval` / `af_xdp_sched_yield_active_interval` | `true` / `64` / `256` / `1024` | AF_XDP poll 循环让出 CPU 的档位与间隔（0 禁用对应档位） |
+| `af_xdp_napi_kick_interval_rounds` / `af_xdp_napi_kick_min_interval_us` / `af_xdp_idle_wakeup_interval_us` | `32` / `1000` / `100000` | NAPI kick 候选轮间隔、最小 sendto 间隔、阻塞态安全网唤醒间隔 |
+
+> 完整字段与默认值以机器生成的 [docs/CONFIG_REFERENCE.md](../CONFIG_REFERENCE.md) 为准；
+> 以上为按源码核对的常用项速查。
 
 ## 11. `[queues]` / `[apps]` 表数组与 `[topology]`
 

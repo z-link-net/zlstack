@@ -1,6 +1,7 @@
 # 12 性能与压测
 
-> 性能数据以 [docs/dual-host-benchmark.md](../dual-host-benchmark.md)（**CURRENT 权威**）为准。本页摘录关键结论与口径，压测必须跨真实网卡（禁止 `127.0.0.1`）。
+> ⚠️ 2026-12-31 核查：历史权威文档 `docs/dual-host-benchmark.md` 在当前工作树缺失（仅 git 历史可检索）。
+> 本页保留历史实测摘要与口径（引用时标注日期），新结论需重新跑同口径基准。压测必须跨真实网卡（禁止 `127.0.0.1`）。
 
 ## 1. 权威口径
 
@@ -37,8 +38,8 @@
 
 ## 4. 两条关键调优经验（实测归因）
 
-1. **分 Shard 无锁 Accept 队列**（commit `ace6158`）：把 accept 队列按 `shard_id` 物理隔离，消除多 App 共享全局 accept 锁导致的 cache bounce，是 4-App 线性扩展的根因
-2. **TX Kick 自适应阈值**：简单增大 `tx_kick_threshold` 会让 `SYN-ACK` 等握手小包积聚、建连超时（实测建连数从 20k 跌至 5.8k）。最优做法在 [src/backend/af_xdp/tx_path.zig](../../src/backend/af_xdp/tx_path.zig)：`count <= 2` 立即 kick，大数据流聚合至 16/32 再 kick
+1. **分 Shard 无锁 Accept 队列**（commit `ace6158`）：把 accept 队列按 `shard_id` 物理隔离，消除多 App 共享全局 accept 锁导致的 cache bounce，是 4-App 线性扩展的主要归因之一
+2. **TX Kick 自适应阈值**：简单增大 `tx_kick_threshold` 会让 `SYN-ACK` 等握手小包积聚、建连超时（实测建连数从 20k 跌至 5.8k）。实测采用的做法在 [src/backend/af_xdp/tx_path.zig](../../src/backend/af_xdp/tx_path.zig)：`count <= 2` 立即 kick，大数据流聚合至 16/32 再 kick
 
 ## 5. 连接容量与吞吐解耦
 
@@ -69,7 +70,7 @@
 
 ## 编写依据
 
-- 性能数字逐行对照 [docs/dual-host-benchmark.md](../dual-host-benchmark.md) §19 两张表（655-672 行）与归因段落（674-690 行）
+- 性能数字逐行对照 docs/dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；摘要见 [12 性能](12-performance.md)） §19 两张表（655-672 行）与归因段落（674-690 行）
 - 脚本清单对照 `ls scripts/*benchmark* scripts/run_* scripts/soak*`（2026-10-30 实测）
 - 口径/门禁对照 dual-host-benchmark §1-§3、§场景 C（79、94 行）
 

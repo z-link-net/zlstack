@@ -47,20 +47,20 @@
 
 ## 4. 模块目录地图
 
-`src/` 下 16 个子目录 + 8 个根文件，共 358 个 `.zig` 文件、101,343 行（2026-12-11 实测）：
+`src/` 下 16 个子目录 + 9 个根文件，共 369 个 `.zig` 文件、109,105 行（2026-12-31 实测）：
 
 | 目录 | 文件数 | 行数 | 职责 |
 |------|-------:|-----:|------|
-| `runtime/` | 123 | 35,227 | 初始化、worker、AppShard/AppRuntime、IO lane、datapath |
-| `tests/` | 47 | 15,613 | 单测 / smoke / integration 与夹具 |
-| `backend/` | 53 | 11,376 | tap / af_xdp / dpdk + trait + engine + selector |
-| `ipc/` | 36 | 12,210 | UDS 多 App 注册、accept/bind/connect/close、SHM 投递 |
-| `observability/` | 21 | 9,969 | stats / sampler / trace / mgmt API |
-| `io/` | 13 | 4,906 | per-source SPSC lane、envelope / mailbox / lease |
-| `abi/` | 18 | 3,643 | Zig API、C ABI、v1 API、perf API、zlcore hooks |
-| `common/` | 13 | 1,469 | log / ring / shm_ring / os_compat / toml / types |
-| `config/` | 5 | 284 | TOML 校验与分领域配置结构（backend/worker/ipc/obs） |
-| `core/` | 7 | 1,921 | buffer / completion / conn / listener / scheduler / session |
+| `runtime/` | 127 | 39,249 | 初始化、worker、AppShard/AppRuntime、IO lane、datapath |
+| `tests/` | 48 | 16,190 | 单测 / smoke / integration 与夹具 |
+| `backend/` | 49 | 11,161 | tap / af_xdp / dpdk + trait + engine + selector |
+| `ipc/` | 35 | 11,077 | UDS 多 App 注册、accept/bind/connect/close、SHM 投递 |
+| `observability/` | 22 | 10,395 | stats / sampler / trace / mgmt API |
+| `io/` | 18 | 8,101 | per-source SPSC lane、envelope / mailbox / lease |
+| `abi/` | 19 | 3,730 | Zig API、C ABI、v1 API、perf API、zlcore hooks |
+| `common/` | 15 | 1,664 | log / ring / shm_ring / os_compat / toml / types |
+| `config/` | 6 | 594 | TOML 校验与分领域配置结构（backend/worker/ipc/obs） |
+| `core/` | 7 | 1,990 | buffer / completion / conn / listener / scheduler / session |
 | `shared/` | 6 | 932 | session table / flow cache / tx batcher / cache line |
 | `dispatch/` | 2 | 311 | descriptor dispatch / flow scheduler |
 | `controlplane/` | 2 | 409 | 控制面 `std.Io` 迁移原型（数据面禁 Future） |
@@ -68,7 +68,7 @@
 | `utils/` | 1 | 157 | SPMC distributor |
 | `adapter/` | 1 | 50 | zlink 类型门面（下游 exe 访问入口） |
 
-根文件（8 个，2,813 行）：[main.zig](../../src/main.zig)（zlstackd 入口，233 行）、[lib.zig](../../src/lib.zig)（根模块/re-export，145 行）、[config.zig](../../src/config.zig)（解析/加载 + re-export，1,300 行）、[config_types.zig](../../src/config_types.zig)（`Config` 本体，552 行）、[udp_joint_perf_main.zig](../../src/udp_joint_perf_main.zig)、[udp_integration_only_main.zig](../../src/udp_integration_only_main.zig)、[dpdk_connectivity_check.zig](../../src/dpdk_connectivity_check.zig)、[build_options_witness.zig](../../src/build_options_witness.zig)。
+根文件（9 个，3,042 行）：[main.zig](../../src/main.zig)（zlstackd 入口，233 行）、[lib.zig](../../src/lib.zig)（根模块/re-export，145 行）、[config.zig](../../src/config.zig)（解析/加载 + re-export，1,300 行）、[config_types.zig](../../src/config_types.zig)（`Config` 本体，552 行）、[udp_joint_perf_main.zig](../../src/udp_joint_perf_main.zig)、[udp_integration_only_main.zig](../../src/udp_integration_only_main.zig)、[dpdk_connectivity_check.zig](../../src/dpdk_connectivity_check.zig)、[build_options_witness.zig](../../src/build_options_witness.zig)。
 
 ## 5. 进程模型
 
@@ -102,7 +102,7 @@ zlstackd 主进程（src/main.zig）
 ## 编写依据
 
 - 能力矩阵对照 [README.md](../../README.md) §项目状态、[04 architecture](04-architecture.md)、各 `src/` 源文件存在性
-- 目录行数/文件数经 `find`+`wc` 实测（2026-12-11）
+- 目录行数/文件数经 `find`+`wc` 实测（2026-12-31）
 - 进程模型对照 [src/main.zig](../../src/main.zig) 主流程与 [src/lib.zig](../../src/lib.zig) 头注释
 
 ---

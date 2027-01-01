@@ -1,7 +1,7 @@
 # ZLStack 运维与压测脚本索引指南 (scripts/)
 
 > **文档状态：CURRENT (2026-10-15)**
-> 本文档全面梳理 `scripts/` 目录下的自动化压测、诊断、部署及 CI 脚本，提供分类索引、典型使用场景与命令速查。
+> 本文档梳理 `scripts/` 目录下的自动化压测、诊断、部署及 CI 脚本，提供分类索引、典型使用场景与命令速查。
 > 权威运行命令见仓库根 `AGENTS.md`；性能数据只引用 `docs/dual-host-benchmark.md` 口径。
 > 脚本归类以本文各 `##` 章节标题为唯一事实来源：`./scripts/zlstack.sh list` 按分类分组输出，`list --flat` 输出平铺清单。
 
@@ -69,7 +69,7 @@
 ### 1. 阶梯与容量基准
 | 脚本 | 说明 | 典型用法 |
 |---|---|---|
-| **`bench/http/run_stepped_bench.sh`** | **【推荐】全自动化 5k~50k 极限阶梯扫描器**：自动按 5k, 10k, 20k, 30k, 50k 档位施压并输出汇总报表 | `./scripts/bench/http/run_stepped_bench.sh [端口] [时长] [梯度列表]`<br>`./scripts/bench/http/run_stepped_bench.sh 8080 15 "5000,10000,20000,30000,50000"` |
+| **`bench/http/run_stepped_bench.sh`** | 5k~50k 阶梯扫描脚本：自动按 5k, 10k, 20k, 30k, 50k 档位施压并输出汇总报表 | `./scripts/bench/http/run_stepped_bench.sh [端口] [时长] [梯度列表]`<br>`./scripts/bench/http/run_stepped_bench.sh 8080 15 "5000,10000,20000,30000,50000"` |
 | `bench/http/benchmark_conn_capacity.sh` | 权威连接容量与生命周期分级压测（场景 A 空闲 / B 心跳 / C 极限饱和），含退出后资源守恒判定 | `./scripts/bench/http/benchmark_conn_capacity.sh --scenario c --gradients 5000,10000,20000` |
 | `bench/http/benchmark_baseline.sh` | 固定档位标准基准采集脚本（生成 CSV 报表） | `./scripts/bench/http/benchmark_baseline.sh` |
 | `bench/http/benchmark_multi_app.sh` | 多 App 实例并行负载对比压测（横向扩展评估） | `./scripts/bench/http/benchmark_multi_app.sh` |
@@ -141,7 +141,7 @@
 
 | 脚本 | 说明 | 典型用法 |
 |---|---|---|
-| **`diag/zlstack_doctor.sh`** | **【核心运维工具】环境与硬件诊断医生**：自动检测 CPU/NUMA 亲和、大页配置、网卡驱动兼容性、XSK 零拷贝与 Offload 配置，输出修复指令 | `./scripts/diag/zlstack_doctor.sh`（全面体检）<br>`./scripts/diag/zlstack_doctor.sh --fix`（一键修复建议配置） |
+| **`diag/zlstack_doctor.sh`** | 环境与硬件诊断工具：自动检测 CPU/NUMA 亲和、大页配置、网卡驱动兼容性、XSK 零拷贝与 Offload 配置，输出修复指令 | `./scripts/diag/zlstack_doctor.sh`（环境体检）<br>`./scripts/diag/zlstack_doctor.sh --fix`（输出修复建议） |
 | `diag/collect_diagnostic.sh` | 一键采集全量网络、协议栈日志、BPF 与系统诊断包 | `./scripts/diag/collect_diagnostic.sh` |
 | `diag/host_numa_diagnose.sh` | KVM 宿主机与虚拟机跨 NUMA 拓扑开销诊断 | `./scripts/diag/host_numa_diagnose.sh` |
 | `diag/collect_tx_bottleneck.sh` | 只读采集 TX 队列与 Completion Ring 瓶颈快照 | `./scripts/diag/collect_tx_bottleneck.sh` |
@@ -168,7 +168,7 @@
 | `ops/owned_process.py` | 使用 PID、启动时间和 pidfd 校验受监管进程；尚未接入启停脚本 | Python 模块 |
 | `ops/test_owned_process.py` | 使用独立子进程验证错误身份拒绝发送信号 | `python3 scripts/ops/test_owned_process.py` |
 | `ops/test_start_guard.sh` | 使用模拟命令验证启动前检查、DPDK start 不会隐式终止进程，以及停止失败后拒绝资源清理 | `bash scripts/ops/test_start_guard.sh` |
-| `ops/restart_clean.sh` | 彻底清理残存进程、SHM 文件与 UDS 套接字后重启 | `./scripts/ops/restart_clean.sh` |
+| `ops/restart_clean.sh` | 清理残存进程、SHM 文件与 UDS 套接字后重启 | `./scripts/ops/restart_clean.sh` |
 | `ops/failover.sh` | 模拟故障转移与网络重路由自愈 | `./scripts/ops/failover.sh` |
 | `ops/install_systemd.sh` | 安装二进制/配置/BPF 资产到 `/usr/local` 与 `/etc/zlstack`，创建非 root 用户 `zlstack`，启用 systemd unit；支持 `--dry-run` | `sudo ./scripts/ops/install_systemd.sh --start` |
 | `zlstack.service` | `zlstackd` systemd 单元：以 `zlstack` 用户运行，路径参数化，sysctl 移到 `/etc/sysctl.d/90-zlstack.conf` | 由 `install_systemd.sh` 安装 |

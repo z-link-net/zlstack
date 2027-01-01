@@ -50,7 +50,7 @@
 | 路径 | `../zlstack-abi` |
 | 依赖方式 | `build.zig.zon` 本地路径依赖 |
 | 编译关系 | zlstack 导入 `zlstack_abi` 模块 |
-| 职责 | IPC 消息类型（15 种 `IpcMsgType`）、SHM Ring 布局、错误码枚举、TLS 卸载契约 |
+| 职责 | IPC 消息类型（18 种 `IpcMsgType`，1..18，19 空缺）、SHM Ring 布局、错误码枚举、TLS 卸载契约 |
 | 成熟度 | **STABLE / FROZEN** — 契约冻结，变更需全生态协调 |
 | 关键文件 | `ipc.zig`（IPC 消息）、`error.zig`（错误码）、`event.zig`（事件类型）、`tls_offload.zig`（TLS 契约） |
 
@@ -61,7 +61,7 @@
 | 路径 | `../zlcore` |
 | 依赖方式 | zlcore 链接 `libzlstack`（C ABI），不导入 Zig module |
 | 编译关系 | `build_options.enable_zlstack` 时，`impl.socket` 路由至 zlstack backend |
-| 职责 | 编译期泛型单态化（Monomorphism）消除抽象税，无缝衔接 POSIX 内核栈与 zlstack 零拷贝栈 |
+| 职责 | 编译期泛型单态化（Monomorphism）消除抽象税，衔接 POSIX 内核栈与 zlstack 零拷贝栈 |
 | 双后端 | `impl/posix/socket.zig`（POSIX epoll）↔ `backends/zlstack/socket.zig`（UDS + SHM） |
 | 加密模块 | `impl/tls/`（SM3/SM4-GCM/TLS 1.3 record/handshake），详见 [18 安全与 TLS 加密](18-security-tls-crypto.md) |
 | QUIC 集成 | `impl/quic/`（crypto_provider / transport_provider / tls_handshake_provider） |

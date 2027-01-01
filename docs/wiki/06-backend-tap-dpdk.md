@@ -107,7 +107,7 @@ ZLSTACK_REQUIRE_DPDK=1 ./scripts/gate/ci_gate.sh      # CI 无 libdpdk 即失败
 ## 编写依据
 
 - TAP 函数清单对照 [src/backend/tap.zig](../../src/backend/tap.zig)（`pub fn` 与 `ops`；`ops` 起于第 401 行，全文 411 行）
-- DPDK 子系统对照 `ls src/backend/dpdk/`（14 文件，2026-12-11）与 [init.zig](../../src/backend/dpdk/init.zig)（vdev 分支 39 行起）、[main.zig](../../src/backend/dpdk/main.zig)（`DpdkBackendContext`）
+- DPDK 子系统对照 `ls src/backend/dpdk/`（13 文件，2026-12-31）与 [init.zig](../../src/backend/dpdk/init.zig)（vdev 分支 39 行起）、[main.zig](../../src/backend/dpdk/main.zig)（`DpdkBackendContext`）
 - 批量回收对照 [packet_bridge.zig](../../src/backend/dpdk/packet_bridge.zig)（`dpdkFreeMbufBulk` / `registerBulkFree`）与 [packet_free_hook.zig](../../src/runtime/app/packet_free_hook.zig)
 - 启动参数对照 [scripts/ops/start_dpdk.sh](../../scripts/ops/start_dpdk.sh)（`DPDK_QUEUES` / `APP_WORKERS`）
 - 后端状态与门禁对照 [README.md](../../README.md) §项目状态、[scripts/](../../scripts/) 下 `check_dpdk_compile.sh`/`start_dpdk.sh`/`regression_test_dpdk.sh`/`ci_gate.sh`

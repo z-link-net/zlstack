@@ -1,6 +1,6 @@
 # 18 安全与 TLS 加密
 
-> zlstack 生态的加密/TLS 能力分布在 zlcore 和 zlstack-abi 两个层，本页梳理完整安全面（2026-10-30 核查）。
+> zlstack 生态的加密/TLS 能力分布在 zlcore 和 zlstack-abi 两个层，本页梳理加密/TLS 能力面（2026-10-30 核查）。
 
 ## 1. 架构总览
 

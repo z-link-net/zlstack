@@ -1,7 +1,7 @@
 # 05 后端：AF_XDP（已验证数据面）
 
 > AF_XDP 是 zlstack 已在双机基准中验证的数据面，实现于 [src/backend/af_xdp/](../../src/backend/af_xdp/)（31 个 `.zig` 文件），入口 [main.zig](../../src/backend/af_xdp/main.zig)，实现 `trait.BackendOps`。
-> 双机基准记录见 [dual-host-benchmark.md](../dual-host-benchmark.md)。
+> 双机基准记录见 dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；摘要见 [12 性能](12-performance.md)）。
 
 ## 1. 为什么用 AF_XDP
 
@@ -97,7 +97,7 @@ AF_XDP（Address Family XDP）让用户态程序绕过内核协议栈，直接�
 
 ## 编写依据
 
-- 子系统清单对照 `ls src/backend/af_xdp/`（31 文件，2026-12-11 实测）与 [main.zig](../../src/backend/af_xdp/main.zig) import 段
+- 子系统清单对照 `ls src/backend/af_xdp/`（30 文件，2026-12-31 实测）与 [main.zig](../../src/backend/af_xdp/main.zig) import 段
 - 配置默认值对照 [src/config_types.zig](../../src/config_types.zig)（`zero_copy`/`typed_rx_zero_copy`/`af_xdp_software_rss` 等）与 [backend_config.zig](../../src/config/backend_config.zig)
 - 失败原因路径与写入逻辑对照 [real_mode_helpers.zig](../../src/backend/af_xdp/real_mode_helpers.zig)（`failReasonPath` / `writeReason`）
 - Ring 参数对照 [build.zig](../../build.zig) `b.option`；描述符 FLAG/UMEM_HEADROOM 对照 [zlstack-abi ipc.zig](../../../zlstack-abi/src/ipc.zig)
