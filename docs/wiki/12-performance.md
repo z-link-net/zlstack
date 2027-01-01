@@ -1,6 +1,7 @@
 # 12 性能与压测
 
-> 性能数据以 [docs/dual-host-benchmark.md](../dual-host-benchmark.md)（**CURRENT 权威**）为准。本页摘录关键结论与口径，压测必须跨真实网卡（禁止 `127.0.0.1`）。
+> ⚠️ 2026-12-31 核查：历史权威文档 `docs/dual-host-benchmark.md` 在当前工作树缺失（仅 git 历史可检索）。
+> 本页保留历史实测摘要与口径（引用时标注日期），新结论需重新跑同口径基准。压测必须跨真实网卡（禁止 `127.0.0.1`）。
 
 ## 1. 权威口径
 
@@ -69,7 +70,7 @@
 
 ## 编写依据
 
-- 性能数字逐行对照 [docs/dual-host-benchmark.md](../dual-host-benchmark.md) §19 两张表（655-672 行）与归因段落（674-690 行）
+- 性能数字逐行对照 docs/dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；摘要见 [12 性能](12-performance.md)） §19 两张表（655-672 行）与归因段落（674-690 行）
 - 脚本清单对照 `ls scripts/*benchmark* scripts/run_* scripts/soak*`（2026-10-30 实测）
 - 口径/门禁对照 dual-host-benchmark §1-§3、§场景 C（79、94 行）
 

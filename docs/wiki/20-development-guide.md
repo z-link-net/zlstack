@@ -1,6 +1,6 @@
 # 20 开发指南与贡献规范
 
-> 本页是 zlstack 开发者的必读约束清单与编码规范。依据 [AGENTS.md](../../AGENTS.md)、[20 development guide](20-development-guide.md) 与源码约定整理（2026-10-30）。
+> 本页是 zlstack 开发者的必读约束清单与编码规范。依据 AGENTS.md（`zlstack/AGENTS.md` 当前工作树缺失）、[20 development guide](20-development-guide.md) 与源码约定整理（2026-10-30）。
 
 ## 1. 不可破坏的约束
 
@@ -148,11 +148,11 @@ zig build test-abi-exports
 
 ## 编写依据
 
-- 约束清单对照 [AGENTS.md](../../AGENTS.md) §不可破坏的约束
-- 验证命令对照 [AGENTS.md](../../AGENTS.md) §验证命令
+- 约束清单对照 AGENTS.md（`zlstack/AGENTS.md` 当前工作树缺失） §不可破坏的约束
+- 验证命令对照 AGENTS.md（`zlstack/AGENTS.md` 当前工作树缺失） §验证命令
 - 代码规范参照跨仓风格门禁；冻结规范原文需恢复。
 - Zig 0.16 注意事项对照项目记忆中的开发经验
-- 提交清单对照 [AGENTS.md](../../AGENTS.md) 与 [20 development guide](20-development-guide.md)
+- 提交清单对照 AGENTS.md（`zlstack/AGENTS.md` 当前工作树缺失） 与 [20 development guide](20-development-guide.md)
 
 ---
 

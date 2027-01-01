@@ -1,7 +1,7 @@
 # 11 可观测性
 
 > zlstack 的可观测性分三面：**统计/计数器**（内存聚合）、**trace 事件**（可选环形缓冲 + SHM reader 线程）、**管理面 JSON / Prometheus**（UDS / TCP 对外）。
-> 实现于 [src/observability/](../../src/observability/)（21 文件、9,969 行，2026-12-11 实测）。
+> 实现于 [src/observability/](../../src/observability/)（22 文件、10,395 行，2026-12-31 实测）。
 
 ## 1. 模块全景
 
@@ -127,7 +127,7 @@ max_record_bytes=1024
 
 ## 编写依据
 
-- 文件/职责对照 `ls src/observability/`（21 文件，2026-12-11 实测）与各文件 `pub fn`/`pub const`
+- 文件/职责对照 `ls src/observability/`（22 文件，2026-12-31 实测）与各文件 `pub fn`/`pub const`
 - 视图字段对照 [mgmt_writer.zig](../../src/observability/mgmt_writer.zig) 格式串（534-810 行）与 [mgmt_server.zig](../../src/observability/mgmt_server.zig) 分发分支（497-736 行 routeShow/routeLog/routeMirror；165-200 行 HTTP 分支）
 - 无 runtime 可用子命令对照 `isRuntimeFreeSubcommand`（[mgmt_server.zig](../../src/observability/mgmt_server.zig) 204-216 行）
 - trace 事件枚举逐项对照 [trace.zig](../../src/observability/trace.zig) `EventType`（8-34 行，24 项）、`RING_SIZE=16384`（第 48 行）

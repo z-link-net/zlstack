@@ -43,24 +43,24 @@
 
 | 目录 | 文件 | 行数 |
 |------|-----:|-----:|
-| `src/runtime/` | 123 | 35,227 |
-| `src/tests/` | 47 | 15,613 |
-| `src/backend/` | 53 | 11,376 |
-| `src/ipc/` | 36 | 12,210 |
-| `src/observability/` | 21 | 9,969 |
-| `src/io/` | 13 | 4,906 |
-| `src/abi/` | 18 | 3,643 |
-| `src/core/` | 7 | 1,921 |
-| `src/config/` | 5 | 284 |
-| `src/common/` | 13 | 1,469 |
+| `src/runtime/` | 127 | 39,249 |
+| `src/tests/` | 48 | 16,190 |
+| `src/backend/` | 49 | 11,161 |
+| `src/ipc/` | 35 | 11,077 |
+| `src/observability/` | 22 | 10,395 |
+| `src/io/` | 18 | 8,101 |
+| `src/abi/` | 19 | 3,730 |
+| `src/core/` | 7 | 1,990 |
+| `src/config/` | 6 | 594 |
+| `src/common/` | 15 | 1,664 |
 | `src/shared/` | 6 | 932 |
 | `src/dispatch/` | 2 | 311 |
 | `src/controlplane/` | 2 | 409 |
 | `src/memory/` | 2 | 53 |
 | `src/utils/` | 1 | 157 |
 | `src/adapter/` | 1 | 50 |
-| 根文件（8 个） | 8 | 2,813 |
-| **合计** | **358** | **101,343** |
+| 根文件（9 个） | 9 | 3,042 |
+| **合计** | **369** | **109,105** |
 
 ## 3. 术语表
 
@@ -92,7 +92,7 @@
 | **mgmt 面** | 管理面 UDS（`/var/run/zlstack-mgmt.sock`）JSON 视图 + Prometheus |
 | **Idle Mode** | daemon 空闲常驻，runtime 在 App 首次注册端口时按需初始化 |
 | **shard** | 运行时分片（worker/shard），`MAX_SHARDS = 16` |
-| **IPC** | 控制面（UDS）消息协议，`IpcMsgType` 15 种 |
+| **IPC** | 控制面（UDS）消息协议，`IpcMsgType` 18 种（1..18，19 空缺） |
 | **SHM 数据面** | 共享内存环承载批量数据/描述符（`AppControlShm`） |
 | **UMEM lend** | daemon 把 UMEM memfd 借给 App（`share_umem`）直接零拷贝 TX |
 

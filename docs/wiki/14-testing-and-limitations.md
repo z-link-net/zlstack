@@ -4,7 +4,7 @@
 
 ## 1. 测试规模
 
-`src/tests/` 共 47 个文件、15,613 行（2026-12-11 实测）；`src/` 顶层共 899 个 `test` 声明（894 命名 + 5 匿名）：
+`src/tests/` 共 48 个文件、16,190 行（2026-12-31 实测）；`src/` 顶层共 946 个命名 `test` 声明 + 5 个匿名块（共 951 个）：
 
 - 33 个单元/集成用例 `*_test.zig`
 - 聚合入口：`all.zig`、`unit.zig`、`smoke.zig`、`smoke_af_xdp.zig`、`integration.zig`、`udp_integration_only.zig`
@@ -55,6 +55,8 @@ zig build test-abi-exports          # C ABI 符号提供者
 | 管理面安全 | Prometheus 默认仅回环；`0.0.0.0` 无鉴权 | 仅可信网络可对外暴露 |
 | 配置错误 | TOML 未知键默认只告警（静默回落） | 需 `ZLSTACK_CONFIG_STRICT=1` + `FAIL_FAST` 才 fail-closed |
 | 50k 并发 | 尾延迟仍高（P99 ~3.1s），少量错误（92） | 极端并发下吞吐让位于守恒（0 泄漏） |
+| Shard-Direct 唯一数据面 | 2026-12-31 起强制 `requested_abi_version >= 5` 并回置 `NEG_CAP_SHARD_DIRECT`；旧配置 `shard_direct_enabled` / `lent_async_tx` 已删除 | 旧 app/旧 daemon 不能混配；需同批升级并 attach region（契约见 ABI 03 §10/04 §1.5） |
+| 预实现模块 | `src/io/shard_direct_route.zig`（路由快照/epoch）与 `src/io/shard_direct_primitives.zig`（通用 SPSC/credit）标注未接入生产 | 不要作为已生效能力引用；仅单测覆盖 |
 
 ## 6. 文档漂移点（维护提醒）
 
@@ -64,8 +66,9 @@ zig build test-abi-exports          # C ABI 符号提供者
 - 管理面命令此前示例缺少 `show` 前缀（真实协议为 `show <sub>` / `log set-level` / `mirror ...`），已于 2026-10-30 在 [11](11-observability.md)、[13](13-operations-runbook.md) 修正。
 - `AsyncEventType` 由 6 种更正为 **5 种**（[09](09-ipc-uds-shm.md) §4）；`set_tls_crypto` 标注为 ABI 定义但 daemon 未接线。
 - Wiki 此前称 zlstack 侧构建已开启 QUIC；实际 `build.zig.zon` 仅依赖 zlink / zlstack-abi / toml，已改为「QUIC 由 zlcore/zlquic 侧承接」。
-- README 的性能概览区间与 [dual-host-benchmark.md](../dual-host-benchmark.md) §19 表格口径不同，引用具体数值以 benchmark 表格为准。
+- README 的性能概览区间与 dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；摘要见 [12 性能](12-performance.md)） §19 表格口径不同，引用具体数值以 benchmark 表格为准。
 - 2026-12-11：Wiki 规模/测试数字按当期源码更新（`src/` 358 文件 / 101,343 行 / 899 测试声明 / 22 页）；`Config` 本体已迁至 `src/config_types.zig`，相关引用同步更正。
+- 2026-12-31：`src/` 369 文件 / 109,105 行 / 946 命名 + 5 匿名测试声明（共 951）；`src/tests/` 48 文件 / 16,190 行；`Config` 276 字段；Shard-Direct 成为唯一数据面（删除 `shard_direct_enabled`/`lent_async_tx`、`tx_drain*`/`lent_async_lane`/`rx_handoff`/`runtime_rx_mailbox`），RX 统一 pull-only SPSC。
 
 ## 7. 相关指南
 
@@ -75,7 +78,7 @@ zig build test-abi-exports          # C ABI 符号提供者
 
 ## 编写依据
 
-- 用例清单逐条对照 `ls src/tests/*_test.zig`（33 个）与聚合入口清单（2026-12-11 实测）
+- 用例清单逐条对照 `ls src/tests/*_test.zig`（34 个）与聚合入口清单（2026-12-31 实测）
 - 限制条目对照 [README.md](../../README.md) §项目状态、[04 architecture](04-architecture.md) §4.2、[10 configuration](10-configuration.md) 安全提示
 - 漂移点经源码核查（`ls src/fd` 不存在；`zig_api.connect` 签名；benchmark 表格）
 

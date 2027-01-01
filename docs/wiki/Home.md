@@ -4,7 +4,7 @@
 > 像内核协议栈一样作为用户态常驻服务运行，多应用经 UDS 控制面注册、SHM 数据面收发，
 > 底层由 [zlink](../../../zlink/) 纯协议引擎驱动，经 TAP / AF_XDP / DPDK 三种后端访问网卡。
 >
-> 本 Wiki 基于当期源码（CURRENT，2026-12-11 源码核查）撰写；所有量化数据均来自源码实测，与代码冲突时以代码为准。
+> 本 Wiki 基于当期源码（CURRENT，2026-12-31 源码核查）撰写；所有量化数据均来自源码实测，与代码冲突时以代码为准。
 > 深度专题文档见 [Home](Home.md) 权威索引。
 
 ## 项目定位
@@ -18,23 +18,27 @@
 
 | 维度 | 数据 | 依据 |
 |------|------|------|
-| 源码规模 | `src/` 共 358 个 `.zig` 文件、101,343 行 | 实测统计 2026-12-11 |
-| 最大子系统 | `runtime/` 123 文件 35,227 行 | 同上 |
+| 源码规模 | `src/` 共 369 个 `.zig` 文件、109,105 行 | 实测统计 2026-12-31 |
+| 最大子系统 | `runtime/` 127 文件 39,249 行 | 同上 |
 | 文档规模 | `docs/wiki/` 共 22 页（01-21 + Home） | 同上 |
 | 后端 | 3 种：TAP / AF_XDP / DPDK（`BackendKind` 枚举） | [src/config/backend_config.zig](../../src/config/backend_config.zig) |
 | Zig API | `zig_api.zig` 含 15 个 `pub fn` | [src/abi/zig_api.zig](../../src/abi/zig_api.zig) |
 | C ABI 导出 | `zl_*` 16 个 + `zstack_*` 26 个导出符号 | [c_api.zig](../../src/abi/c_api.zig) / [zstack_exports.zig](../../src/abi/zstack_exports.zig) |
-| IPC 消息类型 | 15 种 `IpcMsgType`（register_app … set_tls_crypto） | [zlstack-abi ipc.zig](../../../zlstack-abi/src/ipc.zig) |
+| IPC 消息类型 | 18 种 `IpcMsgType`（1..18，19 空缺：register_app … get_dns_config / bind_udp_auto / shard_direct_attach） | [zlstack-abi ipc.zig](../../../zlstack-abi/src/ipc.zig) |
 | 构建产物 | `libzlstack`（库）+ `zlstackd` + `dpdk_connectivity_check` + `zlstat-bin` + 7 个可选 bench | [build.zig](../../build.zig) |
 | 运维/压测脚本 | `scripts/` 下 94 个 `.sh`/`.py` | 实测统计 |
-| 测试声明 | `src/` 顶层 899 个 `test`（894 命名 + 5 匿名） | 实测统计 2026-12-11 |
-| 测试文件 | `src/tests/` 下 33 个 `*_test.zig` + unit/smoke/integration 入口 + support 夹具（47 文件 15,613 行） | 同上 |
-| 双机基准记录 | 4-App 横向扩展 72,794 QPS；50k 并发 0 泄漏自愈（记录值，随环境变化） | [dual-host-benchmark.md](../dual-host-benchmark.md) |
+| 测试声明 | `src/` 顶层 946 个命名 `test` + 5 个匿名块（共 951） | 实测统计 2026-12-31 |
+| 测试文件 | `src/tests/` 下 34 个 `*_test.zig` + unit/smoke/integration 入口 + support 夹具（48 文件 16,190 行） | 同上 |
+| 双机基准记录 | 4-App 横向扩展 72,794 QPS；50k 并发 0 泄漏自愈（记录值，随环境变化） | dual-host-benchmark.md（`docs/dual-host-benchmark.md` 当前工作树缺失；摘要见 [12 性能](12-performance.md)） |
 
 ## 2026-12 新增能力
 
 | 能力 | 要点 | 详见 |
 |------|------|------|
+| Shard-Direct 唯一数据面 | 独立 `ZLSD` v1 region（`shard_direct_attach` IPC 18）；per-(worker,shard) `app_tx_submit`/`app_result_release` SPSC lane；注册强制 ABI v5 + `NEG_CAP_SHARD_DIRECT`；删除 `shard_direct_enabled`/`lent_async_tx` 与 `tx_drain*` | [09](09-ipc-uds-shm.md) §5.1、[07](07-runtime-datapath.md) §4 |
+| RX pull-only SPSC | 删除 `rx_spsc` 开关、`rx_handoff`、`runtime_rx_mailbox`；AppShard 主动拉取 typed RX，`rx_pull_short_idle_us=250`/`rx_pull_deep_idle_ms=1` | [07](07-runtime-datapath.md) §4 |
+| 公平调度与预算 | per-App 字节 DRR（`app_tx_quantum_bytes=4096`/`app_tx_deficit_cap_bytes=16384`/`app_tx_max_burst_bytes=8192`）、`rx_owner_command_budget=64`、`shard_direct_pending_retry_us=50` | [10](10-configuration.md) §3 |
+| 热路径参数化 | AF_XDP `sched_yield_*`/`napi_kick_*`/`idle_wakeup_interval_us` 与 worker 空闲/探针档位改为 Config 字段（`CONFIG_REFERENCE.md` 276 字段） | [21](21-config-parameters-guide.md) |
 | AF_XDP 失败原因落盘 | `[global].af_xdp_fail_reason_path`，默认 `/tmp/af_xdp_fail_reason.txt`；配置值（TOML 或 `ZLSTACK_AF_XDP_FAIL_REASON_PATH`）> `ZLSTACK_XDP_FAIL_REASON_FILE` > 默认 | [05 AF_XDP](05-backend-af-xdp.md) §9、[10 配置](10-configuration.md) |
 | SHM 单轮转发预算 | 环境变量 `ZLSTACK_SHM_FWD_BUDGET`，默认 512；进程内首次读取后原子缓存 | [09 IPC 与 SHM](09-ipc-uds-shm.md)、[21 参数详解](21-config-parameters-guide.md) §13 |
 | DPDK 批量回收 | `rte_pktmbuf_free_bulk` + `packet_free_hook`，按 `free_cb` 分组批量释放；`ZLSTACK_DISABLE_BULK_FREE=1` 回退逐包回收 | [06 TAP 与 DPDK](06-backend-tap-dpdk.md) §2.5 |
@@ -53,7 +57,7 @@
 | 了解 TAP 与 DPDK 后端现状 | [06 后端：TAP 与 DPDK](06-backend-tap-dpdk.md) |
 | 理解 worker / AppShard / lane / 拓扑调度 | [07 运行时与数据路径](07-runtime-datapath.md) |
 | 查 Zig API / C ABI / 管理面接口 | [08 ABI 与应用集成](08-abi-app-integration.md) |
-| 查 UDS 控制面 15 种消息与 SHM 数据面 | [09 IPC 控制面与 SHM 数据面](09-ipc-uds-shm.md) |
+| 查 UDS 控制面 18 种消息（1..18，19 空缺）与 SHM 数据面 | [09 IPC 控制面与 SHM 数据面](09-ipc-uds-shm.md) |
 | 查配置项、加载顺序、默认值 | [10 配置体系](10-configuration.md) |
 | 逐项查 TOML 可调参数的默认值/合法值/调优建议 | [21 配置参数逐项详解](21-config-parameters-guide.md) |
 | 了解统计 / trace / 管理面 JSON 视图 | [11 可观测性](11-observability.md) |
@@ -120,7 +124,7 @@ App A / App B / ... App N          （zlwebserver、自定义应用，经 zlstac
 
 ## 编写依据
 
-- 本页全部量化数据经 `find`/`wc`/`grep` 对 `src/`、`build.zig`、`scripts/` 实测统计（CURRENT，2026-12-11）
+- 本页全部量化数据经 `find`/`wc`/`grep` 对 `src/`、`build.zig`、`scripts/` 实测统计（CURRENT，2026-12-31）
 - 架构表述对照 [src/lib.zig](../../src/lib.zig) 头注释、[04 architecture](04-architecture.md)、[README.md](../../README.md)
 - Wiki 共 22 页（01-21 + 本页），覆盖项目总览到开发贡献的完整体系（21 为配置参数逐项详解）
 

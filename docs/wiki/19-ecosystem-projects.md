@@ -50,7 +50,7 @@
 | 路径 | `../zlstack-abi` |
 | 依赖方式 | `build.zig.zon` 本地路径依赖 |
 | 编译关系 | zlstack 导入 `zlstack_abi` 模块 |
-| 职责 | IPC 消息类型（15 种 `IpcMsgType`）、SHM Ring 布局、错误码枚举、TLS 卸载契约 |
+| 职责 | IPC 消息类型（18 种 `IpcMsgType`，1..18，19 空缺）、SHM Ring 布局、错误码枚举、TLS 卸载契约 |
 | 成熟度 | **STABLE / FROZEN** — 契约冻结，变更需全生态协调 |
 | 关键文件 | `ipc.zig`（IPC 消息）、`error.zig`（错误码）、`event.zig`（事件类型）、`tls_offload.zig`（TLS 契约） |
 

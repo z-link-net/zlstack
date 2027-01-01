@@ -71,7 +71,7 @@
 | [scripts/lib/gen_config_reference.py](../../scripts/lib/gen_config_reference.py) | 从 `Config` 结构体生成 `docs/CONFIG_REFERENCE.md`；`--check` 过期即失败（CI 用） |
 | [scripts/gate/validate_ci_test_summary.py](../../scripts/gate/validate_ci_test_summary.py) | 校验测试汇总，防假绿 |
 
-GitHub Actions 工作流见 [.github/workflows/ci.yml](../../.github/workflows/ci.yml)。
+GitHub Actions 工作流见 .github/workflows/ci.yml（`zlstack` 无 GitHub Actions workflow，当前由 `scripts/gate/ci_gate.sh` 承载）。
 
 ## 6. 双后端构建验证约定
 

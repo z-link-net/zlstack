@@ -21,7 +21,7 @@
 
 配置节与承接结构如下：
 
-**规模口径**（2026-12-11 源码核查）：`Config` 顶层 177 个字段；发行版 [zlstack.toml](../../zlstack.toml) 约 133 个有效键（含注释示例键），二者交集 93 个键。
+**规模口径**（2026-12-31 机器生成核对）：[docs/CONFIG_REFERENCE.md](../CONFIG_REFERENCE.md) 共 **276** 个 `Config` 字段（2026-12-11 曾为 177）；新增 Shard-Direct 唤醒/调度/RX 预算字段，并删除 `shard_direct_enabled`、`lent_async_tx`。发行版 [zlstack.toml](../../zlstack.toml) 的键集合随字段增减变化，部署时以该模板与 `CONFIG_REFERENCE.md` 为准。
 
 | 节 | 承接结构体 | 说明 |
 |----|-----------|------|
@@ -57,6 +57,18 @@
 | 管理面路径 | `mgmt_path` | `/var/run/zlstack-mgmt.sock` | |
 | 调试诊断路径 | `diag_path` | `/tmp/zlstack.diag` | |
 | AF_XDP 失败原因路径 | `af_xdp_fail_reason_path` | `null`（生效默认 `/tmp/af_xdp_fail_reason.txt`） | TOML > env > 默认，见 [05](05-backend-af-xdp.md) §9 |
+| Shard-Direct pending 退避 | `shard_direct_pending_retry_us` | `50` | 微秒；0 按 1us 处理 |
+| TX 单轮预算 | `tx_submit_budget` / `tx_submit_budget_bytes` / `tx_submit_budget_time_us` | `256` / `256 KiB` / `200` | Shard-Direct copy TX 单轮数量/字节/时间预算（0 表示不额外限制） |
+| per-App DRR | `app_tx_quantum_bytes` / `app_tx_deficit_cap_bytes` / `app_tx_max_burst_bytes` | `4096` / `16384` / `8192` | Typed TX 公平调度 |
+| RX 属主命令预算 | `rx_owner_command_budget` | `64` | 单轮命令数量预算，耗尽保留 pending 下一轮继续 |
+| pull-only RX 退避 | `rx_pull_short_idle_us` / `rx_pull_deep_idle_ms` | `250` / `1` | AppShard 无 RX 数据时的定时退避 |
+| TCP 纯 ACK 抑制 | `tcp_defer_pure_ack` | `false` | 跳过“TX 环空即立即纯 ACK”启发式，映射 zlink `tcp.defer_pure_ack`；延迟 ACK 上限由 zlink `tcp.delayed_ack_timeout_ms` 默认 40ms 控制 |
+| 空闲/探针 | `worker_idle_medium_rounds` / `worker_idle_deep_rounds` / `app_shard_engine_probe_interval_rounds` | `16` / `64` / `8` | App worker 空闲退避与 AppShard engine 探针周期 |
+| AF_XDP 轮询调度 | `af_xdp_sched_yield_{enabled,quiet_streak,quiet_interval,active_interval}`、`af_xdp_napi_kick_{interval_rounds,min_interval_us}`、`af_xdp_idle_wakeup_interval_us` | 见 `CONFIG_REFERENCE.md` | 原硬编码阈值配置化（yield 档位/间隔、NAPI kick 间隔、阻塞态安全网唤醒） |
+
+> 已移除：`shard_direct_enabled`（旧环境变量 `ZLSTACK_SHARD_DIRECT`）与 `lent_async_tx`
+> （`ZLSTACK_LENT_TX_ASYNC`）——Shard-Direct 自 2026-12-31 起是唯一数据面，不再有开关或旧路径回退。
+> 留旧键只会触发未知键告警（`ZLSTACK_CONFIG_STRICT=1` 时拒绝启动）。
 
 ## 4. 环境变量（常用）
 
