@@ -38,8 +38,8 @@
 
 ## 4. 两条关键调优经验（实测归因）
 
-1. **分 Shard 无锁 Accept 队列**（commit `ace6158`）：把 accept 队列按 `shard_id` 物理隔离，消除多 App 共享全局 accept 锁导致的 cache bounce，是 4-App 线性扩展的根因
-2. **TX Kick 自适应阈值**：简单增大 `tx_kick_threshold` 会让 `SYN-ACK` 等握手小包积聚、建连超时（实测建连数从 20k 跌至 5.8k）。最优做法在 [src/backend/af_xdp/tx_path.zig](../../src/backend/af_xdp/tx_path.zig)：`count <= 2` 立即 kick，大数据流聚合至 16/32 再 kick
+1. **分 Shard 无锁 Accept 队列**（commit `ace6158`）：把 accept 队列按 `shard_id` 物理隔离，消除多 App 共享全局 accept 锁导致的 cache bounce，是 4-App 线性扩展的主要归因之一
+2. **TX Kick 自适应阈值**：简单增大 `tx_kick_threshold` 会让 `SYN-ACK` 等握手小包积聚、建连超时（实测建连数从 20k 跌至 5.8k）。实测采用的做法在 [src/backend/af_xdp/tx_path.zig](../../src/backend/af_xdp/tx_path.zig)：`count <= 2` 立即 kick，大数据流聚合至 16/32 再 kick
 
 ## 5. 连接容量与吞吐解耦
 

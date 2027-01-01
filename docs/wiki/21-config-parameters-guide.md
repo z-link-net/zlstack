@@ -89,8 +89,8 @@
 | `worker_idle_spin_count` | `16` | App worker 休眠前自旋空转轮数：`0` 无工作立即休眠，`16~32` 平滑防抖，`>1000` 偏向忙轮询 |
 | `worker_idle_sleep_min_us` | `100` | 一级空闲（短间隙/轻突发）微休眠 µs，`0` = 纯忙轮询 |
 | `worker_idle_sleep_med_us` | `1000` | 二级空闲（请求稀疏）休眠 µs |
-| `worker_idle_sleep_max_ms` | `10` | 三级空闲（完全无流量）深度休眠 ms，彻底降低空闲 CPU |
-| `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景显著省 CPU |
+| `worker_idle_sleep_max_ms` | `10` | 三级空闲（无流量时）深度休眠 ms，降低空闲 CPU 占用 |
+| `io_idle_block_us` | `1000` | IO worker 空闲超过该时长后进入阻塞 poll（1ms 超时）而非忙轮询；`0` 回退纯忙轮询。低 QPS 场景降低 CPU 占用 |
 | `io_idle_poll_timeout_us` | `250` | AF_XDP 睡眠态阻塞 poll 的 ppoll µs 超时（常规档）；`poll(xsk_fd)` 不按包唤醒，µs 档压低首包延迟；`0` 禁用回退毫秒档 |
 | `io_idle_deep_poll_timeout_us` | `0` | AF_XDP 深空闲 ppoll µs 超时；`0` 沿用 5ms 深档（默认禁用，避免空闲高频唤醒耗 CPU） |
 
@@ -198,8 +198,8 @@ TOML 键和上述环境变量名称保持不变。
 
 | TOML 键 | 默认 | 说明 |
 |---------|------|------|
-| `debug` | `false` | 高频追踪与诊断日志；开启会显著抢占 CPU，压测时保持关闭 |
-| `pcap` | `false` | PCAP 报文捕获（后端相关），性能开销极大，仅排障临时开启 |
+| `debug` | `false` | 高频追踪与诊断日志；开启会增加 CPU 开销，压测时保持关闭 |
+| `pcap` | `false` | PCAP 报文捕获（后端相关），有较高性能开销，仅排障临时开启 |
 | `prometheus_enabled` | `true` | 原生 Prometheus HTTP `/metrics` 导出器 |
 | `prometheus_bind` | `127.0.0.1` | 默认仅回环；对外抓取需显式 `"0.0.0.0"`（**端点无鉴权，慎用**） |
 | `prometheus_port` | `9100` | 端口占用即启动失败，不漂移 |
@@ -242,7 +242,7 @@ TOML 键和上述环境变量名称保持不变。
 | `tcp_tw_reuse` | `true` | TIME_WAIT 端口快速复用 |
 | `tcp_init_rto_ms` | `200` | 初始 RTO；数据中心建议 50ms 消除建连排队 P99 抖动 |
 | `tcp_persist_interval_ms` | `1000` | 零窗持续探测间隔 |
-| `tcp_congestion_control` | `bbr` | 拥塞控制算法：`bbr` / `bbr2` / `cubic` / `newreno` / `noop`（默认 `bbr` 微秒级 pacing 消除微突发；支持 RFC 8312 CUBIC 三次曲线） |
+| `tcp_congestion_control` | `bbr` | 拥塞控制算法：`bbr` / `bbr2` / `cubic` / `newreno` / `noop`（默认 `bbr`，微秒级 pacing 用于平滑微突发；支持 RFC 8312 CUBIC 三次曲线） |
 | `tcp_init_cwnd_segments` | `10` | 初始拥塞窗口（MSS 倍数） |
 | `tcp_rcv_wscale` | `7` | 接收窗口缩放因子 |
 | `tcp_enable_sack` | `true` | SACK 精确重传（弱网友好） |
